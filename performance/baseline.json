@@ -1,0 +1,296 @@
+{
+  "environment": {
+    "arch": "x86_64",
+    "logical_cpus": 56,
+    "os": "Linux",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "metrics": {
+    "b0_bounded_mpmc_ring.16p1c_sustained_normal": {
+      "p99_ns": 1824.0,
+      "throughput_ops_s": 5293100.0
+    },
+    "b0_bounded_mpmc_ring.1p1c_low_depth_pingpong": {
+      "p99_ns": 12759.0,
+      "throughput_ops_s": 218100.0
+    },
+    "b0_bounded_mpmc_ring.1p1c_sustained_normal": {
+      "p99_ns": 141.0,
+      "throughput_ops_s": 21662500.0
+    },
+    "b0_bounded_mpmc_ring.4p1c_mixed_10pct_high": {
+      "p99_ns": 289.0,
+      "throughput_ops_s": 9195800.0
+    },
+    "b0_bounded_mpmc_ring.4p1c_pure_high": {
+      "p99_ns": 448.0,
+      "throughput_ops_s": 8124600.0
+    },
+    "b0_bounded_mpmc_ring.4p1c_sustained_normal": {
+      "p99_ns": 329.0,
+      "throughput_ops_s": 7725200.0
+    },
+    "b0_bounded_mpmc_ring.64p1c_sustained_normal": {
+      "p99_ns": 2312.0,
+      "throughput_ops_s": 4846200.0
+    },
+    "b0_bounded_mpmc_ring.tokio_actor_wake_4p1c": {
+      "p99_ns": 138.0,
+      "throughput_ops_s": 5315700.0
+    },
+    "b0_mailbox.16p1c_sustained_normal": {
+      "p99_ns": 1789.0,
+      "throughput_ops_s": 3932500.0
+    },
+    "b0_mailbox.1p1c_low_depth_pingpong": {
+      "p99_ns": 14123.0,
+      "throughput_ops_s": 208700.0
+    },
+    "b0_mailbox.1p1c_sustained_normal": {
+      "p99_ns": 343.0,
+      "throughput_ops_s": 10839600.0
+    },
+    "b0_mailbox.4p1c_mixed_10pct_high": {
+      "p99_ns": 1264.0,
+      "throughput_ops_s": 7730500.0
+    },
+    "b0_mailbox.4p1c_pure_high": {
+      "p99_ns": 1216.0,
+      "throughput_ops_s": 4916400.0
+    },
+    "b0_mailbox.4p1c_sustained_normal": {
+      "p99_ns": 589.0,
+      "throughput_ops_s": 6482000.0
+    },
+    "b0_mailbox.64p1c_sustained_normal": {
+      "p99_ns": 1934.0,
+      "throughput_ops_s": 4924000.0
+    },
+    "b0_mailbox.tokio_actor_wake_4p1c": {
+      "p99_ns": 264.0,
+      "throughput_ops_s": 4194600.0
+    },
+    "b0_sharded_mpsc.16p1c_sustained_normal": {
+      "p99_ns": 548.0,
+      "throughput_ops_s": 34619900.0
+    },
+    "b0_sharded_mpsc.1p1c_low_depth_pingpong": {
+      "p99_ns": 12952.0,
+      "throughput_ops_s": 187400.0
+    },
+    "b0_sharded_mpsc.1p1c_sustained_normal": {
+      "p99_ns": 370.0,
+      "throughput_ops_s": 15915600.0
+    },
+    "b0_sharded_mpsc.4p1c_mixed_10pct_high": {
+      "p99_ns": 227.0,
+      "throughput_ops_s": 25481000.0
+    },
+    "b0_sharded_mpsc.4p1c_pure_high": {
+      "p99_ns": 332.0,
+      "throughput_ops_s": 30302500.0
+    },
+    "b0_sharded_mpsc.4p1c_sustained_normal": {
+      "p99_ns": 346.0,
+      "throughput_ops_s": 28615100.0
+    },
+    "b0_sharded_mpsc.64p1c_sustained_normal": {
+      "p99_ns": 303.0,
+      "throughput_ops_s": 35053100.0
+    },
+    "b0_sharded_mpsc.tokio_actor_wake_4p1c": {
+      "p99_ns": 214.0,
+      "throughput_ops_s": 7649400.0
+    },
+    "clock.raf_tokio_clock_buried_churn": {
+      "throughput_ops_s": 4585550.0
+    },
+    "clock.raf_tokio_clock_fire_due": {
+      "throughput_ops_s": 1063730.0
+    },
+    "clock.raf_tokio_clock_schedule_cancel_1t": {
+      "throughput_ops_s": 3903440.0
+    },
+    "clock.raf_tokio_clock_schedule_cancel_4t": {
+      "throughput_ops_s": 10282280.0
+    },
+    "clock.sharded_wheel_buried_backlog_16t": {
+      "throughput_ops_s": 29362700.0
+    },
+    "clock.sharded_wheel_fire_batch": {
+      "p50_ns": 1964400.0,
+      "p99_ns": 2805900.0,
+      "throughput_ops_s": 381200.0
+    },
+    "clock.sharded_wheel_rpc_99pct_cancel_16t": {
+      "throughput_ops_s": 23135000.0
+    },
+    "clock.sharded_wheel_rpc_99pct_cancel_1t": {
+      "throughput_ops_s": 5108900.0
+    },
+    "clock.sharded_wheel_rpc_99pct_cancel_4t": {
+      "throughput_ops_s": 10524000.0
+    },
+    "clock.sharded_wheel_rpc_99pct_cancel_64t": {
+      "throughput_ops_s": 20724400.0
+    },
+    "codec_raf_binary.micro_bulk_1mb_bytes": {
+      "throughput_ops_s": 7459.65
+    },
+    "codec_raf_binary.micro_bulk_1mb_u64": {
+      "throughput_ops_s": 6838.92
+    },
+    "codec_raf_binary.micro_nested_book": {
+      "throughput_ops_s": 4920291.28
+    },
+    "codec_raf_binary.micro_small_32b": {
+      "throughput_ops_s": 30376670.72
+    },
+    "handler_dispatch.allsync_ask_1p1c_roundtrip": {
+      "throughput_ops_s": 45200.0
+    },
+    "handler_dispatch.allsync_tell_1p1c_4variants": {
+      "throughput_ops_s": 4803500.0
+    },
+    "handler_dispatch.allsync_tell_4p1c_4variants": {
+      "throughput_ops_s": 4390100.0
+    },
+    "handler_dispatch.mixed_sync_ask_1p1c_roundtrip": {
+      "throughput_ops_s": 39700.0
+    },
+    "handler_dispatch.mixed_sync_tell_1p1c_4variants": {
+      "throughput_ops_s": 4277400.0
+    },
+    "handler_dispatch.mixed_sync_tell_4p1c_4variants": {
+      "throughput_ops_s": 4503200.0
+    },
+    "local.actor_fairness_8x": {
+      "min_max_ratio": 0.5301,
+      "throughput_ops_s": 18141100.0
+    },
+    "local.actor_spawn_stop": {
+      "throughput_ops_s": 91411.05
+    },
+    "local.actor_to_actor_ask": {
+      "p50_ns": 2680.0,
+      "p95_ns": 8556.0,
+      "p99_ns": 11536.0,
+      "throughput_ops_s": 225600.0
+    },
+    "local.fanout_shared_1kib_n64": {
+      "throughput_ops_s": 1481100.0
+    },
+    "local.fanout_shared_1kib_n8": {
+      "throughput_ops_s": 1453800.0
+    },
+    "local.registry_lifecycle_rss": {
+      "peak_rss_kib": 77812.0,
+      "throughput_ops_s": 89741.85
+    },
+    "local.tell_1v1_pingpong": {
+      "p50_ns": 1366.0,
+      "p95_ns": 4634.0,
+      "p99_ns": 6021.0,
+      "throughput_ops_s": 911200.0
+    },
+    "local.unicast_16p1c_bounded_ring": {
+      "throughput_ops_s": 3323800.0
+    },
+    "local.unicast_16p1c_sharded": {
+      "throughput_ops_s": 77298100.0
+    },
+    "local.unicast_4p1c_bounded_ring": {
+      "throughput_ops_s": 3286000.0
+    },
+    "local.unicast_4p1c_mixed_high": {
+      "throughput_ops_s": 3829300.0
+    },
+    "local.unicast_4p1c_normal": {
+      "throughput_ops_s": 2752900.0
+    },
+    "local.unicast_4p1c_sharded": {
+      "throughput_ops_s": 25187200.0
+    },
+    "message_id_slot_gen64.fanout_8_inflight_local": {
+      "throughput_ops_s": 81404300.0
+    },
+    "message_id_slot_gen64.high_256_inflight_ooo_stale": {
+      "throughput_ops_s": 82206900.0
+    },
+    "message_id_slot_gen64.mixed_burst_churn_4_vs_48": {
+      "throughput_ops_s": 85759900.0
+    },
+    "message_id_slot_gen64.quota_1024_inflight_remote_verify": {
+      "throughput_ops_s": 67794700.0
+    },
+    "message_id_slot_gen64.seq_1_inflight_local": {
+      "throughput_ops_s": 60845600.0
+    },
+    "remote_mtls.raf_binary_bulk_1mb_bytes": {
+      "allocs_per_op": 339.86,
+      "p50_ns": 4256640.0,
+      "p99_ns": 4524920.0,
+      "throughput_ops_s": 233.56
+    },
+    "remote_mtls.raf_binary_bulk_1mb_u64": {
+      "allocs_per_op": 355.1,
+      "p50_ns": 4572300.0,
+      "p99_ns": 5485720.0,
+      "throughput_ops_s": 219.82
+    },
+    "remote_mtls.raf_binary_bulk_1mb_zc": {
+      "allocs_per_op": 341.0,
+      "p50_ns": 3036950.0,
+      "p99_ns": 4199190.0,
+      "throughput_ops_s": 312.14
+    },
+    "remote_mtls.raf_binary_nested_book": {
+      "allocs_per_op": 22.06,
+      "p50_ns": 160200.0,
+      "p99_ns": 178970.0,
+      "throughput_ops_s": 6169.23
+    },
+    "remote_mtls.raf_binary_small_32b": {
+      "allocs_per_op": 16.07,
+      "p50_ns": 142280.0,
+      "p99_ns": 161890.0,
+      "throughput_ops_s": 6934.1
+    },
+    "remote_tcp.raf_binary_bulk_1mb_bytes": {
+      "allocs_per_op": 27.12,
+      "p50_ns": 1535900.0,
+      "p99_ns": 1658370.0,
+      "throughput_ops_s": 678.72
+    },
+    "remote_tcp.raf_binary_bulk_1mb_u64": {
+      "allocs_per_op": 27.14,
+      "p50_ns": 1353210.0,
+      "p99_ns": 1369330.0,
+      "throughput_ops_s": 738.66
+    },
+    "remote_tcp.raf_binary_bulk_1mb_zc": {
+      "allocs_per_op": 24.12,
+      "p50_ns": 1355860.0,
+      "p99_ns": 1390320.0,
+      "throughput_ops_s": 747.78
+    },
+    "remote_tcp.raf_binary_nested_book": {
+      "allocs_per_op": 18.06,
+      "p50_ns": 103400.0,
+      "p99_ns": 127820.0,
+      "throughput_ops_s": 9768.74
+    },
+    "remote_tcp.raf_binary_small_32b": {
+      "allocs_per_op": 12.07,
+      "p50_ns": 56580.0,
+      "p99_ns": 65690.0,
+      "throughput_ops_s": 17551.01
+    }
+  },
+  "schema_version": 1,
+  "thresholds": {
+    "p99_rise_fail_pct": 10.0,
+    "rss_rise_review_pct": 10.0,
+    "throughput_drop_fail_pct": 5.0
+  }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "raf-supervise"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Erlang/OTP-inspired supervision trees, exponential backoff restart policies, and actor drain barriers for rust-actor-framework (RAF)"
+readme = "README.md"
+repository = "https://github.com/rust-actor-framework/rust-actor-framework"
+documentation = "https://docs.rs/raf-supervise"
+keywords = ["actor", "supervisor", "otp", "fault-tolerance", "raf"]
+categories = ["asynchronous", "concurrency"]
+exclude = [
+    "doc/design/",
+    "doc/bug_fix/",
+    "doc/operations/",
+    "performance/",
+    "scripts/",
+    ".github/",
+    ".agents/",
+    ".claude/",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", default-features = false, features = ["macros"] }
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+log = "0.4"
+
+[dev-dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", features = ["macros", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

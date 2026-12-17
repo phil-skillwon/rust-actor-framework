@@ -1,0 +1,37 @@
+[package]
+name = "raf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+raf = { package = "rust-actor-framework", path = "..", features = ["remote", "macros", "io"] }
+
+[[bin]]
+name = "fuzz_frame_header"
+path = "fuzz_targets/fuzz_frame_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_remote_codec"
+path = "fuzz_targets/fuzz_remote_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_io_read_policy"
+path = "fuzz_targets/fuzz_io_read_policy.rs"
+test = false
+doc = false
+bench = false

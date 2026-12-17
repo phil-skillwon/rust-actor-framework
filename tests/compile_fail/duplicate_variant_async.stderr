@@ -1,0 +1,5 @@
+error: duplicate `async` annotation on variant; specify `async` either in `#[request(..., async)]` or `#[variant(async)]`, not both
+ --> tests/compile_fail/duplicate_variant_async.rs:9:5
+  |
+9 |     #[variant(async)]
+  |     ^

@@ -1,0 +1,37 @@
+[package]
+name = "raf-metrics-prometheus"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Lightweight, zero-axum Prometheus /metrics exposition companion crate for rust-actor-framework (RAF)"
+readme = "README.md"
+repository = "https://github.com/rust-actor-framework/rust-actor-framework"
+documentation = "https://docs.rs/raf-metrics-prometheus"
+keywords = ["actor", "metrics", "prometheus", "observability", "raf"]
+categories = ["asynchronous", "network-programming", "development-tools::profiling"]
+exclude = [
+    "doc/design/",
+    "doc/bug_fix/",
+    "doc/operations/",
+    "performance/",
+    "scripts/",
+    ".github/",
+    ".agents/",
+    ".claude/",
+]
+
+[dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", default-features = false, features = ["metrics"] }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.16", default-features = false }
+tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt", "sync", "time"] }
+log = "0.4"
+
+[dev-dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", features = ["macros", "remote", "metrics"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

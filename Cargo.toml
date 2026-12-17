@@ -1,0 +1,301 @@
+[workspace]
+members = [
+    ".",
+    "raf-macros",
+    "crates/raf-metrics-prometheus",
+    "crates/raf-patterns",
+    "crates/raf-supervise",
+    "crates/raf-flow",
+    "crates/raf-console",
+]
+exclude = ["fuzz"]
+resolver = "3"
+
+[package]
+name = "rust-actor-framework"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "High-performance static-protocol Rust Actor Framework (RAF) inspired by C++ CAF"
+readme = "README.md"
+repository = "https://github.com/rust-actor-framework/rust-actor-framework"
+documentation = "https://docs.rs/rust-actor-framework"
+keywords = ["actor", "async", "tokio", "distributed", "concurrency"]
+categories = ["asynchronous", "concurrency", "network-programming"]
+exclude = [
+    "doc/design/",
+    "doc/bug_fix/",
+    "doc/operations/",
+    "scripts/",
+    ".github/",
+    ".agents/",
+    ".claude/",
+    "fuzz/",
+    "deny.toml",
+    "AGENTS.md",
+    "CLAUDE.md",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+name = "raf"
+path = "src/lib.rs"
+
+[features]
+default = ["macros"]
+macros = ["dep:raf-macros"]
+remote = [
+    "tokio/net",
+    "tokio/io-util",
+    "dep:serde",
+    "dep:bincode",
+    "dep:bytes",
+    "dep:socket2",
+]
+tls = [
+    "remote",
+    "dep:tokio-rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-pemfile",
+]
+tls-native-roots = ["tls", "dep:rustls-native-certs"]
+io = [
+    "tokio/net",
+    "tokio/io-util",
+    "dep:bytes",
+    "dep:socket2",
+]
+metrics = ["dep:metrics"]
+serde-config = ["dep:serde"]
+test-util = ["tokio/test-util"]
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+futures-core = "0.3"
+log = "0.4"
+getrandom = "0.2"
+# Locked winner of Stage B0 mailbox tournament (+35.1% geomean over handwritten CAF intrusive; zero unsafe in RAF)
+concurrent-queue = "2"
+raf-macros = { path = "./raf-macros", version = "=0.3.0", optional = true }
+
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+bincode = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+socket2 = { version = "0.5", features = ["all"], optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+rustls-pki-types = { version = "1", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+metrics = { version = "0.24", optional = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+concurrent-queue = { version = "2", features = ["loom"] }
+
+[dev-dependencies]
+criterion = "0.5"
+loom = "0.7"
+trybuild = "1.0"
+rcgen = "0.13"
+tempfile = "3"
+# B0 tournament comparison candidates (dev-only; production library depends only on concurrent-queue)
+crossbeam-queue = "0.3"
+flume = "0.11"
+
+[[bench]]
+name = "b0_mailbox_tournament"
+harness = false
+
+[[bench]]
+name = "message_id_tournament"
+harness = false
+
+[[bench]]
+name = "handler_dispatch"
+harness = false
+required-features = ["macros"]
+
+[[bench]]
+name = "local_messaging"
+harness = false
+required-features = ["macros"]
+
+[[bench]]
+name = "codec_tournament"
+harness = false
+
+[[bench]]
+name = "clock_benchmark"
+harness = false
+
+[[bench]]
+name = "clock_tournament"
+harness = false
+
+[[example]]
+name = "ping_pong"
+required-features = ["macros"]
+
+[[example]]
+name = "blocking_worker"
+required-features = ["macros"]
+
+[[example]]
+name = "multicast_group"
+required-features = ["macros"]
+
+[[example]]
+name = "distributed_cluster"
+required-features = ["macros", "remote"]
+
+[[example]]
+name = "basics_06_state_machine_stash"
+path = "examples/basics/06_state_machine_stash.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "io_01_tcp_echo_server_and_client"
+path = "examples/io/01_tcp_echo_server_and_client.rs"
+required-features = ["macros", "io"]
+
+[[example]]
+name = "io_02_tcp_broker_length_prefixed"
+path = "examples/io/02_tcp_broker_length_prefixed.rs"
+required-features = ["macros", "io"]
+
+[[example]]
+name = "io_03_udp_datagram_broker"
+path = "examples/io/03_udp_datagram_broker.rs"
+required-features = ["macros", "io"]
+
+[[example]]
+name = "basics_01_hello_world"
+path = "examples/basics/01_hello_world.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_02_calculator_protocol"
+path = "examples/basics/02_calculator_protocol.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_03_request_and_errors"
+path = "examples/basics/03_request_and_errors.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_04_delegating"
+path = "examples/basics/04_delegating.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_05_promises_deferred"
+path = "examples/basics/05_promises_deferred.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_07_timers_and_idle_timeout"
+path = "examples/basics/07_timers_and_idle_timeout.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_08_lifecycle_link_monitor"
+path = "examples/basics/08_lifecycle_link_monitor.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_09_blocking_and_scoped"
+path = "examples/basics/09_blocking_and_scoped.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_10_async_client_and_companion"
+path = "examples/basics/10_async_client_and_companion.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "basics_11_infinite_timeout"
+path = "examples/basics/11_infinite_timeout.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_01_fan_out_select"
+path = "examples/concurrency/01_fan_out_select.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_02_backpressure_send_async"
+path = "examples/concurrency/02_backpressure_send_async.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_03_multicast_broadcast"
+path = "examples/concurrency/03_multicast_broadcast.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_04_consume_stream"
+path = "examples/concurrency/04_consume_stream.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_05_dedicated_thread_worker"
+path = "examples/concurrency/05_dedicated_thread_worker.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_06_actor_pipeline"
+path = "examples/concurrency/06_actor_pipeline.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "concurrency_07_dining_philosophers"
+path = "examples/concurrency/07_dining_philosophers.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "remoting_01_distributed_calculator"
+path = "examples/remoting/01_distributed_calculator.rs"
+required-features = ["macros", "remote"]
+
+[[example]]
+name = "remoting_02_remote_spawn_stateful"
+path = "examples/remoting/02_remote_spawn_stateful.rs"
+required-features = ["macros", "remote"]
+
+[[example]]
+name = "remoting_03_three_node_lazy_mesh"
+path = "examples/remoting/03_three_node_lazy_mesh.rs"
+required-features = ["macros", "remote"]
+
+[[example]]
+name = "remoting_04_dns_and_mtls"
+path = "examples/remoting/04_dns_and_mtls.rs"
+required-features = ["macros", "remote", "tls"]
+
+[[example]]
+name = "testing_01_deterministic_mock_clock"
+path = "examples/testing/01_deterministic_mock_clock.rs"
+required-features = ["macros", "test-util"]
+
+[[example]]
+name = "remoting_05_multi_hop_routed"
+path = "examples/remoting/05_multi_hop_routed.rs"
+required-features = ["macros", "remote"]
+
+[[example]]
+name = "remoting_06_rolling_upgrade_versions"
+path = "examples/remoting/06_rolling_upgrade_versions.rs"
+required-features = ["macros", "remote"]
+
+[[example]]
+name = "testing_02_single_actor_harness"
+path = "examples/testing/02_single_actor_harness.rs"
+required-features = ["macros", "test-util"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(docsrs)'] }

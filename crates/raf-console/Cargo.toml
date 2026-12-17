@@ -1,0 +1,38 @@
+[package]
+name = "raf-console"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Lightweight zero-TUI runtime introspection library and CLI for rust-actor-framework (RAF)"
+readme = "README.md"
+repository = "https://github.com/rust-actor-framework/rust-actor-framework"
+documentation = "https://docs.rs/raf-console"
+keywords = ["actor", "cli", "observability", "metrics", "raf"]
+categories = ["asynchronous", "command-line-utilities", "development-tools::profiling"]
+exclude = [
+    "doc/design/",
+    "doc/bug_fix/",
+    "doc/operations/",
+    "performance/",
+    "scripts/",
+    ".github/",
+    ".agents/",
+    ".claude/",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+remote = ["raf/remote"]
+
+[dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", default-features = false, features = ["macros"] }
+tokio = { version = "1", default-features = false, features = ["net", "io-util", "time"] }
+
+[dev-dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", features = ["macros", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

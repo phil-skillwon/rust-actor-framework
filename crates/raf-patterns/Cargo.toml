@@ -1,0 +1,33 @@
+[package]
+name = "raf-patterns"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Zero-invasive router pools and backpressured work-pulling patterns for rust-actor-framework (RAF)"
+readme = "README.md"
+repository = "https://github.com/rust-actor-framework/rust-actor-framework"
+documentation = "https://docs.rs/raf-patterns"
+keywords = ["actor", "router", "worker-pool", "backpressure", "raf"]
+categories = ["asynchronous", "concurrency"]
+exclude = [
+    "doc/design/",
+    "doc/bug_fix/",
+    "doc/operations/",
+    "performance/",
+    "scripts/",
+    ".github/",
+    ".agents/",
+    ".claude/",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", default-features = false, features = ["macros"] }
+
+[dev-dependencies]
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.0", features = ["macros", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -1,0 +1,196 @@
+#![cfg(all(feature = "macros", feature = "remote"))]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use bytes::{Bytes, BytesMut};
+use raf::codec::{DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+use raf::id::ExportGeneration;
+use raf::prelude::*;
+
+fn roundtrip<T>(sys: &ActorSystem, value: T)
+where
+    T: WireEncode + WireDecode + PartialEq + std::fmt::Debug,
+{
+    let mut dst = BytesMut::new();
+    let mut enc = EncodeCtx::new(sys);
+    value.wire_encode(&mut dst, &mut enc).unwrap();
+    let bytes = dst.freeze();
+    let mut src: &[u8] = bytes.as_ref();
+    let mut dec = DecodeCtx::new(sys).with_backing_bytes(bytes.clone());
+    let decoded = T::wire_decode(&mut src, &mut dec).unwrap();
+    assert!(src.is_empty(), "decoded value left trailing bytes");
+    assert_eq!(decoded, value);
+}
+
+#[allow(dead_code)]
+#[derive(Protocol, Clone, Debug)]
+#[protocol(name = "raf.tests.core_codec.probe")]
+enum CodecProbeProto {
+    Ping,
+}
+
+struct CodecProbeActor;
+
+impl Actor for CodecProbeActor {
+    type Protocol = CodecProbeProto;
+}
+
+impl CodecProbeProtoHandler for CodecProbeActor {
+    fn handle_ping(&mut self, _ctx: &mut Context<Self>) {}
+}
+
+#[tokio::test]
+async fn wire_codec_primitives_collections_tuples_and_raf_types() {
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+    roundtrip(&sys, ());
+    roundtrip(&sys, std::marker::PhantomData::<u64>);
+    roundtrip(&sys, true);
+    roundtrip(&sys, false);
+    roundtrip(&sys, u8::MAX);
+    roundtrip(&sys, u16::MAX);
+    roundtrip(&sys, u32::MAX);
+    roundtrip(&sys, u64::MAX);
+    roundtrip(&sys, u128::MAX);
+    roundtrip(&sys, i8::MIN);
+    roundtrip(&sys, i16::MIN);
+    roundtrip(&sys, i32::MIN);
+    roundtrip(&sys, i64::MIN);
+    roundtrip(&sys, i128::MIN);
+    roundtrip(&sys, 1.5f32);
+    roundtrip(&sys, -2.75f64);
+
+    roundtrip(&sys, "hello RAF".to_owned());
+    roundtrip(&sys, Arc::<str>::from("shared RAF"));
+    roundtrip(&sys, Bytes::from_static(b"zero-copy-bytes"));
+    roundtrip(&sys, vec![1u64, 2, 3, u64::MAX]);
+    roundtrip(&sys, vec![vec![1u32, 2], vec![], vec![3, 4]]);
+    roundtrip(&sys, vec!["a".to_owned(), "bb".to_owned()]);
+    roundtrip(&sys, [1u32, 2, 3, 4]);
+    roundtrip(&sys, ["x".to_owned(), "yz".to_owned()]);
+    roundtrip(&sys, [(); 4]);
+    roundtrip(&sys, vec![(); 4]);
+    roundtrip(&sys, Some(42u64));
+    roundtrip(&sys, Option::<u64>::None);
+    roundtrip(&sys, Ok::<u32, String>(7));
+    roundtrip(&sys, Err::<u32, String>("domain error".to_owned()));
+    roundtrip(&sys, Box::new((9u64, "boxed".to_owned())));
+
+    let mut btree = BTreeMap::new();
+    btree.insert(1u32, "one".to_owned());
+    btree.insert(2u32, "two".to_owned());
+    roundtrip(&sys, btree);
+    let mut hash = HashMap::new();
+    hash.insert("alpha".to_owned(), vec![1u32, 2]);
+    hash.insert("beta".to_owned(), vec![3]);
+    roundtrip(&sys, hash);
+
+    roundtrip(&sys, (1u8,));
+    roundtrip(&sys, (1u8, 2u16));
+    roundtrip(&sys, (1u8, 2u16, 3u32));
+    roundtrip(&sys, (1u8, 2u16, 3u32, 4u64));
+    roundtrip(&sys, (1u8, 2u16, 3u32, 4u64, 5i8));
+    roundtrip(&sys, (1u8, 2u16, 3u32, 4u64, 5i8, 6i16));
+    roundtrip(&sys, (1u8, 2u16, 3u32, 4u64, 5i8, 6i16, 7i32));
+    roundtrip(&sys, (1u8, 2u16, 3u32, 4u64, 5i8, 6i16, 7i32, 8i64));
+    roundtrip(&sys, (1u8, "nested".to_owned(), vec![2u32, 3]));
+
+    roundtrip(&sys, NodeId::new(11));
+    roundtrip(&sys, ActorId::new(22));
+    roundtrip(&sys, ActorAddr::new(NodeId::new(33), ActorId::new(44)));
+    roundtrip(&sys, ProtocolVersion::V1);
+    roundtrip(&sys, VariantId::new(55));
+    roundtrip(&sys, CodecId::RAF_BINARY);
+    roundtrip(&sys, ExportGeneration::new(66));
+    roundtrip(&sys, MessageId::NONE);
+    roundtrip(&sys, TransportKind::Tcp);
+    roundtrip(&sys, TransportKind::Tls);
+    roundtrip(
+        &sys,
+        AdvertisedEndpoint::tcp("127.0.0.1:9000".parse().unwrap()),
+    );
+    roundtrip(&sys, AdvertisedEndpoint::tls("[::1]:9443".parse().unwrap()));
+
+    roundtrip(&sys, ErrorCode::InvalidArgument);
+    roundtrip(
+        &sys,
+        ErrorCode::Custom {
+            domain: 9,
+            code: 99,
+        },
+    );
+    roundtrip(&sys, ActorError::custom_with_message(4, 77, "diagnostic"));
+    roundtrip(&sys, PanicError::new("panic summary"));
+    roundtrip(&sys, PanicError::unknown());
+    roundtrip(&sys, ExitReason::Normal);
+    roundtrip(
+        &sys,
+        ExitReason::Failed(ActorError::new(ErrorCode::ProtocolMismatch)),
+    );
+    roundtrip(&sys, ExitReason::Panic(PanicError::new("handler panic")));
+    roundtrip(&sys, SendError::MailboxFull);
+    roundtrip(&sys, SendError::NoRouteToReceivingNode);
+    roundtrip(&sys, RequestError::Timeout);
+    roundtrip(
+        &sys,
+        RequestError::Failed(ActorError::new(ErrorCode::BrokenPromise)),
+    );
+    roundtrip(
+        &sys,
+        NodeDown {
+            node_id: NodeId::new(88),
+            error: ActorError::new(ErrorCode::RemoteLinkUnreachable),
+        },
+    );
+
+    let actor = sys.spawn_ready(CodecProbeActor).await.unwrap();
+    let client = sys.async_client();
+    let monitor_id = client.watch(&actor);
+    roundtrip(
+        &sys,
+        Down {
+            source: actor.addr(),
+            reason: ExitReason::Kill,
+            monitor_id,
+        },
+    );
+    roundtrip(
+        &sys,
+        Exit {
+            source: actor.addr(),
+            reason: ExitReason::RemoteLinkUnreachable,
+        },
+    );
+    client.demonitor(monitor_id);
+
+    actor.kill();
+    drop(client);
+    sys.shutdown().await.unwrap();
+}
+
+#[test]
+fn wire_codec_rejects_malformed_inputs_without_panicking() {
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+    let mut bool_src: &[u8] = &[2];
+    let mut bool_ctx = DecodeCtx::new(&sys);
+    assert_eq!(
+        bool::wire_decode(&mut bool_src, &mut bool_ctx)
+            .unwrap_err()
+            .code,
+        ErrorCode::SerializationFailed
+    );
+
+    let mut truncated_vec_src: &[u8] = &[2, 0, 0, 0, 1, 2, 3, 4];
+    let mut vec_ctx = DecodeCtx::new(&sys);
+    assert!(Vec::<u64>::wire_decode(&mut truncated_vec_src, &mut vec_ctx).is_err());
+
+    let mut utf8_src: &[u8] = &[1, 0, 0, 0, 0xFF];
+    let mut utf8_ctx = DecodeCtx::new(&sys);
+    assert!(String::wire_decode(&mut utf8_src, &mut utf8_ctx).is_err());
+
+    let mut empty_src: &[u8] = &[];
+    let mut empty_ctx = DecodeCtx::new(&sys);
+    assert!(u64::wire_decode(&mut empty_src, &mut empty_ctx).is_err());
+}

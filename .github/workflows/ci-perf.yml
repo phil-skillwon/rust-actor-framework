@@ -1,0 +1,65 @@
+name: CI Performance Regression Gate
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly full benchmark suite at 02:00 UTC on dedicated bare-metal runner
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  perf-smoke-pr:
+    name: PR Smoke Performance Check
+    # Public forks use the hosted correctness jobs; this self-hosted runner
+    # accepts only same-repository pull requests.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.fork == false
+    runs-on: [self-hosted, linux, x86_64, raf-perf]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run smoke benchmarks
+        run: |
+          cargo bench --bench message_id_tournament -- --test
+          cargo bench --bench handler_dispatch -- --test
+          cargo bench --bench local_messaging -- --test
+          cargo bench --all-features --bench codec_tournament -- --test
+
+  perf-nightly-gate:
+    name: Nightly Full Benchmark & Baseline Regression Gate
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, linux, x86_64, raf-perf]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full benchmark suites and record raw JSON
+        run: |
+          cargo bench --bench message_id_tournament -- --record
+          cargo bench --bench handler_dispatch -- --record
+          cargo bench --bench local_messaging -- --record
+          cargo bench --all-features --bench codec_tournament -- --record
+
+      - name: Aggregate measured results and check against performance/baseline.json
+        run: |
+          python3 scripts/check_perf_regression.py --generate /tmp/raf_current_perf.json
+          python3 scripts/check_perf_regression.py \
+            --baseline performance/baseline.json \
+            --current /tmp/raf_current_perf.json
+
+      - name: Archive benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-nightly-results
+          path: |
+            performance/s27_results/
+            performance/s28_results/
+            /tmp/raf_current_perf.json

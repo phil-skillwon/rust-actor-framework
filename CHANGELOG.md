@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to `rust-actor-framework` (`raf`) and its official workspace companion crates are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Versions `0.1.0` and `0.2.0` below describe internal development milestones.
+The initial public GitHub and crates.io release is `0.3.0`.
+
+## [0.3.0] - 2026-12-17
+
+### Added
+- **Deterministic Single-Actor Test Harness (`feature = "test-util"`)**: Added `TestActorHarness<A>` (`start`, `actor_ref`, `actor`, `actor_mut`, `push`, `step_one`, `drain_idle`, `advance_and_drain`, `stop`) enabling synchronous single-step message execution and between-step state inspection on the caller's thread with zero intrusion on production hot paths.
+- **Opt-In Multi-Hop Indirect Routing (`feature = "remote"`)**: Activated `FrameKind::ReservedRouted (0xFF)` with explicit static next-hop routing (`ActorSystem::{add_route, remove_route}`), `ActorSystemConfig::{allow_indirect_routing, max_route_hops}` (disabled by default to prevent open relays, bounded `hop_ttl` `1..=8`, strict rejection of nested `0xFF` frames), transparent cross-hop `Request`/`Response`/`ProxyWatch`/`ProxyDown`/`Link*` forwarding, and end-to-end destination `ExportTable` / `ExportGeneration` isolation.
+- **Backward-Compatible Rolling Protocol Upgrades**: Added `Protocol::MIN_COMPATIBLE_VERSION` (defaulting to `PROTOCOL_VERSION` for 100% backward compatibility), `#[protocol(version = N, min_compatible_version = M)]` compile-time checked macro support, `[min_compatible_version, protocol_version]` range verification across `ExportTable` / `RegistryServ` / `SpawnServ`, and `RemoteProtocol::decode_variant_for_version`.
+- **Four New `#![forbid(unsafe_code)]` Companion Crates**:
+  - `raf-patterns`: `RoundRobinPool`, `RandomPool`, `ConsistentHashPool`, `ScatterGatherPool`, and demand-driven backpressured `WorkPullingCoordinator` with automatic dead-worker eviction.
+  - `raf-supervise`: OTP-style supervision trees (`SupervisionStrategy::{OneForOne, OneForAll, RestForOne}`, exponential-backoff `RestartPolicy`, `ChildSpec`, `SupervisorHandle`) and `await_all_actors_done`.
+  - `raf-flow`: Demand-driven backpressured stream pipelines (`Flow<T>::{from_stream, from_spsc, map, filter, batch, buffer_bounded, throttle, merge, consume_on}`) over `raf::lockfree::SpscRing` and `futures-core::Stream`.
+  - `raf-console`: Lightweight zero-TUI terminal and JSON runtime inspector built on `ActorSystem::snapshot()` and optional `/metrics` scraping.
+- **33 Hierarchical Runnable Examples & Complete Public Manual**: Added 28 categorized core examples (`examples/{basics,concurrency,io,remoting,testing}/`), 5 companion crate examples (`crates/*/examples/`), 13 public documentation guides under `doc/user/`, `CHANGELOG.md`, `CONTRIBUTING.md`, and `scripts/prepare_release_check.sh`.
+
+### Changed
+- **Local Microkernel & Queue Optimizations**:
+  - Enabled 32-message `StackBatch` prefetching in `DispatchMode::Mixed` so hot synchronous variants stay on the zero-Future fast path even when cold `#[variant(async)]` handlers exist on the same protocol.
+  - Relaxed `ShardedMpsc` hot push ordering from `SeqCst` to `AcqRel`/`Acquire` on `aarch64` (verified by exhaustive `loom` models) by moving Dekker `closed` synchronization to cold subqueue creation.
+  - Upgraded `AsyncFanOutRequest` (`select_all` / `select_any`) and blocking `wait_for_any_response` from linear slot scanning to `O(1)` ready-queue wakeups; replaced `Condvar::notify_all` in mailbox backpressure with counted `notify_one` wakeups.
+  - Added idle-period tail shrinking to `SlotGenSlab`, exact variable-length `Vec<T>::wire_size_hint` summation, and zero-`Box` inline type erasure for `Shared::project_arc` blocking broadcasts.
+- **Remote Transport & IO Optimizations**:
+  - Added segmented `write_vectored` (`IoSlice`) zero-copy outbound writes for large remote multicast payloads and plaintext `raf::io` TCP connections.
+  - Indexed `ProxyRegistry` and `LinkSessionTable` by `NodeId` (`O(peer_items)` disconnect cleanup), lazily allocated connection `high_queue` buffers to cut idle per-connection memory, added byte-budget-aware writer wakeups, and eliminated temporary heap keys in `peer_for_host` lookups.
+
+## [0.2.0] - 2026-12-15
+
+### Added
+- **Per-Variant Mixed Sync/Async Dispatch & Two-Phase Spawning**: Added `#[variant(async)]` and `#[request(..., async)]` (`DispatchMode::Mixed`), `Spawner` builder (`sys.spawner()`), and two-phase `spawn_with` / `spawn_ready_with` reusing the merged `MaybeUninit<A>` control-block slot.
+- **High-Concurrency `ShardedWheelClock`, `Stash<P>`, `IdleTimeout` & Streams**: Replaced single-heap timers with a 16-shard 4-level `ShardedWheelClock` (`+607.9%` geomean throughput, zero early fires); added bounded `Stash<P>` (`unstash_one` / `unstash_all`), zero-churn `Context::set_idle_timeout`, `run_interval` / `run_interval_weak`, `SpawnOptions::hidden`, `spawn_linked` / `spawn_monitored`, `ActorCompanion<P>` (supporting `!Send` `LocalSet` hosts), `Recipient<M>` / `RequestRecipient<Req, Reply>`, `fan_out_request` (`select_all` / `select_any`), explicit `.send_async()` / `.send_timeout()` mailbox backpressure, and credit-driven `Context::consume_stream`.
+- **High-Performance Safe TCP/UDP IO Broker (`feature = "io"`)**: Added 100% Safe Rust `raf::io::{TcpServer, TcpClient, UdpEndpoint}`, `ReadPolicy::{AtMost, Exactly, AtLeast, LengthPrefixed}`, `ReadControlHandle` (`halt` / `trigger` / `trigger_n`), centralized Broker and Per-Connection server modes, parallel TLS handshakes, and UDP `BytesMut` slab pooling with multicast and `SO_REUSEPORT`.
+- **Async DNS, Dual-Stack TLS/mTLS & Connection Draining**: Added `EndpointAddr` async DNS + RFC 8305 Happy-Eyeballs (`ConnectConfig::{tcp_host, tls_host}`, `ListenConfig::with_advertised_host`), dual DNS SNI & IP SAN TLS verification, ALPN `"raf/1"`, `tls-native-roots`, `from_rustls` escape hatches, single-encode remote multicast caching, graceful `retire_writes()` half-close draining, and optional `large_frame_decode_offload_bytes`.
+- **Zero-Overhead `metrics` & Prometheus Companion Crate**: Added conditional `feature = "metrics"` (12 runtime metrics; 0-byte ZST when disabled), always-on `ActorSystem::snapshot()` (`SystemSnapshot`), and the `#![forbid(unsafe_code)]` zero-`axum` crate `raf-metrics-prometheus`.
+
+### Fixed
+- Hardened full-stack `InstanceNonce` generation isolation across `ProxyControlBlock`, `PendingTable`, and `LinkSessionTable`; resolved inline re-entrant `Waker` livelock in `SingleConsumerWaker`; enforced strict cross-channel `High`/`Normal` FIFO ordering on `Stash::unstash_all`; and added lexical `unsafe` whitelist auditing across `#[cfg(test)]` and `#[cfg_attr(...)]` boundaries.
+
+## [0.1.0] - 2026-12-14
+
+### Added
+- **Static-Protocol Actor Microkernel**: Initial release of `rust-actor-framework` (`raf`) and `raf-macros` targeting Rust Edition `2024` (MSRV `1.100`, `panic = "unwind"`).
+- **Merged `ActorControlBlock` & Lock-Free Mailboxes**: Single-allocation intrusive control block with cache-line-padded `RefCountCore`, 4-channel priority mailbox (`Control`, `Response`, `High`, `Normal`), and static-dispatch backends (`StrictFifo`, `BoundedRing`, `UnorderedSharded`).
+- **Execution Models & External Endpoints**: 64-batch zero-Future synchronous handlers, native AFIT async handlers with 3-way `.await` multiplexing, dedicated OS-thread `BlockingActor`, sharded `AsyncClient`, zero-thread `ScopedActor`, and `sync_request`.
+- **Zero-`oneshot` Request Engine & Local Multicast**: 64-bit generational `SlotGen64` (`PendingTable`), non-escaping `RequestFuture<'c, R>`, `ResponsePromise<R>` (`deliver`, `fail`, cross-protocol `delegate`), zero-`Clone` `#[broadcast]`, `Multicaster<P>`, `BroadcastActor<P>`, and node-local `NameTable`.
+- **BASP-Inspired Remoting & TLS**: Direct TCP and `tokio-rustls` TLS transport, handwritten binary `#[derive(WireCodec)]` (`raf_binary`) and `BincodeCodec`, private-by-default `ExportTable` (`publish` / `publish_named`), `remote_actor` / `remote_lookup`, non-blocking third-node lazy direct connect, A+ `remote_spawn` with idempotency tombstones, and deterministic `TestSystem` / `MockClock` / `Probe<P>`.

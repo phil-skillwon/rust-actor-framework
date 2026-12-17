@@ -1,0 +1,34 @@
+[package]
+name = "raf-macros"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Procedural macros for rust-actor-framework (RAF)"
+readme = "README.md"
+repository = "https://github.com/rust-actor-framework/rust-actor-framework"
+documentation = "https://docs.rs/raf-macros"
+keywords = ["actor", "macros", "proc-macro", "raf"]
+categories = ["asynchronous", "concurrency"]
+exclude = [
+    "doc/design/",
+    "doc/bug_fix/",
+    "doc/operations/",
+    "performance/",
+    "scripts/",
+    ".github/",
+    ".agents/",
+    ".claude/",
+]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,8 @@
+error[E0046]: not all trait items implemented, missing: `handle_reset`
+  --> tests/compile_fail/missing_handler_method.rs:17:1
+   |
+ 5 | #[derive(Protocol)]
+   |          -------- `handle_reset` from trait
+...
+17 | impl SimpleProtocolHandler for MyActor {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `handle_reset` in implementation

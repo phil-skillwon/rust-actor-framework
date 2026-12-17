@@ -1,0 +1,5 @@
+error: #[request] and #[broadcast] are mutually exclusive on the same variant
+ --> tests/compile_fail/request_and_broadcast_conflict.rs:8:5
+  |
+8 |     #[broadcast]
+  |     ^

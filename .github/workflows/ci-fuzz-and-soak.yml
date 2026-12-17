@@ -1,0 +1,68 @@
+name: CI Fuzzing & Release Soak
+
+on:
+  schedule:
+    # Nightly fuzzing at 04:00 UTC
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      run_long_soak:
+        description: "Run 24h ignored release-gate soak test"
+        required: false
+        default: "false"
+        type: boolean
+      fuzz_seconds:
+        description: "Duration (seconds) per fuzz target"
+        required: false
+        default: "1800"
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly-fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_frame_header, fuzz_remote_codec, fuzz_io_read_policy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run cargo-fuzz target
+        working-directory: fuzz
+        run: |
+          SECS="${{ github.event.inputs.fuzz_seconds || '1800' }}"
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time="$SECS"
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+
+  soak-smoke:
+    name: Chaos & Soak Smoke Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run short chaos soak smoke test
+        run: cargo test --release --all-features --test soak_runner
+
+  release-gate-long-soak:
+    name: 24h-72h Long-Running Release Gate Soak
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_long_soak == 'true'
+    runs-on: [self-hosted, linux, x86_64, raf-perf]
+    timeout-minutes: 4500
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run long soak test
+        run: cargo test --release --all-features --test soak_runner -- --ignored --nocapture

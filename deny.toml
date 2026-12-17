@@ -1,0 +1,46 @@
+# cargo-deny configuration enforcing RAF dependency, license, and MSRV boundaries
+# (SPEC §16.5, engineering/06-ci-and-release.md §2.1).
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# Explicitly ban crates prohibited by SPEC §16.5 & Stage 2 scope lock from entering production deps:
+deny = [
+    { name = "async-trait", reason = "RAF uses native Rust 2024 AFIT; async-trait is prohibited" },
+    { name = "thiserror", wrappers = ["metrics-exporter-prometheus"], reason = "RAF hand-writes minimal zero-dependency error types (allowed only inside metrics-exporter-prometheus)" },
+    { name = "axum", reason = "RAF workspace stays strictly free of heavy business web frameworks" },
+    { name = "clap", reason = "Library crate must not parse CLI arguments (SPEC §16.1)" },
+    { name = "config", reason = "Library crate must not parse config files (SPEC §16.1)" },
+    { name = "log4rs", reason = "Library crate depends only on log facade; apps initialize log4rs" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

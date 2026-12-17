@@ -1,0 +1,2381 @@
+//! Per-connection independent Reader & Writer tasks, dual-channel write queue
+//! (`4,096 frames / 64 MiB` shared High+Normal queue + independent non-blocking
+//! Control/Response fast lane), and 5s `Ping`/`Pong` + 15s idle timeout.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::IoSlice;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use concurrent_queue::ConcurrentQueue;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::time::MissedTickBehavior;
+
+use crate::codec::{DecodeCtx, EncodeCtx};
+use crate::error::{ActorError, ErrorCode, SendError};
+use crate::id::{ActorId, InstanceNonce, NodeId};
+use crate::lockfree::{BoundedMpmcRing, CachePadded, PushError as LockfreePushError};
+use crate::mailbox::Priority;
+use crate::mailbox::backpressure::SpaceWaiterSlot;
+use crate::remote::TransportKind;
+use crate::remote::frame::{FRAME_HEADER_LEN, FrameDecoder, WireFrame};
+use crate::remote::transport::{TransportReadHalf, TransportStream, TransportWriteHalf};
+use crate::runtime::ActorSystem;
+
+/// Maximum per-connection `max_write_queue_frames` that uses a pre-allocated
+/// zero-malloc [`BoundedMpmcRing`]; larger custom limits transparently fall
+/// back to a chunked [`ConcurrentQueue`] to avoid excessive upfront allocation.
+const MAX_RING_WRITE_QUEUE_FRAMES: usize = 65_536;
+
+/// Atomic commit-state machine for confirmed control frames (`SpawnServ`
+/// `ResponsePending` A+ guarantee):
+/// - `PENDING -> COMMITTED`: writer popped the frame and owns writing it onto
+///   the wire; a concurrent cancel/timeout MUST await the writer's result so a
+///   delivered actor is never killed after `ResponseOk` leaves the socket.
+/// - `PENDING -> CANCELLED`: caller cancelled/timed out BEFORE the writer
+///   popped the frame; writer skips the frame so `ResponseOk` never leaves.
+const CONFIRMED_PENDING: u8 = 0;
+const CONFIRMED_COMMITTED: u8 = 1;
+const CONFIRMED_CANCELLED: u8 = 2;
+
+/// Bit-packed lifecycle + active-enqueuer word eliminating Dekker races and
+/// `SeqCst` enqueue RMWs on `ConnectionHandle`.
+const CONN_RETIRED_BIT: usize = 1usize << (usize::BITS - 2);
+const CONN_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+const CONN_ENQ_MASK: usize = CONN_RETIRED_BIT - 1;
+
+type ConfirmedControlItem = (Bytes, Arc<AtomicU8>, oneshot::Sender<Result<(), ()>>);
+
+/// Outbound frame unit supporting contiguous buffers, zero-copy segmented
+/// `(header, shared_payload)` broadcast frames (`S3P-10`), and inline 31-byte
+/// `ReservedRouted (0xFF)` zero-copy relayed/routed frames (`R4-PERF-02`).
+#[derive(Clone, Debug)]
+pub(crate) enum OutboundFrame {
+    Contiguous(Bytes),
+    Segmented {
+        header: Bytes,
+        payload: Bytes,
+    },
+    Routed {
+        header: [u8; WireFrame::ROUTED_OUTER_HEADER_LEN],
+        payload: Bytes,
+    },
+}
+
+impl OutboundFrame {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(b) => b.len(),
+            Self::Segmented { header, payload } => header.len() + payload.len(),
+            Self::Routed { header, payload } => header.len() + payload.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_contiguous(self) -> Bytes {
+        match self {
+            Self::Contiguous(b) => b,
+            Self::Segmented { header, payload } => {
+                let mut buf = BytesMut::with_capacity(header.len() + payload.len());
+                buf.extend_from_slice(&header);
+                buf.extend_from_slice(&payload);
+                buf.freeze()
+            }
+            Self::Routed { header, payload } => {
+                let mut buf = BytesMut::with_capacity(header.len() + payload.len());
+                buf.extend_from_slice(&header);
+                buf.extend_from_slice(&payload);
+                buf.freeze()
+            }
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum OutboundBusinessQueue {
+    Ring(BoundedMpmcRing<OutboundFrame>),
+    /// Boxed rare fallback (`max_write_queue_frames > 65_536`).
+    Unbounded(Box<ConcurrentQueue<OutboundFrame>>),
+}
+
+impl OutboundBusinessQueue {
+    fn new(max_frames: usize) -> Self {
+        if max_frames <= MAX_RING_WRITE_QUEUE_FRAMES {
+            Self::Ring(BoundedMpmcRing::with_capacity(max_frames))
+        } else {
+            Self::Unbounded(Box::new(ConcurrentQueue::unbounded()))
+        }
+    }
+
+    #[inline]
+    fn push_or_return(&self, frame: OutboundFrame) -> Result<(), (SendError, OutboundFrame)> {
+        match self {
+            Self::Ring(ring) => match ring.try_push(frame) {
+                Ok(()) => Ok(()),
+                Err(LockfreePushError::Closed(b)) => Err((SendError::ProxyUnreachable, b)),
+                Err(LockfreePushError::Full(b)) => Err((SendError::WriteQueueFull, b)),
+            },
+            Self::Unbounded(q) => q
+                .push(frame)
+                .map_err(|e| (SendError::ProxyUnreachable, e.into_inner())),
+        }
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<OutboundFrame> {
+        match self {
+            Self::Ring(ring) => ring.try_pop(),
+            Self::Unbounded(q) => q.pop().ok(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Ring(ring) => ring.is_empty(),
+            Self::Unbounded(q) => q.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn close(&self) {
+        match self {
+            Self::Ring(ring) => ring.close(),
+            Self::Unbounded(q) => {
+                q.close();
+            }
+        }
+    }
+}
+
+/// Callback invoked by a connection's Reader loop for every decoded non-Ping/Pong
+/// inbound wire frame (hooked by `RemoteManager` in S22–S26).
+pub(crate) type InboundFrameFn =
+    Arc<dyn Fn(&Arc<ConnectionHandle>, WireFrame) + Send + Sync + 'static>;
+
+/// Callback invoked once when a connection terminates (EOF, error, timeout, or
+/// explicit close), passing `(peer_node_id, attempt_id, reason)`.
+pub(crate) type ConnectionClosedFn = Arc<dyn Fn(NodeId, u64, ActorError) + Send + Sync + 'static>;
+
+/// Thread-safe handle to a single live peer connection supporting:
+/// - Non-blocking Control & Response fast lane (never blocked by `WriteQueueFull`).
+/// - Bounded `High` + `Normal` business lane sharing `max_write_queue_frames`
+///   (default `4,096`) and `max_write_queue_bytes` (default `64 MiB`).
+/// - Atomic close & `ConnectionAttemptId` isolation.
+pub(crate) struct ConnectionHandle {
+    peer_node_id: NodeId,
+    #[allow(dead_code)]
+    peer_nonce: InstanceNonce,
+    attempt_id: u64,
+    /// Monotonic installation order assigned by `RemoteManager::install_verified_connection`
+    /// so out-of-order `promote_connecting_for_peer` calls can never regress a
+    /// `Ready` proxy back to a superseded connection.
+    install_seq: AtomicU64,
+    initiated_by_us: bool,
+    transport: TransportKind,
+    max_frames: usize,
+    max_bytes: usize,
+    max_control_frames: usize,
+    max_control_bytes: usize,
+    queued_frames: CachePadded<AtomicUsize>,
+    queued_bytes: CachePadded<AtomicUsize>,
+    control_queued_frames: AtomicUsize,
+    control_queued_bytes: AtomicUsize,
+    control_queue: ConcurrentQueue<OutboundFrame>,
+    /// Control frames awaiting explicit `write_all` + `flush` confirmation
+    /// (used by `SpawnServ` A+ `ResponsePending` 10s write timeout).
+    confirmed_control_queue: ConcurrentQueue<ConfirmedControlItem>,
+    /// Lazily initialized on first `Priority::High` business frame (`S3P-12`) so
+    /// connections without urgent business traffic never allocate a second ring.
+    high_queue: OnceLock<OutboundBusinessQueue>,
+    /// Lazily initialized on first `Priority::Normal` business frame (`S3P-12`) so
+    /// idle / inbound-only connections stay under ~4 KiB RSS.
+    normal_queue: OnceLock<OutboundBusinessQueue>,
+    writer_wake: Notify,
+    write_space: SpaceWaiterSlot,
+    /// Bit-packed `(CONN_CLOSED_BIT | CONN_RETIRED_BIT | active_enqueuers)`:
+    /// producers atomically enter via `AcqRel` CAS (rejected once retired or
+    /// closed), ensuring `run_writer_loop` never sends TCP FIN while an
+    /// in-flight producer is pushing a frame, with zero `SeqCst` enqueue RMWs.
+    lifecycle_and_enq: CachePadded<AtomicUsize>,
+    close_wake: Notify,
+    /// Set to `true` once `run_reader_loop` exits its socket read loop and begins
+    /// awaiting `offloader.drain_all()` so fast same-`NodeId` restarts see the
+    /// dying incarnation instead of spurious `NodeIdCollision` (`R2-BUG-02`).
+    reader_draining: AtomicBool,
+    /// Tracks blocking workers independently of the reader's bounded grace.
+    offload: Option<Arc<OffloadShared>>,
+    /// Set after a successful drain or after outstanding work is cancelled.
+    /// A user decoder may still be running on a blocking worker at this point.
+    reader_drained: AtomicBool,
+    reader_drained_notify: Notify,
+    #[cfg(test)]
+    ping_probes: Mutex<HashMap<u64, (Instant, oneshot::Sender<Duration>)>>,
+    #[cfg(test)]
+    next_probe_seq: AtomicU64,
+    sys: ActorSystem,
+}
+
+impl ConnectionHandle {
+    /// Spawns dedicated Reader and Writer Tokio tasks for an already-handshaked
+    /// [`TransportStream`] and returns its shared [`ConnectionHandle`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn(
+        sys: ActorSystem,
+        peer_node_id: NodeId,
+        peer_nonce: InstanceNonce,
+        attempt_id: u64,
+        initiated_by_us: bool,
+        stream: TransportStream,
+        decoder: FrameDecoder,
+        on_inbound: InboundFrameFn,
+        on_closed: ConnectionClosedFn,
+    ) -> Arc<Self> {
+        let cfg = sys.config();
+        let transport = match &stream {
+            TransportStream::Plain(_) => TransportKind::Tcp,
+            #[cfg(feature = "tls")]
+            TransportStream::Tls(_) => TransportKind::Tls,
+        };
+        let handle = Arc::new(Self {
+            peer_node_id,
+            peer_nonce,
+            attempt_id,
+            install_seq: AtomicU64::new(0),
+            initiated_by_us,
+            transport,
+            max_frames: cfg.max_write_queue_frames,
+            max_bytes: cfg.max_write_queue_bytes,
+            max_control_frames: cfg.max_write_queue_frames.saturating_mul(16).max(65_536),
+            max_control_bytes: cfg
+                .max_write_queue_bytes
+                .saturating_mul(4)
+                .max(cfg.max_frame_size.saturating_mul(2))
+                .max(16 * 1024 * 1024),
+            queued_frames: CachePadded::new(AtomicUsize::new(0)),
+            queued_bytes: CachePadded::new(AtomicUsize::new(0)),
+            control_queued_frames: AtomicUsize::new(0),
+            control_queued_bytes: AtomicUsize::new(0),
+            control_queue: ConcurrentQueue::unbounded(),
+            confirmed_control_queue: ConcurrentQueue::unbounded(),
+            high_queue: OnceLock::new(),
+            normal_queue: OnceLock::new(),
+            writer_wake: Notify::new(),
+            write_space: SpaceWaiterSlot::new(),
+            lifecycle_and_enq: CachePadded::new(AtomicUsize::new(0)),
+            close_wake: Notify::new(),
+            reader_draining: AtomicBool::new(false),
+            offload: cfg
+                .large_frame_decode_offload_bytes
+                .map(|_| Arc::new(OffloadShared::default())),
+            reader_drained: AtomicBool::new(false),
+            reader_drained_notify: Notify::new(),
+            #[cfg(test)]
+            ping_probes: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            next_probe_seq: AtomicU64::new(1 << 63),
+            sys: sys.internal_view(),
+        });
+
+        let (read_half, write_half) = stream.into_split();
+        crate::telemetry::remote_connection_inc(handle.transport_label());
+        let writer_handle = Arc::clone(&handle);
+        let reader_handle = Arc::clone(&handle);
+        let tokio_handle = sys.handle();
+
+        tokio_handle.spawn(run_writer_loop(writer_handle, write_half));
+        tokio_handle.spawn(run_reader_loop(
+            reader_handle,
+            read_half,
+            decoder,
+            on_inbound,
+            on_closed,
+        ));
+
+        handle
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn peer_node_id(&self) -> NodeId {
+        self.peer_node_id
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn peer_nonce(&self) -> InstanceNonce {
+        self.peer_nonce
+    }
+
+    #[inline]
+    pub(crate) const fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    #[inline]
+    pub(crate) fn set_install_seq(&self, seq: u64) {
+        self.install_seq.store(seq, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn install_seq(&self) -> u64 {
+        self.install_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) const fn initiated_by_us(&self) -> bool {
+        self.initiated_by_us
+    }
+
+    #[inline]
+    pub(crate) const fn transport(&self) -> TransportKind {
+        self.transport
+    }
+
+    #[inline]
+    const fn transport_label(&self) -> &'static str {
+        match self.transport {
+            TransportKind::Tcp => "tcp",
+            TransportKind::Tls => "tls",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        (self.lifecycle_and_enq.load(Ordering::Acquire) & CONN_CLOSED_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_writes_retired(&self) -> bool {
+        (self.lifecycle_and_enq.load(Ordering::Acquire) & CONN_RETIRED_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_reader_draining(&self) -> bool {
+        self.reader_draining.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_reader_draining(&self) {
+        self.reader_draining.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn mark_reader_drained(&self) {
+        self.reader_drained.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.reader_drained_notify.notify_waiters();
+    }
+
+    /// Revoke delivery for this specific transport attempt, never a new
+    /// connection that happens to have the same peer and instance nonce.
+    pub(crate) fn cancel_offloads(&self) {
+        if let Some(shared) = &self.offload {
+            shared.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn offloads_cancelled(&self) -> bool {
+        self.offload
+            .as_ref()
+            .is_some_and(|s| s.cancelled.load(Ordering::Acquire))
+    }
+
+    /// Waits up to `budget` for `run_reader_loop` to finish draining offloaded
+    /// frames on a dying incarnation before replacing it with a new `InstanceNonce`
+    /// (`R2-BUG-02`).
+    pub(crate) async fn wait_reader_drained(&self, budget: Duration) {
+        if self.reader_drained.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.reader_drained_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.reader_drained.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(budget, notified).await;
+    }
+
+    #[inline]
+    pub(crate) fn is_writes_disabled(&self) -> bool {
+        (self.lifecycle_and_enq.load(Ordering::Acquire) & (CONN_RETIRED_BIT | CONN_CLOSED_BIT)) != 0
+    }
+
+    #[inline]
+    fn is_retired_and_quiescent(&self) -> bool {
+        let st = self.lifecycle_and_enq.load(Ordering::Acquire);
+        (st & CONN_RETIRED_BIT) != 0 && (st & CONN_ENQ_MASK) == 0
+    }
+
+    /// Sends a wire `Ping` frame and resolves with the measured round-trip
+    /// latency when the peer's `Pong` arrives in `run_reader_loop`.
+    #[cfg(test)]
+    pub(crate) async fn measure_ping_rtt(&self, timeout: Duration) -> Option<Duration> {
+        let seq = self.next_probe_seq.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let sent_at = Instant::now();
+        {
+            let mut probes = self.ping_probes.lock().unwrap_or_else(|p| p.into_inner());
+            probes.insert(seq, (sent_at, tx));
+        }
+        if self.send_control_frame(&WireFrame::Ping { seq }).is_err() {
+            self.ping_probes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&seq);
+            return None;
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(rtt)) => Some(rtt),
+            _ => {
+                self.ping_probes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&seq);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[inline]
+    pub(crate) fn system(&self) -> &ActorSystem {
+        &self.sys
+    }
+
+    #[inline]
+    pub(crate) fn write_space_slot(&self) -> &SpaceWaiterSlot {
+        &self.write_space
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn queued_business_frames(&self) -> usize {
+        self.queued_frames.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn queued_business_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Reserves space in the hard-capped control/response lane (`V02-H12`) so a
+    /// stalled or malicious peer cannot cause unbounded memory growth (OOM DoS).
+    fn try_reserve_control_budget(&self, len: usize) -> bool {
+        if len > self.max_control_bytes {
+            return false;
+        }
+        let mut cur_frames = self.control_queued_frames.load(Ordering::Relaxed);
+        loop {
+            if cur_frames >= self.max_control_frames {
+                return false;
+            }
+            match self.control_queued_frames.compare_exchange_weak(
+                cur_frames,
+                cur_frames + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_frames = actual,
+            }
+        }
+        let mut cur_bytes = self.control_queued_bytes.load(Ordering::Relaxed);
+        loop {
+            if cur_bytes.saturating_add(len) > self.max_control_bytes {
+                self.control_queued_frames.fetch_sub(1, Ordering::Release);
+                return false;
+            }
+            match self.control_queued_bytes.compare_exchange_weak(
+                cur_bytes,
+                cur_bytes + len,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur_bytes = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn release_control_budget(&self, frames: usize, bytes: usize) {
+        if frames > 0 {
+            self.control_queued_frames
+                .fetch_sub(frames, Ordering::Release);
+        }
+        if bytes > 0 {
+            self.control_queued_bytes
+                .fetch_sub(bytes, Ordering::Release);
+        }
+    }
+
+    /// Enqueues a pre-encoded control or response frame on the dedicated
+    /// fast lane, returning `bytes` back on failure so callers can
+    /// retry on a newly promoted connection without cloning or re-encoding.
+    ///
+    /// If the hard control-lane OOM cap is exceeded, logs a warning and closes
+    /// the unruly peer connection (`V02-H12`).
+    pub(crate) fn send_control_outbound_or_return(
+        &self,
+        frame: OutboundFrame,
+    ) -> Result<(), (SendError, OutboundFrame)> {
+        let Some(_enq) = EnqueueGuard::try_enter(self) else {
+            return Err((SendError::ProxyUnreachable, frame));
+        };
+        let len = frame.len();
+        if !self.try_reserve_control_budget(len) {
+            log::warn!(
+                "control write queue hard cap exceeded for peer {} (frames={}/{}, bytes={}/{}, frame={len}); closing connection",
+                self.peer_node_id,
+                self.control_queued_frames.load(Ordering::Relaxed),
+                self.max_control_frames,
+                self.control_queued_bytes.load(Ordering::Relaxed),
+                self.max_control_bytes,
+            );
+            drop(_enq);
+            self.close();
+            return Err((SendError::ProxyUnreachable, frame));
+        }
+        if let Err(err) = self.control_queue.push(frame) {
+            self.release_control_budget(1, len);
+            return Err((SendError::ProxyUnreachable, err.into_inner()));
+        }
+        crate::telemetry::record_remote_frame("tx", "control", len);
+        self.writer_wake.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn send_control_bytes_or_return(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), (SendError, Bytes)> {
+        self.send_control_outbound_or_return(OutboundFrame::Contiguous(bytes))
+            .map_err(|(err, f)| (err, f.into_contiguous()))
+    }
+
+    /// Enqueues a relayed control/response [`OutboundFrame`] onto the control
+    /// lane WITHOUT closing this egress connection if saturated.
+    pub(crate) fn try_send_relayed_control_outbound(
+        &self,
+        frame: OutboundFrame,
+    ) -> Result<(), SendError> {
+        let Some(_enq) = EnqueueGuard::try_enter(self) else {
+            return Err(SendError::ProxyUnreachable);
+        };
+        let len = frame.len();
+        let soft_max_frames = (self.max_control_frames / 2).max(1);
+        let soft_max_bytes = (self.max_control_bytes / 2).max(1);
+        let cur_frames = self.control_queued_frames.load(Ordering::Acquire);
+        let cur_bytes = self.control_queued_bytes.load(Ordering::Acquire);
+        if cur_frames >= soft_max_frames || cur_bytes.saturating_add(len) > soft_max_bytes {
+            return Err(SendError::WriteQueueFull);
+        }
+        if !self.try_reserve_control_budget(len) {
+            return Err(SendError::WriteQueueFull);
+        }
+        if let Err(err) = self.control_queue.push(frame) {
+            self.release_control_budget(1, len);
+            let _ = err.into_inner();
+            return Err(SendError::ProxyUnreachable);
+        }
+        crate::telemetry::record_remote_frame("tx", "control", len);
+        self.writer_wake.notify_one();
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn try_send_relayed_control_bytes(&self, bytes: Bytes) -> Result<(), SendError> {
+        self.try_send_relayed_control_outbound(OutboundFrame::Contiguous(bytes))
+    }
+
+    /// Enqueues a pre-encoded control or response frame on the dedicated
+    /// unbounded fast lane (never rejected by business `WriteQueueFull`).
+    pub(crate) fn send_control_bytes(&self, bytes: Bytes) -> Result<(), SendError> {
+        self.send_control_bytes_or_return(bytes)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Encodes and enqueues a control or response [`WireFrame`] on the fast lane.
+    pub(crate) fn send_control_frame(&self, frame: &WireFrame) -> Result<(), SendError> {
+        if self.is_writes_disabled() {
+            return Err(SendError::ProxyUnreachable);
+        }
+        let mut buf = BytesMut::with_capacity(64);
+        let mut enc = EncodeCtx::new(&self.sys);
+        if frame.encode_into(&mut buf, &mut enc).is_err() {
+            return Err(SendError::ProxyUnreachable);
+        }
+        self.send_control_bytes(buf.freeze())
+    }
+
+    /// Encodes and enqueues a control/response [`WireFrame`] on the fast lane
+    /// and awaits transport `write_all` + `flush` confirmation bounded by
+    /// a single total `timeout` deadline and `cancel_rx` (used by `SpawnServ`
+    /// A+ `ResponsePending`, SPEC §15.5).
+    ///
+    /// Uses an atomic `PENDING / COMMITTED / CANCELLED` state handoff with
+    /// [`run_writer_loop`] so a late cancel arriving AFTER the writer
+    /// committed to putting `ResponseOk` onto the wire awaits the actual I/O
+    /// outcome within the remaining total deadline instead of killing an
+    /// already-delivered actor (and never doubles the total timeout).
+    pub(crate) async fn send_control_frame_confirmed_until(
+        &self,
+        frame: &WireFrame,
+        timeout: Duration,
+        cancel_rx: &mut watch::Receiver<Option<ActorError>>,
+    ) -> Result<(), ActorError> {
+        if let Some(err) = cancel_rx.borrow().clone() {
+            return Err(err);
+        }
+        if self.is_writes_disabled() {
+            return Err(ActorError::new(ErrorCode::RemoteLinkUnreachable));
+        }
+        let mut buf = BytesMut::with_capacity(64);
+        let mut enc = EncodeCtx::new(&self.sys);
+        frame.encode_into(&mut buf, &mut enc)?;
+
+        let commit_state = Arc::new(AtomicU8::new(CONFIRMED_PENDING));
+        let (tx, mut rx) = oneshot::channel();
+        let bytes = buf.freeze();
+        let len = bytes.len();
+        {
+            let Some(_enq) = EnqueueGuard::try_enter(self) else {
+                return Err(ActorError::new(ErrorCode::RemoteLinkUnreachable));
+            };
+            if !self.try_reserve_control_budget(len) {
+                log::warn!(
+                    "confirmed control write queue hard cap exceeded for peer {} (frames={}/{}, bytes={}/{}, frame={len}); closing connection",
+                    self.peer_node_id,
+                    self.control_queued_frames.load(Ordering::Relaxed),
+                    self.max_control_frames,
+                    self.control_queued_bytes.load(Ordering::Relaxed),
+                    self.max_control_bytes,
+                );
+                drop(_enq);
+                self.close();
+                return Err(ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    "control write queue hard cap exceeded",
+                ));
+            }
+            if self
+                .confirmed_control_queue
+                .push((bytes, Arc::clone(&commit_state), tx))
+                .is_err()
+            {
+                self.release_control_budget(1, len);
+                return Err(ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    "connection closed before confirmed control frame could be queued",
+                ));
+            }
+            crate::telemetry::record_remote_frame("tx", "control", len);
+            self.writer_wake.notify_one();
+        }
+
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        let sleep_fut = async move {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(sleep_fut);
+
+        let abort_err = tokio::select! {
+            biased;
+            res = &mut rx => {
+                return match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(())) | Err(_) => Err(ActorError::with_message(
+                        ErrorCode::RemoteLinkUnreachable,
+                        "connection closed while flushing confirmed control frame",
+                    )),
+                };
+            }
+            wait_res = cancel_rx.wait_for(|r| r.is_some()) => {
+                wait_res
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| ActorError::new(ErrorCode::RequestTimeout))
+            }
+            _ = &mut sleep_fut => {
+                ActorError::with_message(
+                    ErrorCode::RequestTimeout,
+                    format!("confirmed control frame write timed out after {timeout:?}"),
+                )
+            }
+        };
+
+        // Try to cancel BEFORE the writer pops this frame.
+        if commit_state
+            .compare_exchange(
+                CONFIRMED_PENDING,
+                CONFIRMED_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Err(abort_err);
+        }
+
+        // The writer ALREADY committed to writing `ResponseOk` onto the wire!
+        // Await its real I/O confirmation strictly within the remaining total
+        // deadline (checking `try_recv()` even if expired so an already-flushed
+        // `ResponseOk` still wins without ever doubling `timeout`).
+        match deadline {
+            Some(d) => {
+                let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => Ok(()),
+                        _ => Err(abort_err),
+                    }
+                } else {
+                    match tokio::time::timeout(remaining, &mut rx).await {
+                        Ok(Ok(Ok(()))) => Ok(()),
+                        _ => Err(abort_err),
+                    }
+                }
+            }
+            None => match (&mut rx).await {
+                Ok(Ok(())) => Ok(()),
+                _ => Err(abort_err),
+            },
+        }
+    }
+
+    /// Synchronously enqueues a pre-encoded business frame (`OneWay` or `Request`)
+    /// into the shared bounded `High`/`Normal` write queue (`max_frames` / `max_bytes`).
+    ///
+    /// Returns the original `Bytes` back on failure so backpressured callers
+    /// can retry without cloning or re-encoding.
+    #[inline]
+    fn high_queue_or_init(&self) -> &OutboundBusinessQueue {
+        if let Some(q) = self.high_queue.get() {
+            return q;
+        }
+        let q = self
+            .high_queue
+            .get_or_init(|| OutboundBusinessQueue::new(self.max_frames));
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.is_closed() {
+            q.close();
+        }
+        q
+    }
+
+    #[inline]
+    fn normal_queue_or_init(&self) -> &OutboundBusinessQueue {
+        if let Some(q) = self.normal_queue.get() {
+            return q;
+        }
+        let q = self
+            .normal_queue
+            .get_or_init(|| OutboundBusinessQueue::new(self.max_frames));
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.is_closed() {
+            q.close();
+        }
+        q
+    }
+
+    #[inline]
+    pub(crate) fn available_write_budget(&self) -> (usize, usize) {
+        let used_frames = self.queued_frames.load(Ordering::Acquire);
+        let used_bytes = self.queued_bytes.load(Ordering::Acquire);
+        (
+            self.max_frames.saturating_sub(used_frames),
+            self.max_bytes.saturating_sub(used_bytes),
+        )
+    }
+
+    #[inline]
+    fn notify_current_write_space(&self) {
+        let (avail_frames, avail_bytes) = self.available_write_budget();
+        self.write_space
+            .notify_bytes_released(avail_frames, avail_bytes);
+    }
+
+    pub(crate) fn try_send_business_frame_or_return(
+        &self,
+        frame: OutboundFrame,
+        priority: Priority,
+    ) -> Result<(), (SendError, OutboundFrame)> {
+        let Some(_enq) = EnqueueGuard::try_enter(self) else {
+            return Err((SendError::ProxyUnreachable, frame));
+        };
+        let len = frame.len();
+        if len > self.max_bytes
+            || self
+                .queued_bytes
+                .load(Ordering::Acquire)
+                .saturating_add(len)
+                > self.max_bytes
+        {
+            return Err((SendError::WriteQueueFull, frame));
+        }
+
+        let mut cur_frames = self.queued_frames.load(Ordering::Relaxed);
+        loop {
+            if cur_frames >= self.max_frames {
+                return Err((SendError::WriteQueueFull, frame));
+            }
+            match self.queued_frames.compare_exchange_weak(
+                cur_frames,
+                cur_frames + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_frames = actual,
+            }
+        }
+
+        let mut cur_bytes = self.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            if cur_bytes.saturating_add(len) > self.max_bytes {
+                let prev_frames = self.queued_frames.fetch_sub(1, Ordering::Release);
+                if prev_frames == self.max_frames {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    self.notify_current_write_space();
+                }
+                return Err((SendError::WriteQueueFull, frame));
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                cur_bytes,
+                cur_bytes + len,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_bytes = actual,
+            }
+        }
+
+        if self.is_closed() {
+            self.queued_frames.fetch_sub(1, Ordering::Release);
+            self.queued_bytes.fetch_sub(len, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.write_space.notify_closed();
+            return Err((SendError::ProxyUnreachable, frame));
+        }
+
+        let push_res = match priority {
+            Priority::High => self.high_queue_or_init().push_or_return(frame),
+            Priority::Normal => self.normal_queue_or_init().push_or_return(frame),
+        };
+        if let Err((err, returned)) = push_res {
+            self.queued_frames.fetch_sub(1, Ordering::Release);
+            self.queued_bytes.fetch_sub(len, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.notify_current_write_space();
+            return Err((err, returned));
+        }
+        let lane = match priority {
+            Priority::High => "high",
+            Priority::Normal => "normal",
+        };
+        crate::telemetry::record_remote_frame("tx", lane, len);
+        self.writer_wake.notify_one();
+        Ok(())
+    }
+
+    pub(crate) fn try_send_business_bytes_or_return(
+        &self,
+        bytes: Bytes,
+        priority: Priority,
+    ) -> Result<(), (SendError, Bytes)> {
+        self.try_send_business_frame_or_return(OutboundFrame::Contiguous(bytes), priority)
+            .map_err(|(err, f)| (err, f.into_contiguous()))
+    }
+
+    /// Synchronously enqueues a pre-encoded business frame (`OneWay` or `Request`)
+    /// into the shared bounded `High`/`Normal` write queue (`max_frames` / `max_bytes`).
+    ///
+    /// Immediately returns `Err(SendError::WriteQueueFull)` if either limit
+    /// would be exceeded — never blocks or awaits!
+    pub(crate) fn try_send_business_bytes(
+        &self,
+        bytes: Bytes,
+        priority: Priority,
+    ) -> Result<(), SendError> {
+        self.try_send_business_bytes_or_return(bytes, priority)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Initiates graceful half-close write retirement on a superseded socket:
+    /// - Rejects all new outbound writes immediately.
+    /// - Wakes `run_writer_loop` to flush any already-queued frames and then
+    ///   invoke `write_half.shutdown()` (TCP FIN / TLS `close_notify`).
+    /// - Leaves `run_reader_loop` open so in-flight peer `ResponseOk` / `OneWay`
+    ///   frames drain cleanly until peer EOF or grace deadline.
+    pub(crate) fn retire_writes(&self) {
+        let prev = self
+            .lifecycle_and_enq
+            .fetch_or(CONN_RETIRED_BIT, Ordering::AcqRel);
+        if (prev & CONN_RETIRED_BIT) == 0 {
+            // ARM64 Dekker fence paired with sleeper `enable(); fence(SeqCst); load(Acquire)` (`R2-BUG-07`).
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.write_space.notify_closed();
+            self.writer_wake.notify_waiters();
+        }
+    }
+
+    /// Retires outbound writes (half-close FIN after flushing queued frames),
+    /// waits up to `grace` for `run_reader_loop` to observe peer EOF and close
+    /// naturally, then forces full local close if still open.
+    pub(crate) async fn retire_writes_and_drain(&self, grace: Duration) {
+        self.retire_writes();
+        if self.is_closed() {
+            return;
+        }
+        let notified = self.close_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_closed() {
+            return;
+        }
+        let _ = tokio::time::timeout(grace, notified).await;
+        self.close();
+    }
+
+    /// Marks this connection closed, seals all outbound queues so racing
+    /// callers fail immediately instead of stalling, and wakes both Reader and
+    /// Writer tasks to exit.
+    ///
+    /// Sets ONLY `CONN_CLOSED_BIT` (preserving any pre-existing `CONN_RETIRED_BIT`
+    /// from graceful supersession) so abruptly crashed connections are NEVER
+    /// misclassified as gracefully retired for silent cross-incarnation rerouting
+    /// (`R2-BUG-02`).
+    pub(crate) fn close(&self) {
+        let prev = self
+            .lifecycle_and_enq
+            .fetch_or(CONN_CLOSED_BIT, Ordering::AcqRel);
+        if (prev & CONN_CLOSED_BIT) == 0 {
+            crate::telemetry::remote_connection_dec(self.transport_label());
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.control_queue.close();
+            self.confirmed_control_queue.close();
+            if let Some(hq) = self.high_queue.get() {
+                hq.close();
+            }
+            if let Some(nq) = self.normal_queue.get() {
+                nq.close();
+            }
+            self.write_space.notify_closed();
+            self.writer_wake.notify_waiters();
+            self.close_wake.notify_waiters();
+        }
+    }
+
+    /// Pops the next outbound frame together with a boolean indicating whether
+    /// it came from the bounded business lanes (`High`/`Normal`) so the writer
+    /// can release frame/byte credits once per batch instead of per frame.
+    #[inline]
+    fn pop_next_outbound(&self) -> Option<(OutboundFrame, bool)> {
+        if let Ok(ctrl) = self.control_queue.pop() {
+            return Some((ctrl, false));
+        }
+        if let Some(hq) = self.high_queue.get()
+            && let Some(high) = hq.pop()
+        {
+            return Some((high, true));
+        }
+        if let Some(nq) = self.normal_queue.get()
+            && let Some(normal) = nq.pop()
+        {
+            return Some((normal, true));
+        }
+        None
+    }
+
+    #[inline]
+    fn release_business_budget(&self, frames: usize, bytes: usize) {
+        self.queued_frames.fetch_sub(frames, Ordering::Release);
+        self.queued_bytes.fetch_sub(bytes, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.notify_current_write_space();
+    }
+
+    #[inline]
+    fn has_outbound(&self) -> bool {
+        !self.control_queue.is_empty()
+            || !self.confirmed_control_queue.is_empty()
+            || self.high_queue.get().is_some_and(|q| !q.is_empty())
+            || self.normal_queue.get().is_some_and(|q| !q.is_empty())
+    }
+}
+
+impl Drop for ConnectionHandle {
+    fn drop(&mut self) {
+        // Balance `raf.remote.active_connections` gauge even if reader/writer
+        // tasks were aborted before calling `close()`.
+        self.close();
+    }
+}
+
+struct EnqueueGuard<'a>(&'a ConnectionHandle);
+
+impl<'a> EnqueueGuard<'a> {
+    #[inline]
+    fn try_enter(handle: &'a ConnectionHandle) -> Option<Self> {
+        let mut cur = handle.lifecycle_and_enq.load(Ordering::Relaxed);
+        loop {
+            if (cur & (CONN_RETIRED_BIT | CONN_CLOSED_BIT)) != 0 {
+                return None;
+            }
+            match handle.lifecycle_and_enq.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(handle)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for EnqueueGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.0.lifecycle_and_enq.fetch_sub(1, Ordering::AcqRel);
+        if (prev & CONN_ENQ_MASK) == 1 && (prev & CONN_RETIRED_BIT) != 0 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.0.writer_wake.notify_one();
+        }
+    }
+}
+
+const WRITER_FLUSH_BATCH: usize = 64;
+const WRITER_COALESCE_MAX_BYTES: usize = 64 * 1024;
+
+fn fail_all_confirmations(
+    handle: &ConnectionHandle,
+    pending_confirmations: &mut Vec<oneshot::Sender<Result<(), ()>>>,
+) {
+    handle.confirmed_control_queue.close();
+    for tx in pending_confirmations.drain(..) {
+        let _ = tx.send(Err(()));
+    }
+    while let Ok((_, _, ack)) = handle.confirmed_control_queue.pop() {
+        let _ = ack.send(Err(()));
+    }
+}
+
+enum WriteStallError {
+    Io(std::io::Error),
+    TimedOut,
+}
+
+/// Writes `data` to `write_half` with per-progress stall timeout (`V02-H18`).
+///
+/// For normal slices (`<= 64 KiB`), executes a single `write_all` bounded by
+/// `stall_timeout`. For large frames (16–64 MiB), loops on `write()` refreshing
+/// the stall timer on every non-zero byte written so slow links transferring a
+/// valid large frame do not spuriously hit a single-shot whole-frame timeout.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+async fn write_all_with_stall_timeout(
+    write_half: &mut TransportWriteHalf,
+    mut data: &[u8],
+    stall_timeout: Duration,
+) -> Result<(), WriteStallError> {
+    if data.len() <= WRITER_COALESCE_MAX_BYTES {
+        return tokio::time::timeout(stall_timeout, write_half.write_all(data))
+            .await
+            .map_err(|_| WriteStallError::TimedOut)?
+            .map_err(WriteStallError::Io);
+    }
+    while !data.is_empty() {
+        let chunk_len = data.len().min(WRITER_COALESCE_MAX_BYTES);
+        let n = tokio::time::timeout(stall_timeout, write_half.write(&data[..chunk_len]))
+            .await
+            .map_err(|_| WriteStallError::TimedOut)?
+            .map_err(WriteStallError::Io)?;
+        if n == 0 {
+            return Err(WriteStallError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            )));
+        }
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+async fn write_vectored_plain_with_stall_timeout(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    slices_src: &[&[u8]],
+    stall_timeout: Duration,
+) -> Result<(), WriteStallError> {
+    const MAX_IOV: usize = WRITER_FLUSH_BATCH * 2;
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < slices_src.len() {
+        while idx < slices_src.len() && off >= slices_src[idx].len() {
+            idx += 1;
+            off = 0;
+        }
+        if idx >= slices_src.len() {
+            break;
+        }
+        let mut iov = [IoSlice::new(&[]); MAX_IOV];
+        let count = (slices_src.len() - idx).min(MAX_IOV);
+        iov[0] = IoSlice::new(&slices_src[idx][off..]);
+        for (slot, s) in iov[1..count]
+            .iter_mut()
+            .zip(&slices_src[idx + 1..idx + count])
+        {
+            *slot = IoSlice::new(s);
+        }
+        let n = match tokio::time::timeout(stall_timeout, write_half.write_vectored(&iov[..count]))
+            .await
+            .map_err(|_| WriteStallError::TimedOut)?
+        {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WriteStallError::Io(e)),
+        };
+        if n == 0 {
+            return Err(WriteStallError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write vectored remote frames",
+            )));
+        }
+        let mut rem = n;
+        while rem > 0 && idx < slices_src.len() {
+            let avail = slices_src[idx].len() - off;
+            if rem >= avail {
+                rem -= avail;
+                idx += 1;
+                off = 0;
+            } else {
+                off += rem;
+                rem = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_coalesced_frames(
+    write_half: &mut TransportWriteHalf,
+    batch_frames: &[OutboundFrame],
+    _batch_bytes: usize,
+    #[cfg_attr(not(feature = "tls"), allow(unused_variables, clippy::ptr_arg))]
+    coalesce_buf: &mut Vec<u8>,
+    stall_timeout: Duration,
+) -> Result<(), WriteStallError> {
+    match *write_half {
+        TransportWriteHalf::Plain(ref mut tcp_w) => {
+            // Zero-copy vectored write on Plain TCP (`S3P-10`): writes both
+            // `Contiguous` and `Segmented { header, payload }` slices directly via
+            // `writev` without touching `coalesce_buf` or copying shared broadcast payloads!
+            if let [OutboundFrame::Contiguous(single)] = batch_frames {
+                let slice = [single.as_ref()];
+                write_vectored_plain_with_stall_timeout(tcp_w, &slice, stall_timeout).await?;
+            } else {
+                let mut raw_slices: [&[u8]; WRITER_FLUSH_BATCH * 2] = [&[]; WRITER_FLUSH_BATCH * 2];
+                let mut n_slices = 0usize;
+                for frame in batch_frames {
+                    match frame {
+                        OutboundFrame::Contiguous(b) => {
+                            if !b.is_empty() {
+                                raw_slices[n_slices] = b;
+                                n_slices += 1;
+                            }
+                        }
+                        OutboundFrame::Segmented { header, payload } => {
+                            if !header.is_empty() {
+                                raw_slices[n_slices] = header;
+                                n_slices += 1;
+                            }
+                            if !payload.is_empty() {
+                                raw_slices[n_slices] = payload;
+                                n_slices += 1;
+                            }
+                        }
+                        OutboundFrame::Routed { header, payload } => {
+                            raw_slices[n_slices] = header.as_slice();
+                            n_slices += 1;
+                            if !payload.is_empty() {
+                                raw_slices[n_slices] = payload;
+                                n_slices += 1;
+                            }
+                        }
+                    }
+                }
+                write_vectored_plain_with_stall_timeout(
+                    tcp_w,
+                    &raw_slices[..n_slices],
+                    stall_timeout,
+                )
+                .await?;
+            }
+            #[cfg(feature = "tls")]
+            {
+                return Ok(());
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                Ok(())
+            }
+        }
+        #[cfg(feature = "tls")]
+        TransportWriteHalf::Tls(_) => {}
+    }
+
+    #[cfg(feature = "tls")]
+    {
+        // TLS record coalescing path: coalesce small slices (`< 64 KiB`) into
+        // `coalesce_buf` and stream large slices (`>= 64 KiB`, including shared
+        // segmented broadcast payloads) directly without per-subscriber deep copies!
+        coalesce_buf.clear();
+        for frame in batch_frames {
+            let (first, second): (&[u8], Option<&[u8]>) = match frame {
+                OutboundFrame::Contiguous(b) => (b.as_ref(), None),
+                OutboundFrame::Segmented { header, payload } => {
+                    (header.as_ref(), Some(payload.as_ref()))
+                }
+                OutboundFrame::Routed { header, payload } => {
+                    (header.as_slice(), Some(payload.as_ref()))
+                }
+            };
+            for s in [Some(first), second].into_iter().flatten() {
+                if s.len() >= WRITER_COALESCE_MAX_BYTES {
+                    if !coalesce_buf.is_empty() {
+                        write_all_with_stall_timeout(write_half, coalesce_buf, stall_timeout)
+                            .await?;
+                        coalesce_buf.clear();
+                    }
+                    write_all_with_stall_timeout(write_half, s, stall_timeout).await?;
+                } else {
+                    if coalesce_buf.len() + s.len() > WRITER_COALESCE_MAX_BYTES {
+                        write_all_with_stall_timeout(write_half, coalesce_buf, stall_timeout)
+                            .await?;
+                        coalesce_buf.clear();
+                    }
+                    coalesce_buf.extend_from_slice(s);
+                }
+            }
+        }
+        if !coalesce_buf.is_empty() {
+            write_all_with_stall_timeout(write_half, coalesce_buf, stall_timeout).await?;
+            coalesce_buf.clear();
+        }
+        if write_half.needs_flush() {
+            tokio::time::timeout(stall_timeout, write_half.flush())
+                .await
+                .map_err(|_| WriteStallError::TimedOut)?
+                .map_err(WriteStallError::Io)?;
+        }
+        Ok(())
+    }
+}
+
+async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: TransportWriteHalf) {
+    let mut pending_confirmations: Vec<oneshot::Sender<Result<(), ()>>> = Vec::new();
+    let mut batch_frames: Vec<OutboundFrame> = Vec::with_capacity(WRITER_FLUSH_BATCH);
+    let mut coalesce_buf: Vec<u8> = Vec::new();
+    let write_timeout = handle.sys.config().connection_timeout;
+
+    // Hoist `close_wake` registration outside the hot loop (zero per-batch Notify lock).
+    let close_notified = handle.close_wake.notified();
+    tokio::pin!(close_notified);
+    close_notified.as_mut().enable();
+
+    loop {
+        if handle.is_closed() {
+            fail_all_confirmations(&handle, &mut pending_confirmations);
+            return;
+        }
+
+        batch_frames.clear();
+        let mut batch_bytes = 0usize;
+        let mut batch_biz_frames = 0usize;
+        let mut batch_biz_bytes = 0usize;
+        let mut batch_ctrl_frames = 0usize;
+        let mut batch_ctrl_bytes = 0usize;
+
+        while batch_frames.len() < WRITER_FLUSH_BATCH {
+            if let Ok((frame, commit_state, ack)) = handle.confirmed_control_queue.pop() {
+                let flen = frame.len();
+                batch_ctrl_frames += 1;
+                batch_ctrl_bytes = batch_ctrl_bytes.saturating_add(flen);
+                // Atomically claim the right to transmit this frame. If the
+                // caller (`SpawnServ` ResponsePending) already cancelled or
+                // timed out before we claimed it, skip it without putting a
+                // stale `ResponseOk` onto the wire!
+                if ack.is_closed()
+                    || commit_state
+                        .compare_exchange(
+                            CONFIRMED_PENDING,
+                            CONFIRMED_COMMITTED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                {
+                    continue;
+                }
+                batch_bytes = batch_bytes.saturating_add(flen);
+                batch_frames.push(OutboundFrame::Contiguous(frame));
+                pending_confirmations.push(ack);
+                continue;
+            }
+            // Never starve `SpawnServ` confirmed-write ACKs behind sustained business traffic!
+            if !pending_confirmations.is_empty() {
+                break;
+            }
+            if let Some((frame, is_business)) = handle.pop_next_outbound() {
+                let flen = frame.len();
+                batch_bytes = batch_bytes.saturating_add(flen);
+                if is_business {
+                    batch_biz_frames += 1;
+                    batch_biz_bytes = batch_biz_bytes.saturating_add(flen);
+                } else {
+                    batch_ctrl_frames += 1;
+                    batch_ctrl_bytes = batch_ctrl_bytes.saturating_add(flen);
+                }
+                batch_frames.push(frame);
+                if batch_bytes >= WRITER_COALESCE_MAX_BYTES {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+
+        if batch_biz_frames > 0 {
+            handle.release_business_budget(batch_biz_frames, batch_biz_bytes);
+        }
+        if batch_ctrl_frames > 0 {
+            handle.release_control_budget(batch_ctrl_frames, batch_ctrl_bytes);
+        }
+
+        if !batch_frames.is_empty() {
+            if handle.is_closed() {
+                fail_all_confirmations(&handle, &mut pending_confirmations);
+                return;
+            }
+
+            let hit_batch_limit = batch_frames.len() >= WRITER_FLUSH_BATCH
+                || batch_bytes >= WRITER_COALESCE_MAX_BYTES;
+
+            let write_outcome = tokio::select! {
+                biased;
+                _ = &mut close_notified => None,
+                res = write_coalesced_frames(
+                    &mut write_half,
+                    &batch_frames,
+                    batch_bytes,
+                    &mut coalesce_buf,
+                    write_timeout,
+                ) => Some(res),
+            };
+
+            match write_outcome {
+                Some(Ok(())) => {
+                    for tx in pending_confirmations.drain(..) {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                Some(Err(WriteStallError::Io(err))) => {
+                    log::debug!(
+                        "connection writer to {} (attempt {}) failed: {err}",
+                        handle.peer_node_id,
+                        handle.attempt_id
+                    );
+                    handle.close();
+                    fail_all_confirmations(&handle, &mut pending_confirmations);
+                    return;
+                }
+                Some(Err(WriteStallError::TimedOut)) => {
+                    log::debug!(
+                        "connection writer to {} (attempt {}) stalled for {write_timeout:?}",
+                        handle.peer_node_id,
+                        handle.attempt_id
+                    );
+                    handle.close();
+                    fail_all_confirmations(&handle, &mut pending_confirmations);
+                    return;
+                }
+                None => {
+                    fail_all_confirmations(&handle, &mut pending_confirmations);
+                    return;
+                }
+            }
+
+            batch_frames.clear();
+            if coalesce_buf.capacity() > WRITER_COALESCE_MAX_BYTES * 2 {
+                coalesce_buf = Vec::new();
+            }
+            if handle.has_outbound() && !handle.is_closed() {
+                if hit_batch_limit {
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+        }
+
+        if handle.is_closed() {
+            fail_all_confirmations(&handle, &mut pending_confirmations);
+            return;
+        }
+        if handle.is_retired_and_quiescent() && !handle.has_outbound() {
+            // Half-close write retirement: all previously queued and in-flight
+            // enqueuing frames have been flushed onto the wire; send bounded
+            // TCP FIN / TLS close_notify while leaving `run_reader_loop` open
+            // to drain peer responses until EOF!
+            let shutdown_budget = Duration::from_secs(2).min(write_timeout);
+            let _ = tokio::time::timeout(shutdown_budget, write_half.shutdown()).await;
+            return;
+        }
+
+        let notified = handle.writer_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        if handle.is_closed() {
+            continue;
+        }
+        if handle.has_outbound() {
+            // A concurrent producer in `BoundedMpmcRing` may still be completing
+            // its slot write; yield cooperatively rather than busy-spinning.
+            tokio::task::yield_now().await;
+            continue;
+        }
+        if handle.is_retired_and_quiescent() {
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut close_notified => {
+                fail_all_confirmations(&handle, &mut pending_confirmations);
+                return;
+            }
+            _ = notified => {}
+        }
+    }
+}
+
+type OffloadKey = (NodeId, Option<ActorId>, ActorId);
+
+/// Maximum concurrent offload lanes per connection to bound blocking-pool load.
+const MAX_OFFLOAD_LANES: usize = 8;
+
+/// Maximum aggregate buffered payload bytes across offload lanes per connection
+/// (32 MiB) so TCP backpressure propagates instead of growing unboundedly.
+const MAX_OFFLOAD_PENDING_BYTES: usize = 32 * 1024 * 1024;
+
+struct OrderedLaneState {
+    queue: VecDeque<(WireFrame, usize)>,
+    running: bool,
+}
+
+struct OrderedOffloadLane {
+    state: Mutex<OrderedLaneState>,
+}
+
+/// Shared per-connection offload accounting & drain notification.
+#[derive(Default)]
+struct OffloadShared {
+    cancelled: AtomicBool,
+    active_lanes: AtomicUsize,
+    pending_bytes: AtomicUsize,
+    drain_notify: Notify,
+}
+
+/// Per-connection ordered large-frame decode offloader (`S48`).
+///
+/// Guarantees:
+/// - Strict `(source_actor, dest_actor)` FIFO delivery.
+/// - Causal ordering for control/response frames (`ProxyDown`, `ActorUnpublished`,
+///   `LinkExited`, `KillActor`, `ResponseOk`, etc.) by draining active offload
+///   lanes before dispatching control frames.
+/// - Bounded offload memory (`MAX_OFFLOAD_PENDING_BYTES`) and concurrency
+///   (`MAX_OFFLOAD_LANES`) so TCP backpressure propagates cleanly.
+/// - Drain before `on_closed` within the grace period. On expiry, revoke
+///   delivery, discard queued frames and let running decoders unwind normally.
+/// - Panic isolation so a panicking decode handler can never strand a lane or
+///   hang `drain_all()`.
+struct OrderedOffloadRouter {
+    lanes: HashMap<OffloadKey, Arc<OrderedOffloadLane>>,
+    shared: Arc<OffloadShared>,
+}
+
+impl OrderedOffloadRouter {
+    #[inline]
+    fn offload_meta(handle: &ConnectionHandle, frame: &WireFrame) -> Option<(OffloadKey, usize)> {
+        match frame {
+            WireFrame::OneWay(f)
+                if f.dest_actor != ActorId::REGISTRY_SERV
+                    && f.dest_actor != ActorId::SPAWN_SERV =>
+            {
+                Some((
+                    (handle.peer_node_id, f.source_actor, f.dest_actor),
+                    f.payload.len(),
+                ))
+            }
+            WireFrame::Request(req)
+                if req.dest_actor != ActorId::REGISTRY_SERV
+                    && req.dest_actor != ActorId::SPAWN_SERV =>
+            {
+                Some((
+                    (handle.peer_node_id, req.source_actor, req.dest_actor),
+                    req.payload.len(),
+                ))
+            }
+            WireFrame::Routed(r) if r.final_node == handle.sys.node_id() => {
+                let (src_actor, dst_actor, len) = WireFrame::peek_routed_offload_meta(r)?;
+                Some(((r.origin_node, src_actor, dst_actor), len))
+            }
+            _ => None,
+        }
+    }
+
+    /// Awaits completion of all currently active offload workers on this
+    /// connection (0 overhead fast path when `active_lanes == 0`).
+    async fn drain_all(&mut self) {
+        while self.shared.active_lanes.load(Ordering::Acquire) > 0 {
+            let notified = self.shared.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.shared.active_lanes.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+        self.lanes.clear();
+    }
+
+    /// Returns `true` if any offload lane matching `pred` is still running or queued.
+    #[inline]
+    fn any_matching_lane_active(&self, pred: impl Fn(&OffloadKey) -> bool) -> bool {
+        self.lanes.iter().any(|(k, lane)| {
+            if !pred(k) {
+                return false;
+            }
+            let st = lane.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.running || !st.queue.is_empty()
+        })
+    }
+
+    /// Awaits completion of only the offload lanes matching `pred`, keeping
+    /// heartbeat Pings alive and aborting immediately if the connection closes
+    /// locally. Unrelated Actor offload lanes never block (`R2-PERF-02`).
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_matching_lanes_while_open(
+        &mut self,
+        pred: impl Fn(&OffloadKey) -> bool,
+        handle: &ConnectionHandle,
+        close_notified: &mut Pin<&mut tokio::sync::futures::Notified<'_>>,
+        hb_tick: &mut tokio::time::Interval,
+        next_ping_seq: &mut u64,
+        start: Instant,
+        last_seen_ms: &AtomicU64,
+    ) -> bool {
+        let mut waited = false;
+        while self.any_matching_lane_active(&pred) {
+            if handle.is_closed() {
+                return true;
+            }
+            let notified = self.shared.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !self.any_matching_lane_active(&pred) {
+                break;
+            }
+            if handle.is_closed() {
+                return true;
+            }
+            waited = true;
+            tokio::select! {
+                biased;
+                _ = close_notified.as_mut() => return true,
+                _ = hb_tick.tick() => {
+                    if !handle.is_writes_disabled() {
+                        let seq = *next_ping_seq;
+                        *next_ping_seq = next_ping_seq.wrapping_add(1);
+                        let _ = handle.send_control_frame(&WireFrame::Ping { seq });
+                    }
+                }
+                _ = notified => {}
+            }
+        }
+        if waited {
+            last_seen_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        false
+    }
+
+    /// Only the reader reserves space. Workers can only release it. Count
+    /// the complete wire frame plus the queue entry, even for empty messages
+    /// and responses that follow an offloaded request on the same FIFO.
+    #[inline]
+    fn has_capacity(&self, cost: usize, new_lane: bool) -> bool {
+        let lanes = self.shared.active_lanes.load(Ordering::Acquire);
+        let bytes = self.shared.pending_bytes.load(Ordering::Acquire);
+        // Allow a single frame larger than the budget on an idle connection.
+        lanes == 0
+            || ((!new_lane || lanes < MAX_OFFLOAD_LANES)
+                && cost <= MAX_OFFLOAD_PENDING_BYTES.saturating_sub(bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_capacity(
+        &self,
+        cost: usize,
+        new_lane: bool,
+        handle: &ConnectionHandle,
+        close_notified: &mut Pin<&mut tokio::sync::futures::Notified<'_>>,
+        hb_tick: &mut tokio::time::Interval,
+        next_ping_seq: &mut u64,
+        start: Instant,
+        last_seen_ms: &AtomicU64,
+    ) -> bool {
+        let mut waited = false;
+        loop {
+            if self.has_capacity(cost, new_lane) {
+                break;
+            }
+            if handle.is_closed() {
+                return true;
+            }
+            let notified = self.shared.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.has_capacity(cost, new_lane) {
+                break;
+            }
+            if handle.is_closed() {
+                return true;
+            }
+            waited = true;
+            tokio::select! {
+                biased;
+                _ = close_notified.as_mut() => return true,
+                _ = hb_tick.tick() => {
+                    if !handle.is_writes_disabled() {
+                        let seq = *next_ping_seq;
+                        *next_ping_seq = next_ping_seq.wrapping_add(1);
+                        let _ = handle.send_control_frame(&WireFrame::Ping { seq });
+                    }
+                }
+                _ = notified => {}
+            }
+        }
+        if waited {
+            last_seen_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        false
+    }
+
+    #[inline]
+    fn invoke_inbound_guarded(
+        on_inbound: &InboundFrameFn,
+        handle: &Arc<ConnectionHandle>,
+        frame: WireFrame,
+    ) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_inbound(handle, frame);
+        })) {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic payload");
+            log::error!(
+                "inline inbound frame handler panicked for peer {}: {msg}",
+                handle.peer_node_id
+            );
+        }
+    }
+
+    /// Dispatches `frame` either inline (fast path) or onto an ordered
+    /// `(source_actor, dest_actor)` `spawn_blocking` worker when `threshold` is
+    /// exceeded or an active offload lane for that pair is still draining.
+    ///
+    /// Returns `true` if interrupted by local connection close.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        &mut self,
+        handle: &Arc<ConnectionHandle>,
+        on_inbound: &InboundFrameFn,
+        limit: usize,
+        wire_bytes: usize,
+        frame: WireFrame,
+        close_notified: &mut Pin<&mut tokio::sync::futures::Notified<'_>>,
+        hb_tick: &mut tokio::time::Interval,
+        next_ping_seq: &mut u64,
+        start: Instant,
+        last_seen_ms: &AtomicU64,
+    ) -> bool {
+        let cost = wire_bytes.saturating_add(std::mem::size_of::<(WireFrame, usize)>());
+        let (key, start_lane) = if let Some((key, payload_len)) = Self::offload_meta(handle, &frame)
+        {
+            (key, payload_len >= limit)
+        } else {
+            // Targeted causal ordering without whole-connection head-of-line
+            // blocking (`R2-PERF-02` + `R4-BUG-07` node-scoped direct & routed):
+            if self.lanes.is_empty() || self.shared.active_lanes.load(Ordering::Acquire) == 0 {
+                Self::invoke_inbound_guarded(on_inbound, handle, frame);
+                return false;
+            }
+            let pair_key: Option<OffloadKey> = match &frame {
+                WireFrame::ResponseOk(r) => {
+                    Some((handle.peer_node_id, r.source_actor, r.dest_actor))
+                }
+                WireFrame::ResponseErr(r) => {
+                    Some((handle.peer_node_id, r.source_actor, r.dest_actor))
+                }
+                WireFrame::LinkExited {
+                    source_actor,
+                    target_actor,
+                    ..
+                } => Some((handle.peer_node_id, Some(*source_actor), *target_actor)),
+                WireFrame::LinkEstablish {
+                    local_actor,
+                    target_exported,
+                    ..
+                }
+                | WireFrame::LinkRemove {
+                    local_actor,
+                    target_exported,
+                    ..
+                } => Some((handle.peer_node_id, Some(*local_actor), *target_exported)),
+                WireFrame::Routed(r) if r.final_node == handle.sys.node_id() => {
+                    WireFrame::peek_routed_causal_pair(r)
+                        .map(|(src, dst)| (r.origin_node, src, dst))
+                }
+                _ => None,
+            };
+            if let Some(pk) = pair_key {
+                (pk, false)
+            } else {
+                let actor_drain: Option<Result<(NodeId, ActorId), ActorId>> = match &frame {
+                    WireFrame::ProxyDown { source, .. }
+                    | WireFrame::ActorUnpublished { source, .. } => {
+                        Some(Ok((handle.peer_node_id, *source)))
+                    }
+                    WireFrame::KillActor {
+                        target_exported, ..
+                    } => Some(Err(*target_exported)),
+                    WireFrame::Routed(r) if r.final_node == handle.sys.node_id() => {
+                        WireFrame::peek_routed_causal_actor_drain(r).map(|res| match res {
+                            Ok(src) => Ok((r.origin_node, src)),
+                            Err(dst) => Err(dst),
+                        })
+                    }
+                    _ => None,
+                };
+                let closed = match actor_drain {
+                    Some(Ok((src_node, src))) => {
+                        self.drain_matching_lanes_while_open(
+                            |k| k.0 == src_node && k.1 == Some(src),
+                            handle,
+                            close_notified,
+                            hb_tick,
+                            next_ping_seq,
+                            start,
+                            last_seen_ms,
+                        )
+                        .await
+                    }
+                    Some(Err(dst)) => {
+                        self.drain_matching_lanes_while_open(
+                            |k| k.2 == dst,
+                            handle,
+                            close_notified,
+                            hb_tick,
+                            next_ping_seq,
+                            start,
+                            last_seen_ms,
+                        )
+                        .await
+                    }
+                    None => false,
+                };
+                if closed {
+                    return true;
+                }
+                Self::invoke_inbound_guarded(on_inbound, handle, frame);
+                return false;
+            }
+        };
+
+        // Fast skip when no offload lanes exist (0 HashMap hash/lookup on common small frames).
+        if !self.lanes.is_empty()
+            && let Some(lane) = self.lanes.get(&key).cloned()
+        {
+            // Backpressure: if offload buffers are saturated, pause reading from
+            // the TCP socket until active lanes drain below budget.
+            if !self.has_capacity(cost, false)
+                && self
+                    .wait_for_capacity(
+                        cost,
+                        false,
+                        handle,
+                        close_notified,
+                        hb_tick,
+                        next_ping_seq,
+                        start,
+                        last_seen_ms,
+                    )
+                    .await
+            {
+                return true;
+            }
+            let mut st = lane.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.running || !st.queue.is_empty() {
+                self.shared.pending_bytes.fetch_add(cost, Ordering::AcqRel);
+                st.queue.push_back((frame, cost));
+                return false;
+            }
+            drop(st);
+            self.lanes.remove(&key);
+        }
+
+        if !start_lane {
+            Self::invoke_inbound_guarded(on_inbound, handle, frame);
+            return false;
+        }
+
+        // Bound total concurrent offload lanes and pending bytes: wait for an
+        // offload slot while keeping heartbeats alive rather than decoding a
+        // giant frame synchronously on the Tokio I/O worker (`R2-BUG-20`).
+        if self
+            .wait_for_capacity(
+                cost,
+                true,
+                handle,
+                close_notified,
+                hb_tick,
+                next_ping_seq,
+                start,
+                last_seen_ms,
+            )
+            .await
+        {
+            return true;
+        }
+
+        let mut queue = VecDeque::with_capacity(4);
+        queue.push_back((frame, cost));
+        let lane = Arc::new(OrderedOffloadLane {
+            state: Mutex::new(OrderedLaneState {
+                queue,
+                running: true,
+            }),
+        });
+        self.lanes.insert(key, Arc::clone(&lane));
+        self.shared.active_lanes.fetch_add(1, Ordering::AcqRel);
+        self.shared.pending_bytes.fetch_add(cost, Ordering::AcqRel);
+
+        // Lazily prune any finished idle lanes to keep map memory O(active).
+        if self.lanes.len() > 16 {
+            self.lanes.retain(|k, l| {
+                if *k == key {
+                    return true;
+                }
+                let st = l.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.running || !st.queue.is_empty()
+            });
+        }
+
+        let lane_bg = Arc::clone(&lane);
+        let shared_bg = Arc::clone(&self.shared);
+        let on_inbound_bg = Arc::clone(on_inbound);
+        let handle_bg = Arc::clone(handle);
+        handle.sys.handle().spawn_blocking(move || {
+            struct LaneExitGuard {
+                lane: Arc<OrderedOffloadLane>,
+                shared: Arc<OffloadShared>,
+                clean_exit: bool,
+            }
+            impl Drop for LaneExitGuard {
+                fn drop(&mut self) {
+                    if !self.clean_exit {
+                        let mut st = self.lane.state.lock().unwrap_or_else(|p| p.into_inner());
+                        let dropped_bytes: usize = st.queue.drain(..).map(|(_, len)| len).sum();
+                        st.running = false;
+                        drop(st);
+                        if dropped_bytes > 0 {
+                            self.shared
+                                .pending_bytes
+                                .fetch_sub(dropped_bytes, Ordering::AcqRel);
+                        }
+                    }
+                    self.shared.active_lanes.fetch_sub(1, Ordering::AcqRel);
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    self.shared.drain_notify.notify_waiters();
+                }
+            }
+
+            let mut guard = LaneExitGuard {
+                lane: Arc::clone(&lane_bg),
+                shared: Arc::clone(&shared_bg),
+                clean_exit: false,
+            };
+
+            while !shared_bg.cancelled.load(Ordering::Acquire) {
+                let (next_frame, frame_bytes) = {
+                    let mut st = lane_bg.state.lock().unwrap_or_else(|p| p.into_inner());
+                    match st.queue.pop_front() {
+                        Some(item) => item,
+                        None => {
+                            st.running = false;
+                            guard.clean_exit = true;
+                            return;
+                        }
+                    }
+                };
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_inbound_bg(&handle_bg, next_frame);
+                })) {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic payload");
+                    log::error!(
+                        "offloaded inbound frame handler panicked for peer {}: {msg}",
+                        handle_bg.peer_node_id
+                    );
+                }
+                shared_bg
+                    .pending_bytes
+                    .fetch_sub(frame_bytes, Ordering::AcqRel);
+                // One reader, one waiting reservation. Any decrement may now
+                // make its particular incoming frame fit.
+                shared_bg.drain_notify.notify_one();
+            }
+        });
+        false
+    }
+}
+
+impl Drop for OrderedOffloadRouter {
+    fn drop(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        // A decoder may block indefinitely. Reclaim its queued tail now,
+        // leaving only the running frame charged to the worker's exit guard.
+        for lane in self.lanes.values() {
+            let queued = {
+                let mut st = lane.state.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::take(&mut st.queue)
+            };
+            let bytes: usize = queued.into_iter().map(|(_, cost)| cost).sum();
+            self.shared.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+const READER_BUFFERED_BURST: usize = 32;
+
+struct ReaderExitGuard {
+    handle: Arc<ConnectionHandle>,
+    on_closed: Option<ConnectionClosedFn>,
+    close_reason: Option<ActorError>,
+}
+
+impl Drop for ReaderExitGuard {
+    fn drop(&mut self) {
+        self.handle.mark_reader_draining();
+        self.handle.close();
+        self.handle.mark_reader_drained();
+        if let Some(cb) = self.on_closed.take() {
+            let reason = self.close_reason.take().unwrap_or_else(|| {
+                ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    format!(
+                        "reader task for peer {} exited unexpectedly (cancelled or panicked)",
+                        self.handle.peer_node_id
+                    ),
+                )
+            });
+            cb(self.handle.peer_node_id, self.handle.attempt_id, reason);
+        }
+    }
+}
+
+async fn run_reader_loop(
+    handle: Arc<ConnectionHandle>,
+    mut read_half: TransportReadHalf,
+    mut decoder: FrameDecoder,
+    on_inbound: InboundFrameFn,
+    on_closed: ConnectionClosedFn,
+) {
+    // RAII exit guard ensures `handle.close()`, `mark_reader_drained()`, and
+    // `on_closed` ALWAYS execute even on panic or task cancellation (`R2-BUG-10`).
+    let mut exit_guard = ReaderExitGuard {
+        handle: Arc::clone(&handle),
+        on_closed: Some(on_closed),
+        close_reason: None,
+    };
+    let start = Instant::now();
+    let last_seen_ms = AtomicU64::new(0);
+    let heartbeat_interval = handle.sys.config().heartbeat_interval;
+    let connection_timeout = handle.sys.config().connection_timeout;
+    let offload_threshold = handle.sys.config().large_frame_decode_offload_bytes;
+    let timeout_ms = connection_timeout.as_millis() as u64;
+    let mut offloader = handle
+        .offload
+        .as_ref()
+        .zip(offload_threshold)
+        .map(|(shared, limit)| {
+            (
+                OrderedOffloadRouter {
+                    lanes: HashMap::new(),
+                    shared: Arc::clone(shared),
+                },
+                limit,
+            )
+        });
+
+    let mut hb_tick = tokio::time::interval(heartbeat_interval);
+    // SPEC §12.2: skip missed ticks instead of bursting Pings after stalls!
+    hb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Consume the immediate first tick so first Ping fires after `heartbeat_interval`.
+    hb_tick.tick().await;
+    let mut next_ping_seq: u64 = 1;
+
+    // Hoist `close_wake` registration outside the reader loop (zero per-frame Notify lock).
+    let close_notified = handle.close_wake.notified();
+    tokio::pin!(close_notified);
+    close_notified.as_mut().enable();
+
+    let close_reason: ActorError = loop {
+        if handle.is_closed() {
+            break ActorError::with_message(
+                ErrorCode::RemoteLinkUnreachable,
+                "connection closed locally",
+            );
+        }
+
+        tokio::select! {
+            biased;
+            _ = &mut close_notified => {
+                break ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    "connection closed locally",
+                );
+            }
+            // Poll heartbeat timer ahead of continuous inbound streams so outbound
+            // Ping ticks are never starved under unidirectional flood load.
+            _ = hb_tick.tick() => {
+                let now_ms = start.elapsed().as_millis() as u64;
+                let idle_ms = now_ms.saturating_sub(last_seen_ms.load(Ordering::Relaxed));
+                if idle_ms >= timeout_ms {
+                    log::warn!(
+                        "connection to {} timed out after {}ms idle (limit {}ms)",
+                        handle.peer_node_id,
+                        idle_ms,
+                        timeout_ms
+                    );
+                    break ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!(
+                            "no valid frame received from {} for {connection_timeout:?}",
+                            handle.peer_node_id
+                        ),
+                    );
+                }
+                if !handle.is_writes_disabled() {
+                    let seq = next_ping_seq;
+                    next_ping_seq = next_ping_seq.wrapping_add(1);
+                    let _ = handle.send_control_frame(&WireFrame::Ping { seq });
+                }
+            }
+            read_res = decoder.read_next_frame_with_progress(&mut read_half, || {
+                last_seen_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }) => {
+                match read_res {
+                    Ok(Some(first_raw)) => {
+                        // SPEC §12.2: ANY valid inbound frame refreshes `last_seen`!
+                        last_seen_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+                        let mut current_raw = Some(first_raw);
+                        let mut burst_count = 0usize;
+                        let mut loop_break: Option<ActorError> = None;
+
+                        while let Some(raw) = current_raw.take() {
+                            let rx_lane = if raw.header.kind.is_control_or_response() {
+                                "control"
+                            } else if raw.header.priority() == Priority::High {
+                                "high"
+                            } else {
+                                "normal"
+                            };
+                            let rx_bytes = raw.body.len() + FRAME_HEADER_LEN;
+                            let mut dec_ctx = DecodeCtx::new(&handle.sys);
+                            match WireFrame::decode_raw(raw, &mut dec_ctx) {
+                                Ok(WireFrame::Ping { seq }) => {
+                                    crate::telemetry::record_remote_frame("rx", rx_lane, rx_bytes);
+                                    let _ = handle.send_control_frame(&WireFrame::Pong { seq });
+                                }
+                                Ok(WireFrame::Pong { seq }) => {
+                                    crate::telemetry::record_remote_frame("rx", rx_lane, rx_bytes);
+                                    #[cfg(test)]
+                                    if let Some((sent_at, tx)) = handle
+                                        .ping_probes
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .remove(&seq)
+                                    {
+                                        let _ = tx.send(sent_at.elapsed());
+                                    }
+                                    #[cfg(not(test))]
+                                    let _ = seq;
+                                }
+                                Ok(frame) => {
+                                    crate::telemetry::record_remote_frame("rx", rx_lane, rx_bytes);
+                                    let closed = if let Some((router, limit)) = &mut offloader {
+                                        router.dispatch(
+                                            &handle,
+                                            &on_inbound,
+                                            *limit,
+                                            rx_bytes,
+                                            frame,
+                                            &mut close_notified,
+                                            &mut hb_tick,
+                                            &mut next_ping_seq,
+                                            start,
+                                            &last_seen_ms,
+                                        )
+                                        .await
+                                    } else {
+                                        OrderedOffloadRouter::invoke_inbound_guarded(&on_inbound, &handle, frame);
+                                        false
+                                    };
+                                    if closed {
+                                        loop_break = Some(ActorError::with_message(
+                                            ErrorCode::RemoteLinkUnreachable,
+                                            "connection closed locally",
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    log::warn!(
+                                        "malformed inbound wire frame from {}: {err}",
+                                        handle.peer_node_id
+                                    );
+                                    loop_break = Some(err);
+                                    break;
+                                }
+                            }
+
+                            burst_count += 1;
+                            if burst_count >= READER_BUFFERED_BURST || handle.is_closed() {
+                                break;
+                            }
+                            match decoder.try_decode_next() {
+                                Ok(Some(next_raw)) => current_raw = Some(next_raw),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    loop_break = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(err) = loop_break {
+                            break err;
+                        }
+                    }
+                    Ok(None) => {
+                        break ActorError::with_message(
+                            ErrorCode::RemoteLinkUnreachable,
+                            format!("peer {} closed connection (EOF)", handle.peer_node_id),
+                        );
+                    }
+                    Err(err) => {
+                        break err;
+                    }
+                }
+            }
+        }
+    };
+
+    // Mark draining BEFORE awaiting `offloader.drain_all()` so fast same-NodeId
+    // restarts observe the dying incarnation instead of returning `NodeIdCollision`
+    // (`R2-BUG-02`). Allow normal FIFO completion until the drain deadline.
+    handle.mark_reader_draining();
+    let drain_grace = handle
+        .sys
+        .config()
+        .connection_timeout
+        .min(Duration::from_secs(5))
+        .max(Duration::from_millis(250));
+    if let Some((router, _)) = &mut offloader {
+        let _ = tokio::time::timeout(drain_grace, router.drain_all()).await;
+    }
+    // Revoke outstanding deliveries before ReaderExitGuard publishes closure.
+    drop(offloader);
+    exit_guard.close_reason = Some(close_reason);
+    drop(exit_guard);
+}
+
+#[cfg(test)]
+mod offload_tests {
+    use super::*;
+
+    #[test]
+    fn reserve_includes_the_incoming_frame_and_allows_one_oversized_frame() {
+        let router = OrderedOffloadRouter {
+            lanes: HashMap::new(),
+            shared: Arc::new(OffloadShared::default()),
+        };
+        assert!(router.has_capacity(MAX_OFFLOAD_PENDING_BYTES + 1, true));
+        router.shared.active_lanes.store(1, Ordering::Relaxed);
+        router
+            .shared
+            .pending_bytes
+            .store(MAX_OFFLOAD_PENDING_BYTES - 100, Ordering::Relaxed);
+        assert!(router.has_capacity(100, true));
+        assert!(!router.has_capacity(101, true));
+        assert!(!router.has_capacity(101, false));
+        router
+            .shared
+            .active_lanes
+            .store(MAX_OFFLOAD_LANES, Ordering::Relaxed);
+        assert!(!router.has_capacity(1, true));
+        assert!(router.has_capacity(1, false));
+    }
+
+    #[cfg(feature = "macros")]
+    #[tokio::test]
+    async fn drain_timeout_discards_queued_and_late_decoded_frames() {
+        use crate::config::{ActorSystemConfig, ListenConfig};
+        use crate::remote::frame::ResponseOkFrame;
+        use crate::request::{MessageId, anon_mail};
+        use raf_macros::Protocol;
+        use serde::{Deserialize, Deserializer, Serialize};
+        use std::sync::mpsc;
+
+        static ENTERED: AtomicUsize = AtomicUsize::new(0);
+        static GATE: OnceLock<Mutex<mpsc::Receiver<()>>> = OnceLock::new();
+        #[derive(Debug, Clone, Serialize)]
+        struct Delayed(u8);
+        impl<'de> Deserialize<'de> for Delayed {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = u8::deserialize(d)?;
+                ENTERED.fetch_add(1, Ordering::Release);
+                // Dropping the sender on any test failure also unblocks both workers.
+                let _ = GATE
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+                Ok(Self(value))
+            }
+        }
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct Ask(Delayed);
+        #[derive(Debug, Clone, Serialize, Deserialize, Protocol)]
+        #[protocol(name = "test.drain_timeout", remote)]
+        enum Slow {
+            Tell(Delayed),
+            #[request(reply = u32)]
+            Ask(Ask),
+        }
+
+        let (release, gate) = mpsc::channel();
+        GATE.set(Mutex::new(gate)).unwrap();
+        let timeout = Duration::from_secs(3);
+        let server = ActorSystem::new(ActorSystemConfig {
+            large_frame_decode_offload_bytes: Some(1),
+            heartbeat_interval: Duration::from_millis(100),
+            connection_timeout: Duration::from_millis(500),
+            ..Default::default()
+        })
+        .unwrap();
+        let client = ActorSystem::new(Default::default()).unwrap();
+        let ep = server
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let (actor, mut companion) = server.spawn_companion::<Slow>(Some(8)).unwrap();
+        server.publish(actor, ep).await.unwrap();
+        let proxy = client.remote_actor::<Slow>(ep.addr).await.unwrap();
+        let inbound = server
+            .remote_manager()
+            .get_connection(client.node_id())
+            .unwrap();
+        let outbound = client
+            .remote_manager()
+            .get_connection(server.node_id())
+            .unwrap();
+        let shared = inbound.offload.as_ref().unwrap();
+        let ac = client.async_client();
+        anon_mail(Delayed(1)).send(&proxy).unwrap();
+        let request = ac.mail(Ask(Delayed(2))).request(&proxy, timeout);
+        tokio::time::timeout(timeout, async {
+            while ENTERED.load(Ordering::Acquire) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // A response queued on the same (source, target) lane counts against
+        // the budget even though the response itself would never start a lane.
+        let running_bytes = shared.pending_bytes.load(Ordering::Acquire);
+        outbound
+            .send_control_frame(&WireFrame::ResponseOk(ResponseOkFrame {
+                source_actor: Some(ac.addr().actor_id),
+                dest_actor: proxy.addr().actor_id,
+                message_id: MessageId::from_raw(1),
+                priority: Priority::Normal,
+                payload: Bytes::from(vec![0; 4096]),
+            }))
+            .unwrap();
+        outbound.measure_ping_rtt(timeout).await.unwrap();
+        assert!(shared.pending_bytes.load(Ordering::Acquire) >= running_bytes + 4096);
+        inbound.close();
+        inbound.wait_reader_drained(timeout).await;
+        assert!(inbound.reader_drained.load(Ordering::Acquire));
+        assert_eq!(shared.active_lanes.load(Ordering::Acquire), 2);
+        assert_eq!(shared.pending_bytes.load(Ordering::Acquire), running_bytes);
+        drop(release);
+        tokio::time::timeout(timeout, async {
+            while shared.active_lanes.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(shared.pending_bytes.load(Ordering::Acquire), 0);
+        assert!(
+            companion.try_next().is_none(),
+            "retired connection delivered a late frame"
+        );
+        drop(request);
+        drop(companion);
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    }
+}

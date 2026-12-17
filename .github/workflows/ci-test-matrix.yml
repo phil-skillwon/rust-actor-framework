@@ -1,0 +1,113 @@
+name: CI Test Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msrv-1-100-1:
+    name: MSRV 1.100.1 (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-default-features
+            flags: "--no-default-features"
+          - name: default-macros
+            flags: ""
+          - name: io-metrics-serde-config
+            flags: "--features io,metrics,serde-config"
+          - name: remote-test-util
+            flags: "--features remote,test-util"
+          - name: all-features-tls
+            flags: "--all-features"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check & Test on MSRV 1.100.1
+        run: cargo test --workspace ${{ matrix.flags }}
+
+  stable-matrix:
+    name: Stable (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-default-features
+            flags: "--no-default-features"
+            profile: ""
+          - name: default-macros
+            flags: ""
+            profile: ""
+          - name: io-metrics-serde-config
+            flags: "--features io,metrics,serde-config"
+            profile: ""
+          - name: remote-test-util
+            flags: "--features remote,test-util"
+            profile: ""
+          - name: all-features-debug
+            flags: "--all-features"
+            profile: ""
+          - name: all-features-release
+            flags: "--all-features"
+            profile: "--release"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full test suite
+        run: cargo test --workspace ${{ matrix.profile }} ${{ matrix.flags }}
+
+      - name: Compile benchmarks
+        if: matrix.name == 'all-features-debug'
+        run: cargo bench --all-features --no-run
+
+      - name: Compile & smoke-run all workspace examples
+        if: matrix.name == 'all-features-debug'
+        run: bash scripts/smoke_run_examples.sh
+
+  loom-concurrency:
+    name: Loom Exhaustive Concurrency Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run loom_primitives
+        env:
+          RUSTFLAGS: "--cfg loom"
+        run: cargo test --release --test loom_primitives
+
+  miri-unsafe-audit:
+    name: Miri Unsafe Hot-Path Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Miri Dual-Mode (Stacked Borrows) hot-path & lockfree audit
+        run: >
+          cargo +nightly miri test --features remote --lib --
+          lockfree:: codec:: runtime::control_block:: actor::context::
+          actor::recipient:: mailbox:: request::pending:: remote::frame::
+
+      - name: Miri Dual-Mode (Tree Borrows) hot-path & lockfree audit
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+        run: >
+          cargo +nightly miri test --features remote --lib --
+          lockfree:: codec:: runtime::control_block:: actor::context::
+          actor::recipient:: mailbox:: request::pending:: remote::frame::

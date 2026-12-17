@@ -1,0 +1,18 @@
+# Enforce Unix LF line endings across all platforms (Linux, macOS, Windows)
+# so `rustfmt.toml` (`newline_style = "Unix"`), bash scripts (`scripts/*.sh`),
+# and `trybuild` stderr snapshots remain 100% consistent.
+* text=auto eol=lf
+
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.stderr text eol=lf
+*.svg text eol=lf
+*.png -text
+.gitignore text eol=lf
+.gitattributes text eol=lf

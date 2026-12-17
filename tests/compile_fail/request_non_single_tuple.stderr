@@ -1,0 +1,5 @@
+error: #[request] variants must be single-element tuple variants `Variant(ReqStruct)`
+ --> tests/compile_fail/request_non_single_tuple.rs:5:5
+  |
+5 |     #[request(reply = u32)]
+  |     ^

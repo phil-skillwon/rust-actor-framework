@@ -1,0 +1,182 @@
+{
+  "environment": {
+    "arch": "x86_64",
+    "logical_cpus": 56,
+    "os": "Linux",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "metrics": {
+    "b0_mailbox.16p1c_sustained_normal": {
+      "p99_ns": 1789.0,
+      "throughput_ops_s": 3932500.0
+    },
+    "b0_mailbox.1p1c_low_depth_pingpong": {
+      "p99_ns": 14123.0,
+      "throughput_ops_s": 208700.0
+    },
+    "b0_mailbox.1p1c_sustained_normal": {
+      "p99_ns": 343.0,
+      "throughput_ops_s": 10839600.0
+    },
+    "b0_mailbox.4p1c_mixed_10pct_high": {
+      "p99_ns": 1264.0,
+      "throughput_ops_s": 7730500.0
+    },
+    "b0_mailbox.4p1c_pure_high": {
+      "p99_ns": 1216.0,
+      "throughput_ops_s": 4916400.0
+    },
+    "b0_mailbox.4p1c_sustained_normal": {
+      "p99_ns": 589.0,
+      "throughput_ops_s": 6482000.0
+    },
+    "b0_mailbox.64p1c_sustained_normal": {
+      "p99_ns": 1934.0,
+      "throughput_ops_s": 4924000.0
+    },
+    "b0_mailbox.tokio_actor_wake_4p1c": {
+      "p99_ns": 264.0,
+      "throughput_ops_s": 4194600.0
+    },
+    "clock.raf_tokio_clock_buried_churn": {
+      "throughput_ops_s": 5302600.0
+    },
+    "clock.raf_tokio_clock_fire_due": {
+      "throughput_ops_s": 691340.0
+    },
+    "clock.raf_tokio_clock_schedule_cancel_1t": {
+      "throughput_ops_s": 1435230.0
+    },
+    "clock.raf_tokio_clock_schedule_cancel_4t": {
+      "throughput_ops_s": 730940.0
+    },
+    "codec_raf_binary.micro_bulk_1mb_bytes": {
+      "throughput_ops_s": 7435.5
+    },
+    "codec_raf_binary.micro_bulk_1mb_u64": {
+      "throughput_ops_s": 6853.24
+    },
+    "codec_raf_binary.micro_nested_book": {
+      "throughput_ops_s": 5227664.8
+    },
+    "codec_raf_binary.micro_small_32b": {
+      "throughput_ops_s": 30349013.66
+    },
+    "local.actor_fairness_8x": {
+      "min_max_ratio": 0.4499,
+      "throughput_ops_s": 10780700.0
+    },
+    "local.actor_spawn_stop": {
+      "throughput_ops_s": 91331.41
+    },
+    "local.actor_to_actor_ask": {
+      "p50_ns": 8133.0,
+      "p95_ns": 10020.0,
+      "p99_ns": 12532.0,
+      "throughput_ops_s": 119100.0
+    },
+    "local.fanout_shared_1kib_n64": {
+      "throughput_ops_s": 1497200.0
+    },
+    "local.fanout_shared_1kib_n8": {
+      "throughput_ops_s": 1422700.0
+    },
+    "local.registry_lifecycle_rss": {
+      "peak_rss_kib": 76992.0,
+      "throughput_ops_s": 90644.71
+    },
+    "local.tell_1v1_pingpong": {
+      "p50_ns": 3040.0,
+      "p95_ns": 7354.0,
+      "p99_ns": 8233.0,
+      "throughput_ops_s": 500700.0
+    },
+    "local.unicast_4p1c_mixed_high": {
+      "throughput_ops_s": 2646200.0
+    },
+    "local.unicast_4p1c_normal": {
+      "throughput_ops_s": 2471700.0
+    },
+    "message_id_slot_gen64.fanout_8_inflight_local": {
+      "throughput_ops_s": 81316100.0
+    },
+    "message_id_slot_gen64.high_256_inflight_ooo_stale": {
+      "throughput_ops_s": 81599800.0
+    },
+    "message_id_slot_gen64.mixed_burst_churn_4_vs_48": {
+      "throughput_ops_s": 81301000.0
+    },
+    "message_id_slot_gen64.quota_1024_inflight_remote_verify": {
+      "throughput_ops_s": 67899400.0
+    },
+    "message_id_slot_gen64.seq_1_inflight_local": {
+      "throughput_ops_s": 60910900.0
+    },
+    "remote_mtls.raf_binary_bulk_1mb_bytes": {
+      "allocs_per_op": 338.66,
+      "p50_ns": 4010490.0,
+      "p99_ns": 5291880.0,
+      "throughput_ops_s": 233.76
+    },
+    "remote_mtls.raf_binary_bulk_1mb_u64": {
+      "allocs_per_op": 354.76,
+      "p50_ns": 4866170.0,
+      "p99_ns": 5432170.0,
+      "throughput_ops_s": 204.12
+    },
+    "remote_mtls.raf_binary_bulk_1mb_zc": {
+      "allocs_per_op": 337.02,
+      "p50_ns": 3420560.0,
+      "p99_ns": 3499090.0,
+      "throughput_ops_s": 293.13
+    },
+    "remote_mtls.raf_binary_nested_book": {
+      "allocs_per_op": 22.06,
+      "p50_ns": 127710.0,
+      "p99_ns": 145410.0,
+      "throughput_ops_s": 7726.08
+    },
+    "remote_mtls.raf_binary_small_32b": {
+      "allocs_per_op": 16.07,
+      "p50_ns": 137390.0,
+      "p99_ns": 159440.0,
+      "throughput_ops_s": 7320.6
+    },
+    "remote_tcp.raf_binary_bulk_1mb_bytes": {
+      "allocs_per_op": 27.06,
+      "p50_ns": 1832600.0,
+      "p99_ns": 1911770.0,
+      "throughput_ops_s": 543.11
+    },
+    "remote_tcp.raf_binary_bulk_1mb_u64": {
+      "allocs_per_op": 27.06,
+      "p50_ns": 2326240.0,
+      "p99_ns": 2581800.0,
+      "throughput_ops_s": 444.49
+    },
+    "remote_tcp.raf_binary_bulk_1mb_zc": {
+      "allocs_per_op": 24.07,
+      "p50_ns": 1584700.0,
+      "p99_ns": 1640400.0,
+      "throughput_ops_s": 643.55
+    },
+    "remote_tcp.raf_binary_nested_book": {
+      "allocs_per_op": 18.06,
+      "p50_ns": 63760.0,
+      "p99_ns": 73460.0,
+      "throughput_ops_s": 15598.21
+    },
+    "remote_tcp.raf_binary_small_32b": {
+      "allocs_per_op": 12.06,
+      "p50_ns": 60110.0,
+      "p99_ns": 68110.0,
+      "throughput_ops_s": 16637.88
+    }
+  },
+  "schema_version": 1,
+  "thresholds": {
+    "p99_rise_fail_pct": 10.0,
+    "rss_rise_review_pct": 10.0,
+    "throughput_drop_fail_pct": 5.0
+  }
+}

@@ -1,0 +1,25 @@
+error[E0521]: borrowed data escapes outside of method
+  --> tests/compile_fail/request_future_escape.rs:32:9
+   |
+28 |       async fn handle_escape(&mut self, ctx: &mut Context<Self>, target: ActorRef<TargetProto>) {
+   |                                         ---  - let's call the lifetime of this reference `'1`
+   |                                         |
+   |                                         `ctx` is only valid in the method body
+...
+32 | /         ctx.spawn_detached(async move {
+33 | |             let _ = fut.await;
+34 | |         });
+   | |          ^
+   | |          |
+   | |__________`ctx` escapes the method body here
+   |            argument requires that `'1` must outlive `'static`
+   |
+note: `'static` lifetime requirement from `raf::Context::<A>::spawn_detached` introduced here
+  --> src/actor/context.rs
+   |
+   | impl<A: Actor> Context<A> {
+...
+   |     pub fn spawn_detached<Fut>(&self, fut: Fut) -> DetachedHandle
+   |     where
+   |         Fut: Future<Output = ()> + Send + 'static,
+   |                                           ^^^^^^^ lifetime requirement introduced here

@@ -1,0 +1,436 @@
+//! Asynchronous DNS / hostname validation, resolution, and Happy-Eyeballs TCP
+//! connector (Stage 2 `S46`, RFC 1123 + RFC 8305).
+//!
+//! Pure `SocketAddr` endpoints bypass DNS resolution completely with zero extra
+//! overhead. Hostname endpoints resolve asynchronously via
+//! `tokio::net::lookup_host` and interleave IPv6/IPv4 candidates with staggered
+//! concurrent connection attempts so unreachable address families never stall
+//! connection establishment.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+
+use crate::error::{ActorError, ErrorCode};
+use crate::remote::EndpointAddr;
+use crate::remote::transport::{configure_tcp_stream, connect_tcp};
+
+/// Maximum legal DNS hostname length in bytes (RFC 1035 / RFC 1123).
+pub(crate) const MAX_HOSTNAME_LEN: usize = 253;
+
+/// Maximum legal length of a single DNS label between dots (RFC 1035).
+const MAX_LABEL_LEN: usize = 63;
+
+/// Stagger delay between interleaved address-family dials (RFC 8305 Happy Eyeballs).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
+
+/// Validates an RFC 1123 DNS hostname (length `1..=253`, ASCII `[A-Za-z0-9.-]`,
+/// labels `1..=63` bytes neither starting nor ending with `-`, no empty labels,
+/// no control/whitespace/URI/port characters).
+pub(crate) fn validate_hostname_with_code(host: &str, code: ErrorCode) -> Result<(), ActorError> {
+    if host.is_empty() || host.len() > MAX_HOSTNAME_LEN {
+        return Err(ActorError::with_message(
+            code,
+            format!(
+                "invalid hostname length {}: must be in 1..={MAX_HOSTNAME_LEN}",
+                host.len()
+            ),
+        ));
+    }
+    if !host.is_ascii() {
+        return Err(ActorError::with_message(
+            code,
+            "hostname must contain only ASCII characters",
+        ));
+    }
+
+    // Permit at most one trailing dot for FQDN form (e.g. `localhost.`),
+    // rejecting bare `.` and double trailing `..`.
+    let trimmed = if let Some(stripped) = host.strip_suffix('.') {
+        if stripped.is_empty() || stripped.ends_with('.') {
+            return Err(ActorError::with_message(
+                code,
+                format!("invalid hostname `{host}`: empty trailing label"),
+            ));
+        }
+        stripped
+    } else {
+        host
+    };
+
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > MAX_LABEL_LEN {
+            return Err(ActorError::with_message(
+                code,
+                format!(
+                    "invalid hostname `{host}`: label length {} not in 1..={MAX_LABEL_LEN}",
+                    label.len()
+                ),
+            ));
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err(ActorError::with_message(
+                code,
+                format!("invalid hostname `{host}`: label `{label}` cannot start or end with '-'"),
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(ActorError::with_message(
+                code,
+                format!("invalid hostname `{host}`: contains disallowed character"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates a configuration hostname, returning `ErrorCode::InvalidArgument` on error.
+#[inline]
+pub(crate) fn validate_hostname(host: &str) -> Result<(), ActorError> {
+    validate_hostname_with_code(host, ErrorCode::InvalidArgument)
+}
+
+/// Validates an untrusted wire hostname, returning `ErrorCode::SerializationFailed` on error.
+///
+/// Rejects unroutable IPv4/IPv6 literal strings (`0.0.0.0`, multicast, broadcast)
+/// so a malicious peer cannot bypass `WireActorRef` socket IP validation via
+/// `FLAG_HOST_ADDR` (`R2-BUG-08`).
+#[inline]
+pub(crate) fn validate_wire_hostname(host: &str) -> Result<(), ActorError> {
+    validate_hostname_with_code(host, ErrorCode::SerializationFailed)?;
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let check_ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            v4 => v4,
+        };
+        let is_broadcast = matches!(check_ip, IpAddr::V4(v4) if v4.is_broadcast());
+        if check_ip.is_unspecified() || check_ip.is_multicast() || is_broadcast {
+            return Err(ActorError::with_message(
+                ErrorCode::SerializationFailed,
+                format!(
+                    "invalid wire hostname `{host}`: unspecified, multicast, and broadcast IP literals are forbidden"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Interleaves IPv4 and IPv6 addresses in RFC 8305 order starting with the
+/// family of the first address returned by the OS resolver, deduplicating
+/// exact `SocketAddr` duplicates while preserving relative preference.
+fn interleave_address_families(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut first_is_v6: Option<bool> = None;
+
+    for addr in addrs {
+        let is_v6 = addr.is_ipv6();
+        let first_v6 = *first_is_v6.get_or_insert(is_v6);
+        let bucket = if is_v6 == first_v6 {
+            &mut primary
+        } else {
+            &mut secondary
+        };
+        if !bucket.contains(&addr) {
+            bucket.push(addr);
+        }
+    }
+
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    loop {
+        let a = p.next();
+        let b = s.next();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(addr) = a {
+            out.push(addr);
+        }
+        if let Some(addr) = b {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Asynchronously resolves an [`EndpointAddr`] into ordered candidate
+/// [`SocketAddr`]s bounded by `timeout`.
+///
+/// Pure [`EndpointAddr::Socket`] values bypass DNS entirely.
+pub(crate) async fn resolve_endpoint(
+    target: &EndpointAddr,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, ActorError> {
+    match target {
+        EndpointAddr::Socket(addr) => Ok(vec![*addr]),
+        EndpointAddr::Host { host, port } => {
+            if *port == 0 {
+                return Err(ActorError::with_message(
+                    ErrorCode::InvalidArgument,
+                    format!("target port for host `{host}` must be >= 1"),
+                ));
+            }
+            // Fast path: allow explicit IP literals passed to `tcp_host`/`tls_host`
+            // without incurring a DNS lookup.
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Ok(vec![SocketAddr::new(ip, *port)]);
+            }
+            validate_hostname(host)?;
+
+            let lookup_res =
+                tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_ref(), *port)))
+                    .await
+                    .map_err(|_| {
+                        ActorError::with_message(
+                            ErrorCode::ConnectionTimeout,
+                            format!("DNS lookup for {host}:{port} timed out after {timeout:?}"),
+                        )
+                    })?
+                    .map_err(|err| {
+                        ActorError::with_message(
+                            ErrorCode::NoRouteToReceivingNode,
+                            format!("DNS lookup for {host}:{port} failed: {err}"),
+                        )
+                    })?;
+
+            let candidates = interleave_address_families(lookup_res);
+            if candidates.is_empty() {
+                return Err(ActorError::with_message(
+                    ErrorCode::NoRouteToReceivingNode,
+                    format!("DNS lookup for {host}:{port} returned zero addresses"),
+                ));
+            }
+            Ok(candidates)
+        }
+    }
+}
+
+/// Connects a TCP stream to `target` bounded by `timeout` (enabling `TCP_NODELAY`),
+/// returning both the connected [`TcpStream`] and the concrete remote [`SocketAddr`].
+///
+/// For multi-address DNS targets, uses RFC 8305 Happy-Eyeballs staggered
+/// concurrent dialing across interleaved address families.
+pub(crate) async fn connect_tcp_endpoint(
+    target: &EndpointAddr,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr), ActorError> {
+    if let EndpointAddr::Socket(addr) = target {
+        let stream = connect_tcp(*addr, timeout).await?;
+        return Ok((stream, *addr));
+    }
+
+    let deadline = Instant::now().checked_add(timeout);
+    let candidates = resolve_endpoint(target, timeout).await?;
+
+    if candidates.len() == 1 {
+        let addr = candidates[0];
+        let rem = match deadline {
+            Some(d) => {
+                let r = d.saturating_duration_since(Instant::now());
+                if r.is_zero() {
+                    return Err(ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!("TCP connect to {target} timed out after {timeout:?}"),
+                    ));
+                }
+                r
+            }
+            None => timeout,
+        };
+        let stream = connect_tcp(addr, rem).await?;
+        return Ok((stream, addr));
+    }
+
+    let mut pending: JoinSet<Result<(TcpStream, SocketAddr), (SocketAddr, std::io::Error)>> =
+        JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<(SocketAddr, std::io::Error)> = None;
+    let mut last_join_err: Option<String> = None;
+
+    loop {
+        if let Some(d) = deadline
+            && Instant::now() >= d
+        {
+            pending.abort_all();
+            return Err(ActorError::with_message(
+                ErrorCode::ConnectionTimeout,
+                format!("TCP connect to {target} timed out after {timeout:?}"),
+            ));
+        }
+
+        if next_idx < candidates.len() {
+            let addr = candidates[next_idx];
+            next_idx += 1;
+            pending.spawn(async move {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => Ok((stream, addr)),
+                    Err(err) => Err((addr, err)),
+                }
+            });
+        } else if pending.is_empty() {
+            let detail = match (last_err, last_join_err) {
+                (Some((addr, err)), _) => format!("last attempt {addr}: {err}"),
+                (None, Some(jerr)) => format!("connect task failed: {jerr}"),
+                (None, None) => "all resolved addresses failed".to_owned(),
+            };
+            return Err(ActorError::with_message(
+                ErrorCode::NoRouteToReceivingNode,
+                format!("TCP connect to {target} failed: {detail}"),
+            ));
+        }
+
+        let wait_window = match deadline {
+            Some(d) => {
+                let rem = d.saturating_duration_since(Instant::now());
+                if next_idx < candidates.len() {
+                    Some(rem.min(HAPPY_EYEBALLS_DELAY))
+                } else {
+                    Some(rem)
+                }
+            }
+            None => {
+                if next_idx < candidates.len() {
+                    Some(HAPPY_EYEBALLS_DELAY)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let next_event = match wait_window {
+            Some(w) => tokio::time::timeout(w, pending.join_next()).await,
+            None => Ok(pending.join_next().await),
+        };
+
+        match next_event {
+            Ok(Some(Ok(Ok((stream, addr))))) => {
+                pending.abort_all();
+                configure_tcp_stream(&stream)?;
+                return Ok((stream, addr));
+            }
+            Ok(Some(Ok(Err(err)))) => {
+                last_err = Some(err);
+                // Immediately launch next candidate on fast failure (e.g. ECONNREFUSED on ::1).
+            }
+            Ok(Some(Err(join_err))) => {
+                log::warn!(
+                    "Happy-Eyeballs TCP connect task for {target} exited abnormally: {join_err}"
+                );
+                last_join_err = Some(join_err.to_string());
+            }
+            Ok(None) => {}
+            Err(_) => {
+                // Stagger window elapsed while earlier attempt(s) still pending;
+                // loop checks overall deadline and starts the next candidate.
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::remote::transport::bind_tcp_listener;
+
+    #[test]
+    fn hostname_validation_enforces_rfc1123_and_length_bounds() {
+        for valid in [
+            "localhost",
+            "localhost.",
+            "a",
+            "127.0.0.1",
+            "worker-0.raf-headless.prod.svc.cluster.local",
+            &"a".repeat(63),
+            &format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(61)
+            ),
+        ] {
+            assert!(
+                validate_hostname(valid).is_ok(),
+                "expected valid hostname: `{valid}`"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            ".localhost",
+            "localhost..",
+            "a..b",
+            "-leading",
+            "trailing-",
+            "a.-bad.b",
+            "a.bad-.b",
+            "bad host",
+            "bad:9000",
+            "bad/path",
+            "bad\0nul",
+            "bad_underscore",
+            "non-ascii-é",
+            &"a".repeat(64),
+            &format!(
+                "{}.{}.{}.{}",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(62)
+            ),
+        ] {
+            assert_eq!(
+                validate_hostname(invalid).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "expected invalid hostname: `{invalid}`"
+            );
+            assert_eq!(
+                validate_wire_hostname(invalid).unwrap_err().code,
+                ErrorCode::SerializationFailed,
+                "expected wire SerializationFailed for `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn interleave_address_families_alternates_and_deduplicates() {
+        let v6_1: SocketAddr = "[::1]:9000".parse().unwrap();
+        let v6_2: SocketAddr = "[::2]:9000".parse().unwrap();
+        let v4_1: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let v4_2: SocketAddr = "127.0.0.2:9000".parse().unwrap();
+
+        let ordered = interleave_address_families([v6_1, v6_2, v6_1, v4_1, v4_2, v4_1]);
+        assert_eq!(ordered, vec![v6_1, v4_1, v6_2, v4_2]);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_connects_localhost_to_ipv4_listener() {
+        let listener =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let bound = listener.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let target = EndpointAddr::from(("localhost", bound.port()));
+        let (stream, connected_addr) = connect_tcp_endpoint(&target, Duration::from_secs(5))
+            .await
+            .expect("localhost connect to IPv4 listener must succeed via Happy Eyeballs");
+        assert!(stream.nodelay().unwrap());
+        assert_eq!(connected_addr.port(), bound.port());
+        let _ = accept_task.await.unwrap();
+    }
+}

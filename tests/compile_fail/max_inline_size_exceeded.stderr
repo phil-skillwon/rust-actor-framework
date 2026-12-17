@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: Protocol enum size exceeds #[protocol(max_inline_size = ...)]; consider boxing large variants
+ --> tests/compile_fail/max_inline_size_exceeded.rs:3:10
+  |
+3 | #[derive(Protocol)]
+  |          ^^^^^^^^ evaluation of `_` failed here

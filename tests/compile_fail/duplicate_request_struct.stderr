@@ -1,0 +1,5 @@
+error: duplicate #[request] payload struct within the same Protocol; each request struct may appear in at most one #[request] variant
+  --> tests/compile_fail/duplicate_request_struct.rs:10:12
+   |
+10 |     Second(SharedReq),
+   |            ^^^^^^^^^

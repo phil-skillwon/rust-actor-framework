@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 Versions `0.1.0` and `0.2.0` below describe internal development milestones.
 The initial public GitHub and crates.io release is `0.3.0`.
 
+## [Unreleased]
+
+### Changed
+- TLS now reads PEM certificate chains and private keys directly with `rustls-pki-types`. Inputs with multiple private keys are still rejected.
+- Removed the unused Criterion development dependency and its transitive CLI parser. The `remote` feature retains the Bincode 1.x wire format and Serde adapter. The dependency audit exempts only the [Bincode maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2025-0141.html).
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

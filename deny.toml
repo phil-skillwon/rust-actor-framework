@@ -1,5 +1,4 @@
-# cargo-deny configuration enforcing RAF dependency, license, and MSRV boundaries
-# (SPEC §16.5, engineering/06-ci-and-release.md §2.1).
+# RAF dependency and license policy. See doc/spec/06-engineering/SPEC.md.
 
 [graph]
 targets = [
@@ -10,7 +9,10 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # Revisit when a replacement passes the wire, borrowing and resource-limit tests.
+    { id = "RUSTSEC-2025-0141", reason = "Retain bincode 1 for the remote Serde codec's fixed-width wire format and bounded BincodeRead adapter. This advisory reports discontinued maintenance." },
+]
 
 [licenses]
 version = 2

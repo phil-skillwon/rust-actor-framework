@@ -8,6 +8,35 @@ use raf::codec::{DecodeCtx, EncodeCtx, WireDecode, WireEncode};
 use raf::id::ExportGeneration;
 use raf::prelude::*;
 
+#[tokio::test]
+async fn bincode_preserves_fixed_width_wire_bytes_and_borrowed_str_visits() {
+    // An owned result may still rely on borrowing input during deserialization.
+    #[derive(Debug, PartialEq)]
+    struct TextLen(usize);
+
+    impl<'de> serde::Deserialize<'de> for TextLen {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            <&str>::deserialize(de).map(|s| Self(s.len()))
+        }
+    }
+
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    let value: Result<(), (u16, &str)> = Err((0x1234, "RAF"));
+    let mut dst = BytesMut::new();
+    BincodeCodec::encode(&value, &mut dst, &mut EncodeCtx::new(&sys)).unwrap();
+    // v0.3.0: u32 discriminant, u16 value, u64 string length, UTF-8 payload.
+    let expected = b"\x01\0\0\0\x34\x12\x03\0\0\0\0\0\0\0RAF";
+    assert_eq!(dst.as_ref(), expected);
+
+    dst.extend_from_slice(b"tail");
+    let mut src = dst.as_ref();
+    let decoded: Result<(), (u16, TextLen)> =
+        BincodeCodec::decode(&mut src, &mut DecodeCtx::new(&sys)).unwrap();
+    assert_eq!(decoded, Err((0x1234, TextLen(3))));
+    assert_eq!(src, b"tail");
+    sys.shutdown().await.unwrap();
+}
+
 fn roundtrip<T>(sys: &ActorSystem, value: T)
 where
     T: WireEncode + WireDecode + PartialEq + std::fmt::Debug,

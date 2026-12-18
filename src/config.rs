@@ -9,7 +9,7 @@ use std::fmt;
 #[cfg(feature = "tls")]
 use std::fs;
 #[cfg(feature = "tls")]
-use std::io::{self, BufReader};
+use std::io;
 #[cfg(feature = "remote")]
 use std::net::SocketAddr;
 #[cfg(feature = "tls")]
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "tls")]
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 #[cfg(feature = "tls")]
 use tokio_rustls::rustls;
 
@@ -1046,7 +1046,7 @@ impl TlsIdentity {
     /// Parses a PEM-encoded certificate chain and private key from memory.
     ///
     /// PKCS8 PEM private keys are recommended (`-----BEGIN PRIVATE KEY-----`),
-    /// though PKCS1 and SEC1 keys accepted by `rustls-pemfile` are also parsed.
+    /// though PKCS1 and SEC1 keys are also supported.
     pub fn from_pem(cert_chain_pem: &[u8], private_key_pem: &[u8]) -> Result<Self, TlsConfigError> {
         let cert_chain = parse_pem_certs(cert_chain_pem)?;
         let private_key = parse_pem_private_key(private_key_pem)?;
@@ -1458,12 +1458,9 @@ impl TlsClientConfig {
 
 #[cfg(feature = "tls")]
 fn parse_pem_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
-    let mut reader = BufReader::new(pem);
-    let mut certs = Vec::new();
-    for item in rustls_pemfile::certs(&mut reader) {
-        let cert = item.map_err(|e| TlsConfigError::InvalidCertificateChain(e.to_string()))?;
-        certs.push(cert);
-    }
+    let certs = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TlsConfigError::InvalidCertificateChain(e.to_string()))?;
     if certs.is_empty() {
         return Err(TlsConfigError::InvalidCertificateChain(
             "no PEM certificates found".to_owned(),
@@ -1474,19 +1471,20 @@ fn parse_pem_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsConfig
 
 #[cfg(feature = "tls")]
 fn parse_pem_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsConfigError> {
-    let mut reader = BufReader::new(pem);
-    let first = rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| TlsConfigError::InvalidPrivateKey(e.to_string()))?
+    let mut keys = PrivateKeyDer::pem_slice_iter(pem)
+        .map(|key| key.map_err(|e| TlsConfigError::InvalidPrivateKey(e.to_string())));
+    let first = keys
+        .next()
+        .transpose()?
         .ok_or_else(|| TlsConfigError::InvalidPrivateKey("no PEM private key found".to_owned()))?;
 
     // Reject ambiguous PEM inputs carrying more than one private key.
-    match rustls_pemfile::private_key(&mut reader) {
-        Ok(Some(_)) => Err(TlsConfigError::InvalidPrivateKey(
+    if keys.next().transpose()?.is_some() {
+        return Err(TlsConfigError::InvalidPrivateKey(
             "multiple private keys found in PEM input".to_owned(),
-        )),
-        Ok(None) => Ok(first),
-        Err(e) => Err(TlsConfigError::InvalidPrivateKey(e.to_string())),
+        ));
     }
+    Ok(first)
 }
 
 #[inline]
@@ -1651,6 +1649,33 @@ mod tests {
                 .code,
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_pem_checks_the_entire_chain_and_key_input() {
+        let leaf = rcgen::generate_simple_self_signed(vec!["leaf.local".into()]).unwrap();
+        let issuer = rcgen::generate_simple_self_signed(vec!["issuer.local".into()]).unwrap();
+        let chain = format!("{}{}", leaf.cert.pem(), issuer.cert.pem());
+        let key = leaf.key_pair.serialize_pem();
+        let id = TlsIdentity::from_pem(chain.as_bytes(), key.as_bytes()).unwrap();
+        assert_eq!(
+            id.cert_chain,
+            [leaf.cert.der().clone(), issuer.cert.der().clone()]
+        );
+        assert_eq!(TlsCaBundle::from_pem(chain.as_bytes()).unwrap().len(), 2);
+
+        let bad_chain =
+            format!("{chain}-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n");
+        assert!(matches!(
+            TlsCaBundle::from_pem(bad_chain.as_bytes()),
+            Err(TlsConfigError::InvalidCertificateChain(_))
+        ));
+        let bad_key = format!("{key}-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n");
+        assert!(matches!(
+            TlsIdentity::from_pem(chain.as_bytes(), bad_key.as_bytes()),
+            Err(TlsConfigError::InvalidPrivateKey(_))
+        ));
     }
 
     #[cfg(feature = "tls")]

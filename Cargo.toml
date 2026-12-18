@@ -60,7 +60,6 @@ tls = [
     "remote",
     "dep:tokio-rustls",
     "dep:rustls-pki-types",
-    "dep:rustls-pemfile",
 ]
 tls-native-roots = ["tls", "dep:rustls-native-certs"]
 io = [
@@ -87,8 +86,7 @@ bincode = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 socket2 = { version = "0.5", features = ["all"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
-rustls-pki-types = { version = "1", optional = true }
-rustls-pemfile = { version = "2", optional = true }
+rustls-pki-types = { version = "1.9", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 metrics = { version = "0.24", optional = true }
 
@@ -97,7 +95,6 @@ loom = "0.7"
 concurrent-queue = { version = "2", features = ["loom"] }
 
 [dev-dependencies]
-criterion = "0.5"
 loom = "0.7"
 trybuild = "1.0"
 rcgen = "0.13"

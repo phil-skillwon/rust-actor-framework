@@ -36,3 +36,9 @@ Raw tournament archives and machine-specific working files are maintained in
 the separate internal archive. Public benchmark changes should include a
 reproducible workload, documented test conditions, and a reviewed summary of
 the results.
+
+## Experimental codecs
+
+The repository includes a [standalone wincode comparison](https://github.com/rust-actor-framework/rust-actor-framework/tree/main/experiments/raf-wincode)
+with paired encode, decode, TCP and mutual TLS measurements. It runs separately
+from the release workspace and does not update the CI baseline.

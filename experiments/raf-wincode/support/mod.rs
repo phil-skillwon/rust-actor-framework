@@ -1,0 +1,349 @@
+//! Shared, finite message schemas used by both codecs and the integration tests.
+
+use std::any::Any;
+use std::net::{Ipv4Addr, SocketAddr};
+
+use bytes::{Bytes, BytesMut};
+use raf::codec::wire_buf::{get_u8, get_u32_le, get_u64_le, take_slice};
+use raf::prelude::*;
+use raf_wincode::{WincodeCodec, WincodePayload};
+use wincode::{SchemaRead, SchemaWrite};
+
+macro_rules! owned_view {
+    () => {
+        type View<'de> = Self;
+
+        fn from_view(value: Self, _: &DecodeCtx<'_>) -> Self {
+            value
+        }
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub struct Tick {
+    pub id: u64,
+    pub timestamp: u64,
+    pub price: f64,
+    pub volume: u32,
+    pub flags: u32,
+}
+
+impl WincodePayload for Tick {
+    owned_view!();
+    const DEPTH: u8 = 1;
+
+    fn check_encode(&self, _: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+        Ok(())
+    }
+
+    fn check_decode(_: &[u8], _: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+        // No variable-length fields. The exact decoder checks the fixed body.
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub enum Side {
+    Bid,
+    Ask,
+    Cross { imbalance: i64 },
+}
+
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub struct Header {
+    pub venue: u32,
+    pub symbol: u64,
+    pub sequence: u64,
+    pub side: Side,
+}
+
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub struct Level {
+    pub price: f64,
+    pub volume: u64,
+    pub orders: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub struct Book {
+    pub header: Header,
+    pub description: Option<String>,
+    pub levels: Vec<Level>,
+}
+
+impl Book {
+    pub fn sample() -> Self {
+        Self {
+            header: Header {
+                venue: 7,
+                symbol: 9001,
+                sequence: 123456,
+                side: Side::Cross { imbalance: -1250 },
+            },
+            description: Some("NASDAQ-ITCH-01".to_owned()),
+            levels: (0..16)
+                .map(|i| Level {
+                    price: 100.0 + f64::from(i) * 0.05,
+                    volume: 1000 + u64::from(i) * 50,
+                    orders: 3 + i,
+                })
+                .collect(),
+        }
+    }
+}
+
+// The default wincode schema uses little-endian u64 counts. Prove the full
+// fixed-width range is present before the schema decoder can allocate.
+fn collection(src: &mut &[u8], width: usize, ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+    let count = usize::try_from(get_u64_le(src)?)
+        .map_err(|_| ActorError::new(ErrorCode::CollectionTooLarge))?;
+    ctx.check_collection_len(count, src.len(), width)?;
+    take_slice(src, count * width)?;
+    Ok(())
+}
+
+impl WincodePayload for Book {
+    owned_view!();
+    const DEPTH: u8 = 3; // Book / Header / Side or Book / Vec / Level
+
+    fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+        if let Some(tag) = &self.description {
+            ctx.consume_collection_elements(tag.len())?;
+        }
+        ctx.consume_collection_elements(self.levels.len())
+    }
+
+    fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+        take_slice(&mut src, 4 + 8 + 8)?;
+        match get_u32_le(&mut src)? {
+            0 | 1 => {}
+            2 => {
+                take_slice(&mut src, 8)?;
+            }
+            _ => return Err(ActorError::new(ErrorCode::SerializationFailed)),
+        }
+        match get_u8(&mut src)? {
+            0 => {}
+            1 => collection(&mut src, 1, ctx)?,
+            _ => return Err(ActorError::new(ErrorCode::SerializationFailed)),
+        }
+        collection(&mut src, 8 + 8 + 4, ctx)
+    }
+}
+
+macro_rules! bulk {
+    ($name:ident, $ty:ty, $width:literal, $view:ident) => {
+        #[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+        pub struct $name {
+            pub tag: u64,
+            pub data: $ty,
+        }
+
+        impl WincodePayload for $name {
+            $view!();
+            const DEPTH: u8 = 2;
+
+            fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+                ctx.consume_collection_elements(self.data.len())
+            }
+
+            fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+                take_slice(&mut src, 8)?;
+                collection(&mut src, $width, ctx)
+            }
+        }
+    };
+}
+
+bulk!(Numbers, Vec<u32>, 4, owned_view);
+bulk!(Words, Vec<u64>, 8, owned_view);
+bulk!(Blob, Vec<u8>, 1, owned_view);
+bulk!(SharedBlob, Bytes, 1, owned_view);
+
+// Same wire layout as SharedBlob. Borrow the slice during decoding so RAF can
+// share its backing frame when the retained slack is small enough.
+macro_rules! borrowed_view {
+    () => {
+        type View<'de> = (u64, &'de [u8]);
+
+        fn from_view((tag, bytes): Self::View<'_>, ctx: &DecodeCtx<'_>) -> Self {
+            Self {
+                tag,
+                data: ctx.slice_or_copy(bytes),
+            }
+        }
+    };
+}
+bulk!(BorrowedBlob, Bytes, 1, borrowed_view);
+
+// Keep request IDs, types, replies and handler bodies identical across peers.
+// 0x5743 is a local experiment ID, with no reservation in RAF's CodecId.
+macro_rules! echo_protocols {
+    ($($id:literal => $name:ident, $handler:ident);+ $(;)?) => {
+        #[derive(Protocol, Debug, PartialEq)]
+        #[protocol(name = "bench.wire.binary", codec = "raf_binary", remote)]
+        pub enum Binary {
+            $(#[variant(id = $id)] #[request(reply = $name)] $name($name),)+
+        }
+
+        #[derive(Protocol, Debug, PartialEq)]
+        #[protocol(name = "bench.wire.wincode", codec = 22339, remote = "manual")]
+        pub enum Candidate {
+            $(#[variant(id = $id)] #[request(reply = $name)] $name($name),)+
+        }
+
+        impl RemoteProtocol for Candidate {
+            fn encode_variant(msg: &Self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>)
+                -> Result<VariantId, ActorError>
+            {
+                match msg {
+                    $(Self::$name(value) => WincodeCodec::encode(value, dst, ctx)?,)+
+                }
+                Ok(msg.variant_id())
+            }
+
+            fn decode_variant(id: VariantId, src: &mut &[u8], ctx: &mut DecodeCtx<'_>)
+                -> Result<Self, ActorError>
+            {
+                match id.as_u32() {
+                    $($id => WincodeCodec::decode(src, ctx).map(Self::$name),)+
+                    _ => Err(ActorError::new(ErrorCode::ProtocolMismatch)),
+                }
+            }
+
+            fn encode_reply_for_variant(id: VariantId, value: &dyn Any, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>)
+                -> Result<(), ActorError>
+            {
+                match id.as_u32() {
+                    $($id => WincodeCodec::encode(
+                        value.downcast_ref::<$name>().ok_or_else(|| ActorError::new(ErrorCode::ProtocolMismatch))?, dst, ctx),)+
+                    _ => Err(ActorError::new(ErrorCode::ProtocolMismatch)),
+                }
+            }
+        }
+
+        $(
+            impl RemoteRequestMessage<Candidate> for $name {
+                fn encode_reply(value: &Self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+                    WincodeCodec::encode(value, dst, ctx)
+                }
+
+                fn decode_reply(src: &mut &[u8], ctx: &mut DecodeCtx<'_>) -> Result<Self, ActorError> {
+                    WincodeCodec::decode(src, ctx)
+                }
+            }
+        )+
+
+        struct BinaryEcho;
+        impl Actor for BinaryEcho { type Protocol = Binary; }
+        impl BinaryHandler for BinaryEcho {
+            $(fn $handler(&mut self, _: &mut Context<Self>, value: $name) -> $name { value })+
+        }
+
+        struct CandidateEcho;
+        impl Actor for CandidateEcho { type Protocol = Candidate; }
+        impl CandidateHandler for CandidateEcho {
+            $(fn $handler(&mut self, _: &mut Context<Self>, value: $name) -> $name { value })+
+        }
+    };
+}
+
+echo_protocols! {
+    1 => Tick, handle_tick;
+    2 => Book, handle_book;
+    3 => Numbers, handle_numbers;
+    4 => Words, handle_words;
+    5 => Blob, handle_blob;
+    6 => SharedBlob, handle_shared_blob;
+    7 => BorrowedBlob, handle_borrowed_blob;
+}
+
+fn credentials() -> (TlsServerConfig, TlsClientConfig) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = params.self_signed(&ca_key).unwrap();
+    let roots = TlsCaBundle::from_pem(ca.pem().as_bytes()).unwrap();
+    let identity = |name: &str| {
+        let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+        TlsIdentity::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap()
+    };
+    (
+        TlsServerConfig::new(identity("server")).with_client_ca(roots.clone()),
+        TlsClientConfig::new(roots).with_identity(identity("client")),
+    )
+}
+
+/// Two independent RAF nodes and one shared connection for both protocols.
+pub struct Pair {
+    pub client: ActorSystem,
+    server: ActorSystem,
+    pub binary: ActorRef<Binary>,
+    pub candidate: ActorRef<Candidate>,
+}
+
+impl Pair {
+    pub fn open(mtls: bool) -> Self {
+        let system = || {
+            ActorSystem::new(ActorSystemConfig {
+                worker_threads: Some(2),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let server = system();
+        let client = system();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let (listen, tls) = if mtls {
+            let (server, client) = credentials();
+            (ListenConfig::tls(addr, server), Some(client))
+        } else {
+            (ListenConfig::tcp(addr), None)
+        };
+        let ep = server.block_on(async {
+            let ep = server.open(listen).await.unwrap();
+            let binary = server.spawn_ready(BinaryEcho).await.unwrap();
+            let candidate = server.spawn_ready(CandidateEcho).await.unwrap();
+            server.publish_named("binary", binary, ep).await.unwrap();
+            server
+                .publish_named("candidate", candidate, ep)
+                .await
+                .unwrap();
+            ep
+        });
+        let (binary, candidate) = client.block_on(async {
+            let config = match tls {
+                Some(tls) => ConnectConfig::tls(ep.addr, tls),
+                None => ConnectConfig::tcp(ep.addr),
+            };
+            let peer = client.connect(config).await.unwrap();
+            let binary = client
+                .remote_lookup::<Binary>(peer, "binary")
+                .await
+                .unwrap();
+            let candidate = client
+                .remote_lookup::<Candidate>(peer, "candidate")
+                .await
+                .unwrap();
+            (binary, candidate)
+        });
+        Self {
+            client,
+            server,
+            binary,
+            candidate,
+        }
+    }
+
+    pub fn close(self) {
+        drop((self.binary, self.candidate));
+        self.client.shutdown_blocking().unwrap();
+        self.server.shutdown_blocking().unwrap();
+    }
+}

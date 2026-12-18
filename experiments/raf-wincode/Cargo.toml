@@ -1,0 +1,27 @@
+[package]
+name = "raf-wincode"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Keep the candidate and benchmark instrumentation outside the release graph.
+[workspace]
+
+[features]
+alloc-stats = []
+
+[dependencies]
+bytes = "1"
+raf = { package = "rust-actor-framework", version = "0.3", path = "../..", default-features = false, features = ["remote"] }
+wincode = { version = "=0.6.3", features = ["derive", "bytes"] }
+
+[dev-dependencies]
+stats_alloc = "0.1.10"
+raf = { package = "rust-actor-framework", version = "0.3", path = "../..", features = ["tls"] }
+rcgen = "0.13"
+
+[[bench]]
+name = "compare"
+harness = false

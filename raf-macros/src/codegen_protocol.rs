@@ -60,6 +60,8 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
     let mut remote_reply_encode_arms = Vec::new();
     let mut raf_binary_encode_arms = Vec::new();
     let mut raf_binary_decode_arms = Vec::new();
+    // Single dynamic values reserve inside wire_encode. Only multi-field
+    // variants need to compute an aggregate hint here.
     let is_raf_binary = matches!(spec.codec, CodecSpec::RafBinary);
     let has_remote_bridge = spec.remote_mode != RemoteMode::None;
     let derive_remote = spec.remote_mode == RemoteMode::Auto;
@@ -170,8 +172,6 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     );
                                     ::core::result::Result::Ok(())
                                 } else {
-                                    let __hint = #raf::WireEncode::wire_size_hint(reply);
-                                    ctx.reserve_bounded(dst, __hint);
                                     #raf::WireEncode::wire_encode(reply, dst, ctx)?;
                                     ctx.check_frame_budget(dst)
                                 }
@@ -251,8 +251,6 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         },
                                     );
                                 } else {
-                                    let __hint = #raf::WireEncode::wire_size_hint(__req);
-                                    ctx.reserve_bounded(dst, __hint);
                                     #raf::WireEncode::wire_encode(__req, dst, ctx)?;
                                     ctx.check_frame_budget(dst)?;
                                 }
@@ -299,8 +297,6 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        let __hint = #raf::WireEncode::wire_size_hint(__msg);
-                                        ctx.reserve_bounded(dst, __hint);
                                         #raf::WireEncode::wire_encode(__msg, dst, ctx)?;
                                         ctx.check_frame_budget(dst)?;
                                     }
@@ -391,8 +387,6 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        let __hint = #raf::WireEncode::wire_size_hint(__msg);
-                                        ctx.reserve_bounded(dst, __hint);
                                         #raf::WireEncode::wire_encode(__msg, dst, ctx)?;
                                         ctx.check_frame_budget(dst)?;
                                     }

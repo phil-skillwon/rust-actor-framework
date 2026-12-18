@@ -123,6 +123,11 @@ harness = false
 required-features = ["macros"]
 
 [[bench]]
+name = "integer_vectors"
+harness = false
+required-features = ["macros", "remote"]
+
+[[bench]]
 name = "codec_tournament"
 harness = false
 

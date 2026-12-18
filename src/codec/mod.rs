@@ -432,6 +432,15 @@ pub(crate) struct EncodeFrameSnapshot {
     remaining_actor_refs: usize,
 }
 
+// Keep formatting and allocation off the inlined encode paths.
+#[cold]
+fn frame_too_large(size: usize, max: usize) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::FrameTooLarge,
+        format!("encoded frame length {size} exceeds max_frame_size {max}"),
+    )
+}
+
 impl<'a> EncodeCtx<'a> {
     /// Creates an `EncodeCtx` bound to `sys` using `sys.config().max_frame_size`
     /// and symmetrical security quotas matching [`DecodeCtx`] (`GLM-BUG-13`).
@@ -529,10 +538,14 @@ impl<'a> EncodeCtx<'a> {
     #[inline]
     pub(crate) fn push_depth(&mut self) -> Result<(), ActorError> {
         if usize::from(self.depth) >= MAX_NESTING_DEPTH {
-            return Err(ActorError::with_message(
-                ErrorCode::NestingTooDeep,
-                format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
-            ));
+            #[cold]
+            fn limit_exceeded() -> ActorError {
+                ActorError::with_message(
+                    ErrorCode::NestingTooDeep,
+                    format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
+                )
+            }
+            return Err(limit_exceeded());
         }
         self.depth += 1;
         Ok(())
@@ -568,13 +581,17 @@ impl<'a> EncodeCtx<'a> {
     #[inline]
     pub fn consume_collection_elements(&mut self, len: usize) -> Result<(), ActorError> {
         if len > MAX_COLLECTION_LEN || len > self.remaining_elements {
-            return Err(ActorError::with_message(
-                ErrorCode::CollectionTooLarge,
-                format!(
-                    "collection length {len} exceeds encode limit (max={MAX_COLLECTION_LEN}, remaining_budget={})",
-                    self.remaining_elements
-                ),
-            ));
+            #[cold]
+            fn limit_exceeded(len: usize, remaining: usize) -> ActorError {
+                ActorError::with_message(
+                    ErrorCode::CollectionTooLarge,
+                    format!(
+                        "collection length {len} exceeds encode limit (max={MAX_COLLECTION_LEN}, remaining_budget={})",
+                        remaining
+                    ),
+                )
+            }
+            return Err(limit_exceeded(len, self.remaining_elements));
         }
         self.remaining_elements -= len;
         Ok(())
@@ -642,13 +659,7 @@ impl<'a> EncodeCtx<'a> {
         let used = dst.len().saturating_sub(self.frame_start);
         let projected = used.saturating_add(exact_additional);
         if projected > self.max_frame_bytes {
-            return Err(ActorError::with_message(
-                ErrorCode::FrameTooLarge,
-                format!(
-                    "encoded frame length {projected} exceeds max_frame_size {}",
-                    self.max_frame_bytes
-                ),
-            ));
+            return Err(frame_too_large(projected, self.max_frame_bytes));
         }
         if exact_additional > 0 {
             dst.reserve(exact_additional);
@@ -678,13 +689,7 @@ impl<'a> EncodeCtx<'a> {
     pub fn check_frame_budget(&self, dst: &BytesMut) -> Result<(), ActorError> {
         let frame_len = dst.len().saturating_sub(self.frame_start);
         if frame_len > self.max_frame_bytes {
-            return Err(ActorError::with_message(
-                ErrorCode::FrameTooLarge,
-                format!(
-                    "encoded frame length {frame_len} exceeds max_frame_size {}",
-                    self.max_frame_bytes
-                ),
-            ));
+            return Err(frame_too_large(frame_len, self.max_frame_bytes));
         }
         Ok(())
     }
@@ -726,13 +731,7 @@ impl<'a> EncodeCtx<'a> {
         let used = dst.len().saturating_sub(self.frame_start);
         let total = used.saturating_add(additional);
         if total > self.max_frame_bytes {
-            return Err(ActorError::with_message(
-                ErrorCode::FrameTooLarge,
-                format!(
-                    "encoded payload length {} exceeds max_frame_size {}",
-                    total, self.max_frame_bytes
-                ),
-            ));
+            return Err(frame_too_large(total, self.max_frame_bytes));
         }
         Ok(())
     }

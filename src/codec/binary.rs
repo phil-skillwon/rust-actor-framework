@@ -626,7 +626,9 @@ impl<T: WireEncode> WireEncode for Vec<T> {
         ctx.enter_nested(|ctx| {
             ctx.consume_collection_elements(self.len())?;
             ctx.check_additional_budget(dst, 4)?;
-            encode_len(self.len(), dst)?;
+            // consume_collection_elements already checked the hard length bound.
+            const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize) }
+            wire_buf::put_u32_le(dst, self.len() as u32);
             T::wire_encode_slice(self.as_slice(), dst, ctx)
         })
     }

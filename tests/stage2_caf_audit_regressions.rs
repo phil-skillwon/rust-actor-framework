@@ -1405,6 +1405,7 @@ mod remote_regressions {
             BasicConstraints, CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa,
             KeyPair, KeyUsagePurpose, SanType, date_time_ymd,
         };
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use std::net::{IpAddr, Ipv4Addr};
 
         // Generate self-signed test CA + two distinct server certs (server-a.local vs 127.0.0.1).
@@ -1443,10 +1444,10 @@ mod remote_regressions {
         let srv_sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
         let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
         let custom_srv_rustls = {
-            let mut r = std::io::BufReader::new(a_cert.as_bytes());
-            let certs: Vec<_> = rustls_pemfile::certs(&mut r).map(|c| c.unwrap()).collect();
-            let mut kr = std::io::BufReader::new(a_key.as_bytes());
-            let key = rustls_pemfile::private_key(&mut kr).unwrap().unwrap();
+            let certs = CertificateDer::pem_slice_iter(a_cert.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let key = PrivateKeyDer::from_pem_slice(a_key.as_bytes()).unwrap();
             Arc::new(
                 tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
                     .with_safe_default_protocol_versions()
@@ -1469,8 +1470,7 @@ mod remote_regressions {
 
         let custom_cli_rustls = {
             let mut store = tokio_rustls::rustls::RootCertStore::empty();
-            let mut r = std::io::BufReader::new(ca_pem.as_bytes());
-            for c in rustls_pemfile::certs(&mut r) {
+            for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
                 store.add(c.unwrap()).unwrap();
             }
             Arc::new(

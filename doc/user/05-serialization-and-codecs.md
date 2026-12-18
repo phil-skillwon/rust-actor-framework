@@ -15,6 +15,8 @@ A protocol marked `remote` selects its wire format through `codec = "..."`. The 
 | **`ActorRef<P>` propagation** | Native `&mut EncodeCtx` / `&mut DecodeCtx` propagation without thread-local lookup | Safe RAII thread-local scope bridging to the same export and proxy resolution rules |
 | **Best suited for** | Latency-sensitive RPC, high-frequency messages, and large binary `Bytes` payloads | Existing Serde DTOs and fast application integration |
 
+Enabling `remote` pulls in Bincode 1.x for the Serde bridge, even if your protocols use `raf_binary`. [RustSec RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141.html) reports that Bincode is unmaintained. RAF retains its little-endian, fixed-width integer encoding for existing peers. Prefer `raf_binary` for new protocols and coordinate codec changes across peers.
+
 The repository's benchmark drivers include small messages, nested values, large collections, and real TCP/TLS paths. Performance depends on the message layout and workload; use the current benchmark results rather than assuming a fixed speedup for every type.
 
 ### `raf_binary` with Zero-Copy `Bytes`

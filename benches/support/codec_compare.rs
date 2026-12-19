@@ -5,11 +5,13 @@ mod support;
 
 use std::fmt::Debug;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use raf::prelude::*;
 use support::*;
+use tokio::sync::Barrier;
 
 use super::{INSTRUMENTED, allocations};
 
@@ -86,39 +88,86 @@ impl Run {
     async fn rpc<P, M>(
         &self,
         phase: &str,
-        client: &AsyncClient,
+        client: &Arc<AsyncClient>,
         target: &ActorRef<P>,
         value: &M,
         n: usize,
+        inflight: usize,
     ) where
         P: RemoteProtocol,
         M: RequestMessage<P, Reply = M> + Clone + PartialEq + Debug,
     {
         let timeout = Duration::from_secs(10);
-        let mut samples = Vec::with_capacity(n);
-        // Recycle each reply as the next request so a local Vec clone is never timed.
-        let mut msg = value.clone();
-        for _ in 0..(n / 10).clamp(2, 128) {
-            msg = client.mail(msg).request(target, timeout).await.unwrap();
+        if inflight <= 1 {
+            let mut samples = Vec::with_capacity(n);
+            // Recycle each reply as the next request so a local Vec clone is never timed.
+            let mut msg = value.clone();
+            for _ in 0..(n / 10).clamp(2, 128) {
+                msg = client.mail(msg).request(target, timeout).await.unwrap();
+            }
+            assert_eq!(&msg, value);
+            let before = allocations();
+            let start = Instant::now();
+            for _ in 0..n {
+                let at = Instant::now();
+                msg = client.mail(msg).request(target, timeout).await.unwrap();
+                samples.push(at.elapsed().as_nanos() as u64);
+            }
+            let elapsed = start.elapsed();
+            let count = allocations() - before;
+            assert_eq!(&msg, value);
+            self.report(phase, n, elapsed, count, &mut samples);
+            return;
         }
-        assert_eq!(&msg, value);
+
+        let lanes = inflight.min(n.max(1));
+        let warmup_each = ((n / 10).clamp(2, 128) / lanes).max(1);
+        let ready = Arc::new(Barrier::new(lanes + 1));
+        let done = Arc::new(Barrier::new(lanes + 1));
+        let mut handles = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            let lane_n = n / lanes + usize::from(lane < n % lanes);
+            let client = Arc::clone(client);
+            let target = target.clone();
+            let mut msg = value.clone();
+            let ready = Arc::clone(&ready);
+            let done = Arc::clone(&done);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..warmup_each {
+                    msg = client.mail(msg).request(&target, timeout).await.unwrap();
+                }
+                let mut lane_samples = Vec::with_capacity(lane_n);
+                ready.wait().await;
+                for _ in 0..lane_n {
+                    let at = Instant::now();
+                    msg = client.mail(msg).request(&target, timeout).await.unwrap();
+                    lane_samples.push(at.elapsed().as_nanos() as u64);
+                }
+                done.wait().await;
+                (lane_samples, msg)
+            }));
+        }
+
         let before = allocations();
+        ready.wait().await;
         let start = Instant::now();
-        for _ in 0..n {
-            let at = Instant::now();
-            msg = client.mail(msg).request(target, timeout).await.unwrap();
-            samples.push(at.elapsed().as_nanos() as u64);
-        }
+        done.wait().await;
         let elapsed = start.elapsed();
         let count = allocations() - before;
-        assert_eq!(&msg, value);
+
+        let mut samples = Vec::with_capacity(n);
+        for handle in handles {
+            let (lane_samples, msg) = handle.await.unwrap();
+            assert_eq!(&msg, value);
+            samples.extend_from_slice(&lane_samples);
+        }
         self.report(phase, n, elapsed, count, &mut samples);
     }
 }
 
 enum Mode<'a> {
     Micro(&'a ActorSystem),
-    Network(&'static str, &'a Pair, &'a AsyncClient),
+    Network(&'static str, &'a Pair, &'a Arc<AsyncClient>, usize),
 }
 
 impl Mode<'_> {
@@ -136,7 +185,7 @@ impl Mode<'_> {
     {
         let sys = match self {
             Self::Micro(sys) => *sys,
-            Self::Network(_, pair, _) => &pair.client,
+            Self::Network(_, pair, _, _) => &pair.client,
         };
         let msg: P = value.clone().into_protocol();
         let mut dst = BytesMut::new();
@@ -154,8 +203,8 @@ impl Mode<'_> {
         };
         match self {
             Self::Micro(_) => run.micro(sys, &msg, id, body, n),
-            Self::Network(phase, pair, client) => {
-                sys.block_on(run.rpc(phase, client, target(pair), value, n))
+            Self::Network(phase, pair, client, inflight) => {
+                sys.block_on(run.rpc(phase, client, target(pair), value, n, *inflight))
             }
         }
     }
@@ -252,8 +301,31 @@ impl Mode<'_> {
     }
 }
 
+fn parse_inflight() -> usize {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(raw) = arg.strip_prefix("--inflight=") {
+            return raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v >= 1)
+                .expect("--inflight must be a positive integer");
+        }
+        if arg == "--inflight" {
+            let raw = args.next().expect("--inflight requires a positive integer");
+            return raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v >= 1)
+                .expect("--inflight must be a positive integer");
+        }
+    }
+    1
+}
+
 pub fn run() {
     let smoke = std::env::args().any(|arg| arg == "--test");
+    let inflight = parse_inflight();
     println!(
         "case,phase,codec,trial,iterations,body_bytes,ns_per_op,ops_per_sec,p50_ns,p99_ns,allocs_per_op"
     );
@@ -266,8 +338,8 @@ pub fn run() {
     sys.shutdown_blocking().unwrap();
     for (phase, mtls) in [("tcp", false), ("mtls", true)] {
         let pair = Pair::open(mtls);
-        let client = pair.client.async_client();
-        Mode::Network(phase, &pair, &client).all(smoke);
+        let client = Arc::new(pair.client.async_client());
+        Mode::Network(phase, &pair, &client, inflight).all(smoke);
         drop(client);
         pair.close();
     }

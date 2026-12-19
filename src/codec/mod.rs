@@ -554,11 +554,15 @@ impl<'a> EncodeCtx<'a> {
         tail: Option<&'frame mut Option<(Bytes, usize)>>,
     ) -> EncodeCtx<'frame> {
         EncodeCtx {
+            sys: self.sys,
             max_frame_bytes: self.max_frame_bytes,
             frame_start: start,
+            depth: 0,
             detached_tail: tail,
+            remaining_elements: MAX_COLLECTION_LEN,
+            remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE as u16,
+            remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE as u16,
             resolver: self.resolver.clone(),
-            ..EncodeCtx::new(self.sys)
         }
     }
 

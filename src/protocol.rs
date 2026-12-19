@@ -439,6 +439,15 @@ pub trait Protocol: Send + Sync + Sized + 'static {
             ),
         ))
     }
+
+    /// Pre-sizing and bulk-alignment plan for encoding `self` into a remote
+    /// frame (`0` contiguous hint falls back to the proxy's default capacity).
+    #[cfg(feature = "remote")]
+    #[doc(hidden)]
+    #[inline]
+    fn remote_wire_encode_plan(&self) -> crate::codec::WireEncodePlan {
+        crate::codec::WireEncodePlan::default()
+    }
 }
 
 /// Marker trait for messages allowed on the one-way (`tell` / `.send()`) path

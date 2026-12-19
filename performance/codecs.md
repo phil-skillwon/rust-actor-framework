@@ -40,6 +40,7 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 - Six trials alternate which codec runs first. Network p50 and p99 are nearest-rank quantiles for each trial. The summary uses medians of trial results. These are sequential round trips, so throughput here does not measure saturation under concurrent load.
 - `codec_allocations` enables separate process-wide allocation plus reallocation counting for two trials. Network counts include runtime activity and may vary. Keep the instrumented run separate from latency measurements.
 - `--test` is a smoke check with three iterations per trial. Its timings are unsuitable for comparison.
+- For `raf_binary`, the network path uses exact outbound frame pre-sizing, `8 KiB..=16 KiB` 32-byte relative alignment for copied bulk numeric slices, and zero-copy segmented writes for trailing `Bytes` payloads of at least `16 KiB` (which applies to both `shared` and `borrowed` requests and replies without changing the wire format).
 
 ## Boundaries
 

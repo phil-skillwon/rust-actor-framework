@@ -141,6 +141,8 @@ pub mod test_util;
 #[doc(hidden)]
 pub mod internal {
     #[cfg(feature = "remote")]
+    pub use crate::codec::WireEncodePlan;
+    #[cfg(feature = "remote")]
     pub use crate::codec::wire_buf;
     #[cfg(feature = "io")]
     pub use crate::io::extract_frame_for_fuzz;

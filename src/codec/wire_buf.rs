@@ -255,6 +255,24 @@ pub const fn inc_depth(d: u8) -> u8 {
     d.saturating_add(1)
 }
 
+#[cold]
+#[inline(never)]
+fn fixed_writer_overflow() -> ! {
+    panic!("FixedBufWriter capacity exceeded");
+}
+
+#[cold]
+#[inline(never)]
+fn fixed_slice_len_mismatch() -> ! {
+    panic!("write_fixed_slice element did not write exact fixed byte count");
+}
+
+#[cold]
+#[inline(never)]
+fn fixed_reader_underflow() -> ! {
+    panic!("FixedBufReader underflow");
+}
+
 /// Direct uninitialized-tail cursor over a pre-reserved `BytesMut` spare span.
 ///
 /// Eliminates per-field `BytesMut::reserve`, `BytesMut::set_len`, and `Result`
@@ -282,10 +300,9 @@ impl FixedBufWriter<'_> {
     /// Panics if `self.written() + N` exceeds the reserved `limit`.
     #[inline(always)]
     pub fn put_fixed<const N: usize>(&mut self, bytes: &[u8; N]) {
-        assert!(
-            self.limit - self.offset >= N,
-            "FixedBufWriter capacity exceeded"
-        );
+        if self.limit - self.offset < N {
+            fixed_writer_overflow();
+        }
         // SAFETY: `self.ptr` has valid mutable provenance over `self.limit`
         // bytes of `dst`'s spare capacity, `self.offset + N <= self.limit` was
         // verified above, and `bytes` is disjoint from `dst`.
@@ -306,10 +323,9 @@ impl FixedBufWriter<'_> {
         if n == 0 {
             return;
         }
-        assert!(
-            self.limit - self.offset >= n,
-            "FixedBufWriter capacity exceeded"
-        );
+        if self.limit - self.offset < n {
+            fixed_writer_overflow();
+        }
         // SAFETY: `self.ptr` has valid mutable provenance over `self.limit`
         // bytes of `dst`'s spare capacity, `self.offset + n <= self.limit` was
         // verified above, and `bytes` is disjoint from `dst`.
@@ -454,10 +470,9 @@ pub fn write_fixed_slice<T>(
             _marker: PhantomData,
         };
         encode_elem(item, &mut writer);
-        assert_eq!(
-            writer.offset, elem_size,
-            "write_fixed_slice element did not write exact fixed byte count"
-        );
+        if writer.offset != elem_size {
+            fixed_slice_len_mismatch();
+        }
         written_total += elem_size;
     }
     // SAFETY: All `total_bytes` bytes in `[old_len..old_len + total_bytes]` were
@@ -503,15 +518,18 @@ impl<'a> FixedBufReader<'a> {
     /// Panics if `self.remaining() < N`.
     #[inline(always)]
     pub fn take_fixed<const N: usize>(&mut self) -> [u8; N] {
-        assert!(self.buf.len() >= N, "FixedBufReader underflow");
-        let mut out = [0u8; N];
-        // SAFETY: `self.buf.len() >= N` verified above; `out` is stack-local and
-        // disjoint from `self.buf`.
-        unsafe {
-            ptr::copy_nonoverlapping(self.buf.as_ptr(), out.as_mut_ptr(), N);
+        if self.buf.len() < N {
+            fixed_reader_underflow();
         }
-        self.buf = &self.buf[N..];
-        out
+        // SAFETY: `self.buf.len() >= N` was verified immediately above, so
+        // reading `N` unaligned bytes from `self.buf.as_ptr()` and advancing
+        // the slice via `get_unchecked(N..)` stay strictly within bounds with
+        // valid shared provenance.
+        unsafe {
+            let out = ptr::read_unaligned(self.buf.as_ptr().cast::<[u8; N]>());
+            self.buf = self.buf.get_unchecked(N..);
+            out
+        }
     }
 
     #[inline(always)]
@@ -575,9 +593,117 @@ impl<'a> FixedBufReader<'a> {
     }
 }
 
+/// Decodes exact `count` fixed-size elements from `raw` (`raw.len() == count * elem_size`)
+/// directly into `Vec::spare_capacity_mut()` with a single allocation and a
+/// single `set_len(count)` on completion, eliminating per-element `Vec::push`
+/// capacity branches.
+///
+/// Error- and panic-safe: if `decode_elem` returns `Err` or unwinds after
+/// initializing `k < count` elements, every initialized element `0..k` is
+/// dropped in order and the backing allocation is freed without leaking.
+#[inline(never)]
+pub(crate) fn read_fixed_vec<T>(
+    raw: &[u8],
+    count: usize,
+    elem_size: usize,
+    mut decode_elem: impl FnMut(&mut FixedBufReader<'_>) -> Result<T, ActorError>,
+) -> Result<Vec<T>, ActorError> {
+    let expected = count
+        .checked_mul(elem_size)
+        .expect("read_fixed_vec byte length overflow");
+    assert_eq!(raw.len(), expected, "read_fixed_vec slice length mismatch");
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    struct PartialVecGuard<T> {
+        vec: Vec<T>,
+        initialized: usize,
+    }
+
+    impl<T> Drop for PartialVecGuard<T> {
+        fn drop(&mut self) {
+            // SAFETY: Indices `0..self.initialized` were written via
+            // `MaybeUninit::write` into `self.vec`'s spare capacity and
+            // `self.initialized <= self.vec.capacity()`. Advancing `len` lets
+            // `Vec::drop` run each initialized element's destructor and free
+            // the allocation cleanly on error or panic unwind.
+            unsafe {
+                self.vec.set_len(self.initialized);
+            }
+        }
+    }
+
+    let mut guard = PartialVecGuard {
+        vec: Vec::<T>::with_capacity(count),
+        initialized: 0,
+    };
+    let dst = guard.vec.spare_capacity_mut();
+    debug_assert!(dst.len() >= count);
+    let mut offset = 0usize;
+    for slot in &mut dst[..count] {
+        // SAFETY: `raw.len() == count * elem_size` was asserted above and this
+        // loop executes exact `count` times, so `offset + elem_size <= raw.len()`.
+        let chunk = unsafe { raw.get_unchecked(offset..offset + elem_size) };
+        offset += elem_size;
+        let mut reader = FixedBufReader::from_slice(chunk);
+        let item = decode_elem(&mut reader)?;
+        slot.write(item);
+        guard.initialized += 1;
+    }
+    let mut vec = std::mem::take(&mut guard.vec);
+    let initialized = guard.initialized;
+    guard.initialized = 0;
+    // SAFETY: All `initialized == count` elements in `0..count` were initialized
+    // via `MaybeUninit::write`; `guard.vec` is now empty with `initialized == 0`
+    // so `PartialVecGuard::drop` is a no-op.
+    unsafe {
+        vec.set_len(initialized);
+    }
+    Ok(vec)
+}
+
+/// Validates `raw` as UTF-8 using a chunked SWAR ASCII fast path that skips
+/// multi-byte UTF-8 state-machine work for ASCII spans without double-scanning
+/// trailing non-ASCII payloads.
+#[inline]
+pub(crate) fn validate_utf8(raw: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    if raw.len() <= 64 {
+        if raw.is_ascii() {
+            // SAFETY: Every byte `< 0x80` is a valid single-byte UTF-8 scalar.
+            return Ok(unsafe { std::str::from_utf8_unchecked(raw) });
+        }
+        return std::str::from_utf8(raw);
+    }
+    validate_utf8_long(raw)
+}
+
+#[inline(never)]
+fn validate_utf8_long(raw: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    let mut offset = 0usize;
+    let (chunks, rem) = raw.as_chunks::<64>();
+    for chunk in chunks {
+        if !chunk.is_ascii() {
+            std::str::from_utf8(&raw[offset..])?;
+            // SAFETY: `raw[..offset]` consists strictly of bytes `< 0x80`
+            // (which cannot start or bisect a multi-byte UTF-8 sequence) and
+            // `raw[offset..]` was just validated by `std::str::from_utf8`.
+            return Ok(unsafe { std::str::from_utf8_unchecked(raw) });
+        }
+        offset += 64;
+    }
+    if !rem.is_ascii() {
+        std::str::from_utf8(rem)?;
+    }
+    // SAFETY: Every 64-byte chunk in `raw[..offset]` is pure ASCII and `rem`
+    // is either pure ASCII or just passed `std::str::from_utf8`.
+    Ok(unsafe { std::str::from_utf8_unchecked(raw) })
+}
+
 // ── Zero-Copy Bounds-Checked Slice Readers ───────────────────────────────────
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn eof_error(needed: usize, available: usize) -> ActorError {
     ActorError::with_message(
         ErrorCode::SerializationFailed,
@@ -789,6 +915,49 @@ pub(crate) fn get_le_vec<T: SealedLePrimitive>(
     }
     *src = &src[byte_len..];
     Ok(out)
+}
+
+/// Bulk-decodes a fixed-size `[T; N]` array of little-endian primitives from
+/// `src` in a single `memcpy`, advancing `src` by `N * size_of::<T>()`.
+///
+/// For medium arrays exceeding [`DIRECT_STACK_ARRAY_THRESHOLD`], delegates to
+/// [`get_le_vec`] to keep the caller's stack frame bounded (`GLM-BUG-14`).
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn get_le_array<T: SealedLePrimitive, const N: usize>(
+    src: &mut &[u8],
+) -> Result<[T; N], ActorError> {
+    let byte_len = N.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+        ActorError::with_message(
+            ErrorCode::CollectionTooLarge,
+            "bulk primitive array decode byte length overflow",
+        )
+    })?;
+    if byte_len > DIRECT_STACK_ARRAY_THRESHOLD {
+        let vec = get_le_vec::<T>(src, N)?;
+        return Ok(vec
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("get_le_vec returned exact N elements")));
+    }
+    if src.len() < byte_len {
+        return Err(eof_error(byte_len, src.len()));
+    }
+    let mut out = std::mem::MaybeUninit::<[T; N]>::uninit();
+    // SAFETY:
+    // - `T: SealedLePrimitive` has zero padding, every bit pattern is valid,
+    //   and `target_endian = "little"` matches wire byte order.
+    // - `src.len() >= byte_len == size_of::<[T; N]>()` was verified above.
+    // - Byte-wise copy via `cast::<u8>()` has alignment 1 on both sides, so
+    //   arbitrary `src` alignment is sound and all `byte_len` bytes are fully
+    //   initialized before `assume_init()`.
+    let arr = unsafe {
+        if byte_len > 0 {
+            ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast::<u8>(), byte_len);
+        }
+        out.assume_init()
+    };
+    *src = &src[byte_len..];
+    Ok(arr)
 }
 
 #[inline]
@@ -1135,5 +1304,150 @@ mod tests {
         }));
         assert!(panic_res.is_err());
         assert_eq!(drops_panic.load(Ordering::Relaxed), 4);
+    }
+
+    /// Miri-verified test for `read_fixed_vec` covering ok completion,
+    /// mid-vec error cleanup, mid-vec panic unwind cleanup, and `count == 0`.
+    #[test]
+    fn wire_buf_read_fixed_vec_ok_err_and_panic_drop_miri_check() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct DropItem {
+            val: u32,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for DropItem {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // 1. count == 0
+        let empty: Vec<DropItem> = read_fixed_vec(&[], 0, 4, |_| unreachable!()).unwrap();
+        assert!(empty.is_empty());
+
+        // Prepare 8 little-endian u32 values
+        let mut raw = Vec::new();
+        for i in 0..8u32 {
+            raw.extend_from_slice(&(100 + i).to_le_bytes());
+        }
+
+        // 2. Full success: all 8 initialized and dropped cleanly at scope exit
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let vec = read_fixed_vec(&raw, 8, 4, |r| {
+                Ok(DropItem {
+                    val: r.get_u32_le(),
+                    drops: Arc::clone(&drops),
+                })
+            })
+            .unwrap();
+            assert_eq!(vec.len(), 8);
+            for (i, item) in vec.iter().enumerate() {
+                assert_eq!(item.val, 100 + i as u32);
+            }
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 8);
+
+        // 3. Error at index 3: drops exact elements 0..3
+        let drops_err = Arc::new(AtomicUsize::new(0));
+        let mut idx = 0usize;
+        let err = read_fixed_vec(&raw, 8, 4, |r| {
+            let cur = idx;
+            idx += 1;
+            let val = r.get_u32_le();
+            if cur == 3 {
+                Err(ActorError::new(ErrorCode::SerializationFailed))
+            } else {
+                Ok(DropItem {
+                    val,
+                    drops: Arc::clone(&drops_err),
+                })
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SerializationFailed);
+        assert_eq!(drops_err.load(Ordering::Relaxed), 3);
+
+        // 4. Panic at index 4: unwind guard drops exact elements 0..4
+        let drops_panic = Arc::new(AtomicUsize::new(0));
+        let mut idx = 0usize;
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = read_fixed_vec(&raw, 8, 4, |r| {
+                let cur = idx;
+                idx += 1;
+                let val = r.get_u32_le();
+                if cur == 4 {
+                    panic!("simulated fixed vec decode panic");
+                }
+                Ok(DropItem {
+                    val,
+                    drops: Arc::clone(&drops_panic),
+                })
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(drops_panic.load(Ordering::Relaxed), 4);
+    }
+
+    /// Miri-verified test for chunked ASCII-fast `validate_utf8` across ASCII,
+    /// multi-byte UTF-8, boundary splits (63/64/65), and malformed inputs.
+    #[test]
+    fn wire_buf_validate_utf8_ascii_multibyte_and_malformed_miri_check() {
+        assert_eq!(validate_utf8(b"").unwrap(), "");
+        assert_eq!(validate_utf8(b"NASDAQ-ITCH-01").unwrap(), "NASDAQ-ITCH-01");
+
+        // Exact chunk boundary lengths (63, 64, 65, 192)
+        for len in [63usize, 64, 65, 192] {
+            let ascii = vec![b'a'; len];
+            assert_eq!(validate_utf8(&ascii).unwrap().len(), len);
+
+            // Multi-byte UTF-8 straddling the 64-byte chunk boundary
+            let mut straddle = vec![b'x'; len];
+            let multi = "\u{00E9}\u{2603}\u{1F680}";
+            straddle.extend_from_slice(multi.as_bytes());
+            let decoded = validate_utf8(&straddle).unwrap();
+            assert!(decoded.ends_with(multi));
+        }
+
+        // Invalid UTF-8 at start, chunk boundary, and tail must fail
+        assert!(validate_utf8(&[0xFF]).is_err());
+        assert!(validate_utf8(&[0xC3, 0x28]).is_err());
+        let mut bad_mid = vec![b'a'; 63];
+        bad_mid.extend_from_slice(&[0xE2, 0x82]); // truncated 3-byte sequence at boundary
+        assert!(validate_utf8(&bad_mid).is_err());
+        let mut bad_tail = vec![b'b'; 130];
+        bad_tail.push(0x80);
+        assert!(validate_utf8(&bad_tail).is_err());
+    }
+
+    /// Miri-verified test for unaligned `get_le_array` across small and heap-routed sizes.
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn wire_buf_get_le_array_unaligned_and_eof_miri_check() {
+        let mut buf = BytesMut::new();
+        put_u8(&mut buf, 0xEE); // force odd alignment
+        let src_vals: [u32; 8] = [1, 2, 0xDEAD_BEEF, u32::MAX, 0, 7, 9, 42];
+        put_le_slice(&mut buf, &src_vals);
+
+        let mut rd: &[u8] = &buf;
+        assert_eq!(get_u8(&mut rd).unwrap(), 0xEE);
+        let decoded: [u32; 8] = get_le_array(&mut rd).unwrap();
+        assert_eq!(decoded, src_vals);
+        assert!(rd.is_empty());
+
+        let mut empty: &[u8] = &[];
+        let zero: [u64; 0] = get_le_array(&mut empty).unwrap();
+        assert_eq!(zero, [0u64; 0]);
+
+        let mut short: &[u8] = &[1, 2, 3];
+        assert_eq!(
+            get_le_array::<u32, 1>(&mut short).unwrap_err().code,
+            ErrorCode::SerializationFailed
+        );
     }
 }

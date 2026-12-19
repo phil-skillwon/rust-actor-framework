@@ -14,6 +14,11 @@ The initial public GitHub and crates.io release is `0.3.0`.
 - Removed unused Criterion and its transitive CLI parser.
 - **Breaking change.** Retired the original Serde wire codec (ID 1) and its maintenance advisory exception. The default Serde path and spawn arguments now use `wincode_serde` (ID 5). Upgrade both peers together. Native `wincode` uses ID 4. See the [migration guide](doc/user/05-serialization-and-codecs.md).
 - Optimized `raf_binary` integer-vector encoding while preserving its wire format. Added separate vector, codec timing and allocation benchmarks.
+- Further optimized `raf_binary` framing and decoding (100% wire-compatible with `CodecId = 2`) and `wincode_serde` context overhead:
+  - Replaced hardcoded outbound frame capacities with exact `WireEncodePlan` pre-sizing (eliminating 2 heap allocations per RPC round trip) and scoped 32-byte relative alignment to `8 KiB..=16 KiB` copied bulk numeric slices.
+  - Added zero-copy segmented unicast framing (`OutboundFrame::Segmented`) for trailing `Bytes` request and reply payloads `>= 16 KiB`.
+  - Added unwind-safe spare-capacity `Vec<FixedStruct>` decoding (`wire_buf::read_fixed_vec`), single-copy little-endian primitive array decoding (`wire_buf::get_le_array`), and chunked ASCII-fast UTF-8 validation (`wire_buf::validate_utf8`) for `String`/`Arc<str>`.
+  - Eliminated per-operation `Rc` heap allocations in `SerdeWincodeCodec` thread-local scoping while preserving re-entrancy and unwind safety.
 
 ## [0.3.0] - 2026-12-17
 

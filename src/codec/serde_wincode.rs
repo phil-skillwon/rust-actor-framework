@@ -4,9 +4,8 @@
 //! handles to reuse the exact same export verification and proxy resolution as
 //! handwritten [`crate::codec::WireEncode`] / [`crate::codec::WireDecode`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -24,15 +23,15 @@ use crate::runtime::ActorSystem;
 struct ActiveEncodeScope {
     sys: ActorSystem,
     resolver: Option<Arc<dyn ActorRefWireResolver>>,
-    remaining_actor_refs: Rc<Cell<usize>>,
-    recorded_error: Rc<RefCell<Option<ActorError>>>,
+    remaining_actor_refs: usize,
+    recorded_error: Option<ActorError>,
 }
 
 struct ActiveDecodeScope {
     sys: ActorSystem,
     resolver: Option<Arc<dyn ActorRefWireResolver>>,
-    remaining_actor_refs: Rc<Cell<usize>>,
-    recorded_error: Rc<RefCell<Option<ActorError>>>,
+    remaining_actor_refs: usize,
+    recorded_error: Option<ActorError>,
 }
 
 thread_local! {
@@ -45,16 +44,13 @@ struct EncodeScopeGuard {
 }
 
 impl EncodeScopeGuard {
-    fn enter(
-        ctx: &EncodeCtx<'_>,
-        remaining_actor_refs: Rc<Cell<usize>>,
-        recorded_error: Rc<RefCell<Option<ActorError>>>,
-    ) -> Self {
+    #[inline]
+    fn enter(ctx: &EncodeCtx<'_>) -> Self {
         let scope = ActiveEncodeScope {
             sys: ctx.system().internal_view(),
             resolver: ctx.resolver_arc(),
-            remaining_actor_refs,
-            recorded_error,
+            remaining_actor_refs: ctx.remaining_actor_refs(),
+            recorded_error: None,
         };
         let prev = CURRENT_ENCODE_SCOPE.with(|slot| slot.borrow_mut().replace(scope));
         Self { prev }
@@ -62,6 +58,7 @@ impl EncodeScopeGuard {
 }
 
 impl Drop for EncodeScopeGuard {
+    #[inline]
     fn drop(&mut self) {
         let prev = self.prev.take();
         CURRENT_ENCODE_SCOPE.with(|slot| {
@@ -75,16 +72,13 @@ struct DecodeScopeGuard {
 }
 
 impl DecodeScopeGuard {
-    fn enter(
-        ctx: &DecodeCtx<'_>,
-        remaining_actor_refs: Rc<Cell<usize>>,
-        recorded_error: Rc<RefCell<Option<ActorError>>>,
-    ) -> Self {
+    #[inline]
+    fn enter(ctx: &DecodeCtx<'_>) -> Self {
         let scope = ActiveDecodeScope {
             sys: ctx.system().internal_view(),
             resolver: ctx.resolver_arc(),
-            remaining_actor_refs,
-            recorded_error,
+            remaining_actor_refs: ctx.remaining_actor_refs(),
+            recorded_error: None,
         };
         let prev = CURRENT_DECODE_SCOPE.with(|slot| slot.borrow_mut().replace(scope));
         Self { prev }
@@ -92,6 +86,7 @@ impl DecodeScopeGuard {
 }
 
 impl Drop for DecodeScopeGuard {
+    #[inline]
     fn drop(&mut self) {
         let prev = self.prev.take();
         CURRENT_DECODE_SCOPE.with(|slot| {
@@ -106,39 +101,32 @@ impl Drop for DecodeScopeGuard {
 pub(crate) fn serde_encode_actor_ref<P: Protocol>(
     actor: &ActorRef<P>,
 ) -> Result<WireActorRef, ActorError> {
-    // Clone scope fields and drop the thread-local `RefCell` borrow BEFORE
+    // Decrement quota and drop the thread-local `RefCell` borrow BEFORE
     // invoking resolver callbacks so nested/re-entrant codec calls cannot panic.
-    let (sys, resolver, budget_cell, error_cell) = CURRENT_ENCODE_SCOPE.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(scope) = borrow.as_ref() else {
+    let (sys, resolver) = CURRENT_ENCODE_SCOPE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(scope) = borrow.as_mut() else {
             return Err(ActorError::with_message(
                 ErrorCode::SerializationFailed,
                 "ActorRef<P> cannot be serialized outside RAF RemoteCodec context",
             ));
         };
-        Ok((
-            scope.sys.internal_view(),
-            scope.resolver.clone(),
-            Rc::clone(&scope.remaining_actor_refs),
-            Rc::clone(&scope.recorded_error),
-        ))
-    })?;
-    let rem = budget_cell.get();
-    if rem == 0 {
-        let err = ActorError::with_message(
-            ErrorCode::CollectionTooLarge,
-            format!(
-                "frame exceeded max embedded ActorRef encode quota ({})",
-                crate::codec::MAX_ACTOR_REFS_PER_DECODE
-            ),
-        );
-        let mut slot = error_cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(err.clone());
+        if scope.remaining_actor_refs == 0 {
+            let err = ActorError::with_message(
+                ErrorCode::CollectionTooLarge,
+                format!(
+                    "frame exceeded max embedded ActorRef encode quota ({})",
+                    crate::codec::MAX_ACTOR_REFS_PER_DECODE
+                ),
+            );
+            if scope.recorded_error.is_none() {
+                scope.recorded_error = Some(err.clone());
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
-    budget_cell.set(rem - 1);
+        scope.remaining_actor_refs -= 1;
+        Ok((scope.sys.internal_view(), scope.resolver.clone()))
+    })?;
 
     let mut ctx = EncodeCtx::new(&sys);
     if let Some(resolver) = resolver {
@@ -147,10 +135,13 @@ pub(crate) fn serde_encode_actor_ref<P: Protocol>(
     match ctx.resolve_wire_actor_ref(actor) {
         Ok(wire) => Ok(wire),
         Err(err) => {
-            let mut slot = error_cell.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(err.clone());
-            }
+            CURRENT_ENCODE_SCOPE.with(|slot| {
+                if let Some(scope) = slot.borrow_mut().as_mut()
+                    && scope.recorded_error.is_none()
+                {
+                    scope.recorded_error = Some(err.clone());
+                }
+            });
             Err(err)
         }
     }
@@ -162,37 +153,30 @@ pub(crate) fn serde_encode_actor_ref<P: Protocol>(
 pub(crate) fn serde_decode_actor_ref<P: Protocol>(
     wire: WireActorRef,
 ) -> Result<ActorRef<P>, ActorError> {
-    let (sys, resolver, budget_cell, error_cell) = CURRENT_DECODE_SCOPE.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(scope) = borrow.as_ref() else {
+    let (sys, resolver) = CURRENT_DECODE_SCOPE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(scope) = borrow.as_mut() else {
             return Err(ActorError::with_message(
                 ErrorCode::SerializationFailed,
                 "ActorRef<P> cannot be deserialized outside RAF RemoteCodec context",
             ));
         };
-        Ok((
-            scope.sys.internal_view(),
-            scope.resolver.clone(),
-            Rc::clone(&scope.remaining_actor_refs),
-            Rc::clone(&scope.recorded_error),
-        ))
-    })?;
-    let rem = budget_cell.get();
-    if rem == 0 {
-        let err = ActorError::with_message(
-            ErrorCode::CollectionTooLarge,
-            format!(
-                "frame exceeded max embedded ActorRef decode quota ({})",
-                crate::codec::MAX_ACTOR_REFS_PER_DECODE
-            ),
-        );
-        let mut slot = error_cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(err.clone());
+        if scope.remaining_actor_refs == 0 {
+            let err = ActorError::with_message(
+                ErrorCode::CollectionTooLarge,
+                format!(
+                    "frame exceeded max embedded ActorRef decode quota ({})",
+                    crate::codec::MAX_ACTOR_REFS_PER_DECODE
+                ),
+            );
+            if scope.recorded_error.is_none() {
+                scope.recorded_error = Some(err.clone());
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
-    budget_cell.set(rem - 1);
+        scope.remaining_actor_refs -= 1;
+        Ok((scope.sys.internal_view(), scope.resolver.clone()))
+    })?;
 
     let mut ctx = DecodeCtx::new(&sys);
     if let Some(resolver) = resolver {
@@ -201,10 +185,13 @@ pub(crate) fn serde_decode_actor_ref<P: Protocol>(
     match ctx.resolve_decoded_actor_ref::<P>(wire) {
         Ok(actor) => Ok(actor),
         Err(err) => {
-            let mut slot = error_cell.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(err.clone());
-            }
+            CURRENT_DECODE_SCOPE.with(|slot| {
+                if let Some(scope) = slot.borrow_mut().as_mut()
+                    && scope.recorded_error.is_none()
+                {
+                    scope.recorded_error = Some(err.clone());
+                }
+            });
             Err(err)
         }
     }
@@ -807,15 +794,23 @@ impl<'de> de::Deserializer<'de> for &mut Decoder<'_, 'de, '_> {
 }
 
 // Synchronize actor-reference budgets even when a custom Serde impl unwinds.
+// Declared AFTER `EncodeScopeGuard`/`DecodeScopeGuard` so `Drop` reads from the
+// active scope before the outer guard restores `prev`.
 struct Encoding<'a, 'sys> {
     encoder: Encoder<'a, 'sys>,
-    refs: Rc<Cell<usize>>,
     start: usize,
     committed: bool,
 }
 impl Drop for Encoding<'_, '_> {
+    #[inline]
     fn drop(&mut self) {
-        self.encoder.ctx.set_remaining_actor_refs(self.refs.get());
+        CURRENT_ENCODE_SCOPE.with(|slot| {
+            if let Some(scope) = slot.borrow().as_ref() {
+                self.encoder
+                    .ctx
+                    .set_remaining_actor_refs(scope.remaining_actor_refs);
+            }
+        });
         if !self.committed {
             self.encoder.dst.truncate(self.start);
         }
@@ -823,11 +818,16 @@ impl Drop for Encoding<'_, '_> {
 }
 struct Decoding<'a, 'sys> {
     ctx: &'a mut DecodeCtx<'sys>,
-    refs: Rc<Cell<usize>>,
 }
 impl Drop for Decoding<'_, '_> {
+    #[inline]
     fn drop(&mut self) {
-        self.ctx.set_remaining_actor_refs(self.refs.get());
+        CURRENT_DECODE_SCOPE.with(|slot| {
+            if let Some(scope) = slot.borrow().as_ref() {
+                self.ctx
+                    .set_remaining_actor_refs(scope.remaining_actor_refs);
+            }
+        });
     }
 }
 
@@ -838,9 +838,7 @@ impl SerdeWincodeCodec {
         dst: &mut BytesMut,
         ctx: &mut EncodeCtx<'_>,
     ) -> Result<(), ActorError> {
-        let refs = Rc::new(Cell::new(ctx.remaining_actor_refs()));
-        let errors = Rc::new(RefCell::new(None));
-        let _scope = EncodeScopeGuard::enter(ctx, refs.clone(), errors.clone());
+        let _scope = EncodeScopeGuard::enter(ctx);
         let mut run = Encoding {
             start: dst.len(),
             encoder: Encoder {
@@ -848,14 +846,18 @@ impl SerdeWincodeCodec {
                 ctx,
                 overflow: false,
             },
-            refs,
             committed: false,
         };
         let result = value.serialize(&mut run.encoder);
         if run.encoder.overflow {
             return Err(ActorError::new(ErrorCode::FrameTooLarge));
         }
-        if let Some(e) = errors.take() {
+        let recorded = CURRENT_ENCODE_SCOPE.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .and_then(|s| s.recorded_error.take())
+        });
+        if let Some(e) = recorded {
             return Err(e);
         }
         result.map_err(|e| e.0)?;
@@ -872,16 +874,19 @@ impl SerdeWincodeCodec {
         if src.len() > ctx.max_frame_bytes() {
             return Err(ActorError::new(ErrorCode::FrameTooLarge));
         }
-        let refs = Rc::new(Cell::new(ctx.remaining_actor_refs()));
-        let errors = Rc::new(RefCell::new(None));
-        let _scope = DecodeScopeGuard::enter(ctx, refs.clone(), errors.clone());
-        let run = Decoding { ctx, refs };
+        let _scope = DecodeScopeGuard::enter(ctx);
+        let run = Decoding { ctx };
         let mut remaining = *src;
         let result = T::deserialize(&mut Decoder {
             src: &mut remaining,
             ctx: run.ctx,
         });
-        if let Some(e) = errors.take() {
+        let recorded = CURRENT_DECODE_SCOPE.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .and_then(|s| s.recorded_error.take())
+        });
+        if let Some(e) = recorded {
             return Err(e);
         }
         let value = result.map_err(|e| e.0)?;

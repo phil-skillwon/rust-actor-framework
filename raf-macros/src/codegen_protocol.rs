@@ -59,7 +59,9 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
     let mut message_trait_impls = Vec::new();
     let mut remote_request_impls = Vec::new();
     let mut remote_reply_encode_arms = Vec::new();
+    let mut remote_reply_plan_arms = Vec::new();
     let mut payload_encode_arms = Vec::new();
+    let mut payload_plan_arms = Vec::new();
     let mut payload_decode_arms = Vec::new();
     // Single dynamic values reserve inside wire_encode. Only multi-field
     // variants need to compute an aggregate hint here.
@@ -203,7 +205,13 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     );
                                     ::core::result::Result::Ok(())
                                 } else {
-                                    #raf::WireEncode::wire_encode(reply, dst, ctx)?;
+                                    if <Self::Reply as #raf::WireEncode>::MAY_DETACH_TAIL
+                                        && ctx.can_detach_tail()
+                                    {
+                                        #raf::WireEncode::wire_encode_tail(reply, dst, ctx)?;
+                                    } else {
+                                        #raf::WireEncode::wire_encode(reply, dst, ctx)?;
+                                    }
                                     ctx.check_frame_budget(dst)
                                 }
                             },
@@ -260,6 +268,20 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                     });
 
                     if is_raf_binary {
+                        remote_reply_plan_arms.push(quote! {
+                            #vid_const_ident => {
+                                if let ::core::option::Option::Some(typed) =
+                                    reply.downcast_ref::<#reply_ty>()
+                                {
+                                    #raf::WireEncode::wire_encode_plan(typed)
+                                } else {
+                                    #raf::internal::WireEncodePlan::default()
+                                }
+                            }
+                        });
+                        payload_plan_arms.push(quote! {
+                            Self::#var_ident(__req) => #raf::WireEncode::wire_encode_plan(__req)
+                        });
                         payload_encode_arms.push(quote! {
                             Self::#var_ident(__req) => {
                                 if let ::core::option::Option::Some(__fixed) =
@@ -287,7 +309,13 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         },
                                     );
                                 } else {
-                                    #raf::WireEncode::wire_encode(__req, dst, ctx)?;
+                                    if <#req_ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                        && ctx.can_detach_tail()
+                                    {
+                                        #raf::WireEncode::wire_encode_tail(__req, dst, ctx)?;
+                                    } else {
+                                        #raf::WireEncode::wire_encode(__req, dst, ctx)?;
+                                    }
                                     ctx.check_frame_budget(dst)?;
                                 }
                                 ::core::result::Result::Ok(#vid_expr)
@@ -306,6 +334,9 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                 if derive_remote && is_raf_binary {
                     match inner_ty {
                         Some(ty) => {
+                            payload_plan_arms.push(quote! {
+                                Self::#var_ident(__msg) => #raf::WireEncode::wire_encode_plan(__msg)
+                            });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident(__msg) => {
                                     if let ::core::option::Option::Some(__fixed) =
@@ -333,7 +364,13 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        #raf::WireEncode::wire_encode(__msg, dst, ctx)?;
+                                        if <#ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                            && ctx.can_detach_tail()
+                                        {
+                                            #raf::WireEncode::wire_encode_tail(__msg, dst, ctx)?;
+                                        } else {
+                                            #raf::WireEncode::wire_encode(__msg, dst, ctx)?;
+                                        }
                                         ctx.check_frame_budget(dst)?;
                                     }
                                     ::core::result::Result::Ok(#vid_expr)
@@ -347,6 +384,12 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                         }
                         None => {
+                            payload_plan_arms.push(quote! {
+                                Self::#var_ident => #raf::internal::WireEncodePlan {
+                                    contiguous_hint: ::core::option::Option::Some(0usize),
+                                    align_target: ::core::option::Option::None,
+                                }
+                            });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
                             });
@@ -388,6 +431,12 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                 if derive_remote && is_raf_binary {
                     match fields {
                         OneWayFields::Unit => {
+                            payload_plan_arms.push(quote! {
+                                Self::#var_ident => #raf::internal::WireEncodePlan {
+                                    contiguous_hint: ::core::option::Option::Some(0usize),
+                                    align_target: ::core::option::Option::None,
+                                }
+                            });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
                             });
@@ -396,6 +445,9 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                         }
                         OneWayFields::SingleTuple(ty) => {
+                            payload_plan_arms.push(quote! {
+                                Self::#var_ident(__msg) => #raf::WireEncode::wire_encode_plan(__msg)
+                            });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident(__msg) => {
                                     if let ::core::option::Option::Some(__fixed) =
@@ -423,7 +475,13 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        #raf::WireEncode::wire_encode(__msg, dst, ctx)?;
+                                        if <#ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                            && ctx.can_detach_tail()
+                                        {
+                                            #raf::WireEncode::wire_encode_tail(__msg, dst, ctx)?;
+                                        } else {
+                                            #raf::WireEncode::wire_encode(__msg, dst, ctx)?;
+                                        }
                                         ctx.check_frame_budget(dst)?;
                                     }
                                     ::core::result::Result::Ok(#vid_expr)
@@ -437,21 +495,38 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                         }
                         OneWayFields::MultiTuple(tys) => {
-                            let mut binds = Vec::with_capacity(tys.len());
-                            let mut hints = Vec::with_capacity(tys.len());
-                            let mut encs = Vec::with_capacity(tys.len());
-                            let mut enc_fixed = Vec::with_capacity(tys.len());
-                            let mut decs = Vec::with_capacity(tys.len());
-                            let mut dec_fixed = Vec::with_capacity(tys.len());
-                            let mut enc_fixed_acc = Vec::with_capacity(tys.len());
-                            let mut dec_fixed_acc = Vec::with_capacity(tys.len());
-                            let mut enc_depth_acc = Vec::with_capacity(tys.len());
-                            let mut dec_depth_acc = Vec::with_capacity(tys.len());
+                            let n_fields = tys.len();
+                            let mut binds = Vec::with_capacity(n_fields);
+                            let mut hints = Vec::with_capacity(n_fields);
+                            let mut encs = Vec::with_capacity(n_fields);
+                            let mut enc_fixed = Vec::with_capacity(n_fields);
+                            let mut decs = Vec::with_capacity(n_fields);
+                            let mut dec_fixed = Vec::with_capacity(n_fields);
+                            let mut enc_fixed_acc = Vec::with_capacity(n_fields);
+                            let mut dec_fixed_acc = Vec::with_capacity(n_fields);
+                            let mut enc_depth_acc = Vec::with_capacity(n_fields);
+                            let mut dec_depth_acc = Vec::with_capacity(n_fields);
+                            let mut plan_align_steps = Vec::with_capacity(n_fields);
                             for (fi, ty) in tys.iter().enumerate() {
                                 let b = format_ident!("__f_{fi}");
+                                let is_last = fi + 1 == n_fields;
                                 binds.push(b.clone());
                                 hints.push(quote! { #raf::WireEncode::wire_size_hint(#b) });
-                                encs.push(quote! { #raf::WireEncode::wire_encode(#b, dst, ctx)?; });
+                                if is_last {
+                                    encs.push(quote! {
+                                        if <#ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                            && ctx.can_detach_tail()
+                                        {
+                                            #raf::WireEncode::wire_encode_tail(#b, dst, ctx)?;
+                                        } else {
+                                            #raf::WireEncode::wire_encode(#b, dst, ctx)?;
+                                        }
+                                    });
+                                } else {
+                                    encs.push(
+                                        quote! { #raf::WireEncode::wire_encode(#b, dst, ctx)?; },
+                                    );
+                                }
                                 enc_fixed.push(quote! {
                                     <#ty as #raf::WireEncode>::wire_encode_fixed(#b, __w);
                                 });
@@ -485,7 +560,54 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         <#ty as #raf::WireDecode>::FIXED_WIRE_DEPTH,
                                     );
                                 });
+                                plan_align_steps.push(quote! {
+                                    if __align.is_none()
+                                        && let ::core::option::Option::Some(__off) = __prefix
+                                        && <#ty as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN
+                                        && let ::core::option::Option::Some((__rel, __m)) =
+                                            #raf::WireEncode::wire_bulk_align_hint(#b)
+                                    {
+                                        __align = ::core::option::Option::Some((
+                                            __off.saturating_add(__rel),
+                                            __m,
+                                        ));
+                                    }
+                                });
+                                if !is_last {
+                                    plan_align_steps.push(quote! {
+                                        __prefix = #raf::internal::wire_buf::sum_fixed_size(
+                                            __prefix,
+                                            <#ty as #raf::WireEncode>::FIXED_WIRE_SIZE,
+                                        );
+                                    });
+                                }
                             }
+                            let last_bind = binds.last().expect("MultiTuple non-empty");
+                            let last_ty = tys.last().expect("MultiTuple non-empty");
+                            payload_plan_arms.push(quote! {
+                                Self::#var_ident(#(#binds),*) => {
+                                    let __detached = if <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                        #raf::WireEncode::wire_detached_tail_len(#last_bind)
+                                    } else {
+                                        0usize
+                                    };
+                                    let __hint = (0usize #(.saturating_add(#hints))*)
+                                        .saturating_sub(__detached);
+                                    let mut __align: ::core::option::Option<(usize, u8)> =
+                                        ::core::option::Option::None;
+                                    if __detached == 0usize {
+                                        #[allow(unused_mut)]
+                                        let mut __prefix: ::core::option::Option<usize> =
+                                            ::core::option::Option::Some(0usize);
+                                        #(#plan_align_steps)*
+                                        let _ = __prefix;
+                                    }
+                                    #raf::internal::WireEncodePlan {
+                                        contiguous_hint: ::core::option::Option::Some(__hint),
+                                        align_target: __align,
+                                    }
+                                }
+                            });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident(#(#binds),*) => {
                                     let __fixed_opt: ::core::option::Option<usize> = {
@@ -511,7 +633,15 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        let __hint = 0usize #(.saturating_add(#hints))*;
+                                        let __detached = if <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                            && ctx.can_detach_tail()
+                                        {
+                                            #raf::WireEncode::wire_detached_tail_len(#last_bind)
+                                        } else {
+                                            0usize
+                                        };
+                                        let __hint = (0usize #(.saturating_add(#hints))*)
+                                            .saturating_sub(__detached);
                                         ctx.reserve_bounded(dst, __hint);
                                         #(#encs)*
                                         ctx.check_frame_budget(dst)?;
@@ -549,25 +679,44 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                         }
                         OneWayFields::Named(named_fields) => {
-                            let mut pat_fields = Vec::with_capacity(named_fields.len());
-                            let mut init_fields = Vec::with_capacity(named_fields.len());
-                            let mut hints = Vec::with_capacity(named_fields.len());
-                            let mut encs = Vec::with_capacity(named_fields.len());
-                            let mut enc_fixed = Vec::with_capacity(named_fields.len());
-                            let mut decs = Vec::with_capacity(named_fields.len());
-                            let mut dec_fixed = Vec::with_capacity(named_fields.len());
-                            let mut enc_fixed_acc = Vec::with_capacity(named_fields.len());
-                            let mut dec_fixed_acc = Vec::with_capacity(named_fields.len());
-                            let mut enc_depth_acc = Vec::with_capacity(named_fields.len());
-                            let mut dec_depth_acc = Vec::with_capacity(named_fields.len());
+                            let n_fields = named_fields.len();
+                            let mut pat_fields = Vec::with_capacity(n_fields);
+                            let mut init_fields = Vec::with_capacity(n_fields);
+                            let mut hints = Vec::with_capacity(n_fields);
+                            let mut encs = Vec::with_capacity(n_fields);
+                            let mut enc_fixed = Vec::with_capacity(n_fields);
+                            let mut decs = Vec::with_capacity(n_fields);
+                            let mut dec_fixed = Vec::with_capacity(n_fields);
+                            let mut enc_fixed_acc = Vec::with_capacity(n_fields);
+                            let mut dec_fixed_acc = Vec::with_capacity(n_fields);
+                            let mut enc_depth_acc = Vec::with_capacity(n_fields);
+                            let mut dec_depth_acc = Vec::with_capacity(n_fields);
+                            let mut plan_align_steps = Vec::with_capacity(n_fields);
+                            let mut last_bind_opt: Option<syn::Ident> = None;
                             for (fi, (fname, ty)) in named_fields.iter().enumerate() {
                                 let bind = format_ident!("__raf_f_{fi}");
+                                let is_last = fi + 1 == n_fields;
+                                if is_last {
+                                    last_bind_opt = Some(bind.clone());
+                                }
                                 pat_fields.push(quote! { #fname: #bind });
                                 init_fields.push(quote! { #fname: #bind });
                                 hints.push(quote! { #raf::WireEncode::wire_size_hint(#bind) });
-                                encs.push(
-                                    quote! { #raf::WireEncode::wire_encode(#bind, dst, ctx)?; },
-                                );
+                                if is_last {
+                                    encs.push(quote! {
+                                        if <#ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                            && ctx.can_detach_tail()
+                                        {
+                                            #raf::WireEncode::wire_encode_tail(#bind, dst, ctx)?;
+                                        } else {
+                                            #raf::WireEncode::wire_encode(#bind, dst, ctx)?;
+                                        }
+                                    });
+                                } else {
+                                    encs.push(quote! {
+                                        #raf::WireEncode::wire_encode(#bind, dst, ctx)?;
+                                    });
+                                }
                                 enc_fixed.push(quote! {
                                     <#ty as #raf::WireEncode>::wire_encode_fixed(#bind, __w);
                                 });
@@ -601,7 +750,74 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         <#ty as #raf::WireDecode>::FIXED_WIRE_DEPTH,
                                     );
                                 });
+                                plan_align_steps.push(quote! {
+                                    if __align.is_none()
+                                        && let ::core::option::Option::Some(__off) = __prefix
+                                        && <#ty as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN
+                                        && let ::core::option::Option::Some((__rel, __m)) =
+                                            #raf::WireEncode::wire_bulk_align_hint(#bind)
+                                    {
+                                        __align = ::core::option::Option::Some((
+                                            __off.saturating_add(__rel),
+                                            __m,
+                                        ));
+                                    }
+                                });
+                                if !is_last {
+                                    plan_align_steps.push(quote! {
+                                        __prefix = #raf::internal::wire_buf::sum_fixed_size(
+                                            __prefix,
+                                            <#ty as #raf::WireEncode>::FIXED_WIRE_SIZE,
+                                        );
+                                    });
+                                }
                             }
+                            let named_detach_expr = if let Some(ref lb) = last_bind_opt {
+                                let last_ty = &named_fields.last().expect("Named non-empty").1;
+                                quote! {
+                                    if <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                        #raf::WireEncode::wire_detached_tail_len(#lb)
+                                    } else {
+                                        0usize
+                                    }
+                                }
+                            } else {
+                                quote! { 0usize }
+                            };
+                            let named_ctx_detach_expr = if let Some(ref lb) = last_bind_opt {
+                                let last_ty = &named_fields.last().expect("Named non-empty").1;
+                                quote! {
+                                    if <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL
+                                        && ctx.can_detach_tail()
+                                    {
+                                        #raf::WireEncode::wire_detached_tail_len(#lb)
+                                    } else {
+                                        0usize
+                                    }
+                                }
+                            } else {
+                                quote! { 0usize }
+                            };
+                            payload_plan_arms.push(quote! {
+                                Self::#var_ident { #(#pat_fields),* } => {
+                                    let __detached = #named_detach_expr;
+                                    let __hint = (0usize #(.saturating_add(#hints))*)
+                                        .saturating_sub(__detached);
+                                    let mut __align: ::core::option::Option<(usize, u8)> =
+                                        ::core::option::Option::None;
+                                    if __detached == 0usize {
+                                        #[allow(unused_mut)]
+                                        let mut __prefix: ::core::option::Option<usize> =
+                                            ::core::option::Option::Some(0usize);
+                                        #(#plan_align_steps)*
+                                        let _ = __prefix;
+                                    }
+                                    #raf::internal::WireEncodePlan {
+                                        contiguous_hint: ::core::option::Option::Some(__hint),
+                                        align_target: __align,
+                                    }
+                                }
+                            });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident { #(#pat_fields),* } => {
                                     let __fixed_opt: ::core::option::Option<usize> = {
@@ -627,7 +843,9 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        let __hint = 0usize #(.saturating_add(#hints))*;
+                                        let __detached = #named_ctx_detach_expr;
+                                        let __hint = (0usize #(.saturating_add(#hints))*)
+                                            .saturating_sub(__detached);
                                         ctx.reserve_bounded(dst, __hint);
                                         #(#encs)*
                                         ctx.check_frame_budget(dst)?;
@@ -754,6 +972,50 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
             ) -> ::core::result::Result<#raf::VariantId, #raf::ActorError> {
                 <Self as #raf::RemoteProtocol>::encode_variant(self, dst, ctx)
             }
+
+            #[inline]
+            fn remote_wire_encode_plan(&self) -> #raf::internal::WireEncodePlan {
+                <Self as #raf::RemoteProtocol>::encode_plan(self)
+            }
+        }
+    } else {
+        TokenStream::new()
+    };
+
+    let remote_protocol_plan_methods = if derive_remote && is_raf_binary {
+        let encode_plan_body = if payload_plan_arms.is_empty() {
+            quote! { match *msg {} }
+        } else {
+            quote! {
+                match msg {
+                    #(#payload_plan_arms,)*
+                }
+            }
+        };
+        let reply_plan_method = if remote_reply_plan_arms.is_empty() {
+            TokenStream::new()
+        } else {
+            quote! {
+                #[inline]
+                fn reply_plan_for_variant(
+                    variant_id: #raf::VariantId,
+                    reply: &dyn ::core::any::Any,
+                ) -> #raf::internal::WireEncodePlan {
+                    #(#reply_variant_id_consts)*
+                    match variant_id.as_u32() {
+                        #(#remote_reply_plan_arms,)*
+                        _ => #raf::internal::WireEncodePlan::default(),
+                    }
+                }
+            }
+        };
+        quote! {
+            #[inline]
+            fn encode_plan(msg: &Self) -> #raf::internal::WireEncodePlan {
+                #encode_plan_body
+            }
+
+            #reply_plan_method
         }
     } else {
         TokenStream::new()
@@ -837,6 +1099,8 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                         )),
                     }
                 }
+
+                #remote_protocol_plan_methods
             }
 
             #(#remote_request_impls)*

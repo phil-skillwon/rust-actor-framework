@@ -20,7 +20,7 @@ use crate::mailbox::{Envelope, MessageOrigin, Priority};
 use crate::protocol::Payload;
 use crate::remote::AdvertisedEndpoint;
 use crate::remote::connection::ConnectionHandle;
-use crate::remote::proxy::VariantReplyEncodeFn;
+use crate::remote::proxy::{VariantReplyEncodeFn, VariantReplyPlanFn};
 use crate::request::MessageId;
 use crate::request::promise::RawReplyRoute;
 use crate::runtime::ActorSystem;
@@ -65,6 +65,7 @@ pub(crate) trait ExportedTarget: Send + Sync + 'static {
     #[allow(dead_code)]
     fn clone_any_actor_ref(&self) -> Box<dyn Any + Send + Sync>;
     fn reply_encoder(&self) -> VariantReplyEncodeFn;
+    fn reply_planner(&self) -> VariantReplyPlanFn;
 
     #[inline]
     fn accepts_protocol_version(&self, incoming: ProtocolVersion) -> bool {
@@ -153,6 +154,11 @@ impl<P: RemoteProtocol> ExportedTarget for TypedExportedTarget<P> {
     #[inline]
     fn reply_encoder(&self) -> VariantReplyEncodeFn {
         P::encode_reply_for_variant
+    }
+
+    #[inline]
+    fn reply_planner(&self) -> VariantReplyPlanFn {
+        P::reply_plan_for_variant
     }
 
     fn dispatch_one_way(

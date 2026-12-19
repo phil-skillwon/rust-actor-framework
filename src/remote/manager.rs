@@ -751,6 +751,59 @@ impl RemoteManager {
         }
     }
 
+    /// Sends a pre-encoded control/response [`OutboundFrame`] to `peer`,
+    /// retrying once without cloning on same-incarnation write retirement.
+    pub(crate) fn send_control_outbound_to_peer(
+        &self,
+        peer: NodeId,
+        frame: crate::remote::connection::OutboundFrame,
+    ) -> Result<(), SendError> {
+        let Some(conn) = self.get_connection(peer) else {
+            return Err(SendError::ProxyUnreachable);
+        };
+        match conn.send_control_outbound_or_return(frame) {
+            Ok(()) => Ok(()),
+            Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                if let Some(next) = self.get_connection_for_nonce(peer, conn.peer_nonce())
+                    && next.attempt_id() != conn.attempt_id()
+                {
+                    return next
+                        .send_control_outbound_or_return(returned)
+                        .map_err(|(e, _)| e);
+                }
+                Err(SendError::ProxyUnreachable)
+            }
+            Err((other, _)) => Err(other),
+        }
+    }
+
+    /// Sends a pre-encoded control/response [`OutboundFrame`] strictly to
+    /// `(peer, expected_nonce)`, never crossing onto a restarted incarnation.
+    pub(crate) fn send_control_outbound_to_peer_nonce(
+        &self,
+        peer: NodeId,
+        expected_nonce: InstanceNonce,
+        frame: crate::remote::connection::OutboundFrame,
+    ) -> Result<(), SendError> {
+        let Some(conn) = self.get_connection_for_nonce(peer, expected_nonce) else {
+            return Err(SendError::ProxyUnreachable);
+        };
+        match conn.send_control_outbound_or_return(frame) {
+            Ok(()) => Ok(()),
+            Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                if let Some(next) = self.get_connection_for_nonce(peer, expected_nonce)
+                    && next.attempt_id() != conn.attempt_id()
+                {
+                    return next
+                        .send_control_outbound_or_return(returned)
+                        .map_err(|(e, _)| e);
+                }
+                Err(SendError::ProxyUnreachable)
+            }
+            Err((other, _)) => Err(other),
+        }
+    }
+
     /// Sends pre-encoded control/response bytes to `peer`, retrying once without
     /// cloning if the fetched connection just entered same-incarnation write retirement.
     #[allow(dead_code)]
@@ -759,46 +812,26 @@ impl RemoteManager {
         peer: NodeId,
         bytes: Bytes,
     ) -> Result<(), SendError> {
-        let Some(conn) = self.get_connection(peer) else {
-            return Err(SendError::ProxyUnreachable);
-        };
-        match conn.send_control_bytes_or_return(bytes) {
-            Ok(()) => Ok(()),
-            Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
-                if let Some(next) = self.get_connection_for_nonce(peer, conn.peer_nonce())
-                    && next.attempt_id() != conn.attempt_id()
-                {
-                    return next.send_control_bytes(returned);
-                }
-                Err(SendError::ProxyUnreachable)
-            }
-            Err((other, _)) => Err(other),
-        }
+        self.send_control_outbound_to_peer(
+            peer,
+            crate::remote::connection::OutboundFrame::Contiguous(bytes),
+        )
     }
 
     /// Sends pre-encoded control/response bytes strictly to `(peer, expected_nonce)`,
     /// never crossing onto a restarted peer incarnation (`R2-BUG-02`).
+    #[allow(dead_code)]
     pub(crate) fn send_control_bytes_to_peer_nonce(
         &self,
         peer: NodeId,
         expected_nonce: InstanceNonce,
         bytes: Bytes,
     ) -> Result<(), SendError> {
-        let Some(conn) = self.get_connection_for_nonce(peer, expected_nonce) else {
-            return Err(SendError::ProxyUnreachable);
-        };
-        match conn.send_control_bytes_or_return(bytes) {
-            Ok(()) => Ok(()),
-            Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
-                if let Some(next) = self.get_connection_for_nonce(peer, expected_nonce)
-                    && next.attempt_id() != conn.attempt_id()
-                {
-                    return next.send_control_bytes(returned);
-                }
-                Err(SendError::ProxyUnreachable)
-            }
-            Err((other, _)) => Err(other),
-        }
+        self.send_control_outbound_to_peer_nonce(
+            peer,
+            expected_nonce,
+            crate::remote::connection::OutboundFrame::Contiguous(bytes),
+        )
     }
 
     // ── Multi-Hop Indirect Routing (`FrameKind::ReservedRouted (0xFF)`, `S59`) ───
@@ -2333,6 +2366,7 @@ impl RemoteManager {
                     req.priority,
                     req.variant_id,
                     target.reply_encoder(),
+                    target.reply_planner(),
                 ));
                 if let Err(req_err) = target.dispatch_request(
                     sys,

@@ -328,6 +328,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
         enc_fixed_size: TokenStream,
         enc_fixed_depth: TokenStream,
         enc_zst_work_units: TokenStream,
+        may_detach_tail: TokenStream,
+        may_have_bulk_align: TokenStream,
+        detached_tail_len_body: Option<TokenStream>,
+        bulk_align_hint_body: Option<TokenStream>,
+        encode_tail_body: Option<TokenStream>,
         dec_fixed_size: TokenStream,
         dec_fixed_depth: TokenStream,
         zst_work_units: TokenStream,
@@ -347,6 +352,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                 enc_fixed_size: quote! { ::core::option::Option::Some(0usize) },
                 enc_fixed_depth: quote! { 0u8 },
                 enc_zst_work_units: quote! { 1usize },
+                may_detach_tail: quote! { false },
+                may_have_bulk_align: quote! { false },
+                detached_tail_len_body: None,
+                bulk_align_hint_body: None,
+                encode_tail_body: None,
                 dec_fixed_size: quote! { ::core::option::Option::Some(0usize) },
                 dec_fixed_depth: quote! { 0u8 },
                 zst_work_units: quote! { 1usize },
@@ -363,30 +373,45 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                 min_wire_bytes: quote! { 0usize },
             },
             Fields::Named(named) => {
-                let mut hint_exprs = Vec::with_capacity(named.named.len());
-                let mut enc_stmts = Vec::with_capacity(named.named.len());
-                let mut enc_fixed_stmts = Vec::with_capacity(named.named.len());
-                let mut dec_stmts = Vec::with_capacity(named.named.len());
-                let mut dec_fixed_stmts = Vec::with_capacity(named.named.len());
-                let mut enc_min_exprs = Vec::with_capacity(named.named.len());
-                let mut min_exprs = Vec::with_capacity(named.named.len());
-                let mut enc_fixed_acc = Vec::with_capacity(named.named.len());
-                let mut dec_fixed_acc = Vec::with_capacity(named.named.len());
-                let mut enc_depth_acc = Vec::with_capacity(named.named.len());
-                let mut depth_acc = Vec::with_capacity(named.named.len());
-                let mut enc_zst_acc = Vec::with_capacity(named.named.len());
-                let mut zst_acc = Vec::with_capacity(named.named.len());
-                let mut field_inits = Vec::with_capacity(named.named.len());
+                let n_fields = named.named.len();
+                let mut hint_exprs = Vec::with_capacity(n_fields);
+                let mut enc_stmts = Vec::with_capacity(n_fields);
+                let mut enc_tail_stmts = Vec::with_capacity(n_fields);
+                let mut enc_fixed_stmts = Vec::with_capacity(n_fields);
+                let mut dec_stmts = Vec::with_capacity(n_fields);
+                let mut dec_fixed_stmts = Vec::with_capacity(n_fields);
+                let mut enc_min_exprs = Vec::with_capacity(n_fields);
+                let mut min_exprs = Vec::with_capacity(n_fields);
+                let mut enc_fixed_acc = Vec::with_capacity(n_fields);
+                let mut dec_fixed_acc = Vec::with_capacity(n_fields);
+                let mut enc_depth_acc = Vec::with_capacity(n_fields);
+                let mut depth_acc = Vec::with_capacity(n_fields);
+                let mut enc_zst_acc = Vec::with_capacity(n_fields);
+                let mut zst_acc = Vec::with_capacity(n_fields);
+                let mut field_inits = Vec::with_capacity(n_fields);
+                let mut align_const_steps = Vec::with_capacity(n_fields);
+                let mut align_hint_steps = Vec::with_capacity(n_fields);
+                let mut last_detach_info: Option<(&Ident, &Type)> = None;
 
                 for (i, f) in named.named.iter().enumerate() {
                     let fname = f.ident.as_ref().expect("named field ident");
                     let bind = format_ident!("__raf_f_{i}");
                     let fty = &f.ty;
+                    let is_last = i + 1 == n_fields;
                     field_inits.push(quote! { #fname: #bind });
                     hint_exprs.push(quote! { #raf::WireEncode::wire_size_hint(&self.#fname) });
                     enc_stmts.push(quote! {
                         #raf::WireEncode::wire_encode(&self.#fname, __raf_dst, __raf_ctx)?;
                     });
+                    if is_last {
+                        enc_tail_stmts.push(quote! {
+                            #raf::WireEncode::wire_encode_tail(&self.#fname, __raf_dst, __raf_ctx)?;
+                        });
+                    } else {
+                        enc_tail_stmts.push(quote! {
+                            #raf::WireEncode::wire_encode(&self.#fname, __raf_dst, __raf_ctx)?;
+                        });
+                    }
                     enc_fixed_stmts.push(quote! {
                         <#fty as #raf::WireEncode>::wire_encode_fixed(&self.#fname, __raf_w);
                     });
@@ -408,7 +433,16 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                         min_exprs.push(quote! { 0usize });
                         enc_fixed_acc.push(quote! { ::core::option::Option::None });
                         dec_fixed_acc.push(quote! { ::core::option::Option::None });
+                        if !is_last {
+                            align_const_steps
+                                .push(quote! { __prefix = ::core::option::Option::None; });
+                            align_hint_steps
+                                .push(quote! { __prefix = ::core::option::Option::None; });
+                        }
                     } else {
+                        if is_last {
+                            last_detach_info = Some((fname, fty));
+                        }
                         enc_min_exprs
                             .push(quote! { <#fty as #raf::WireEncode>::ENCODE_MIN_WIRE_BYTES });
                         min_exprs.push(quote! { <#fty as #raf::WireDecode>::MIN_WIRE_BYTES });
@@ -434,8 +468,107 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             let __fu = <#fty as #raf::WireDecode>::ZST_WORK_UNITS;
                             __u = __u.saturating_add(if __fu == 0 { 1usize } else { __fu });
                         });
+                        align_const_steps.push(quote! {
+                            if __prefix.is_some()
+                                && <#fty as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN
+                            {
+                                __has = true;
+                            }
+                        });
+                        align_hint_steps.push(quote! {
+                            if let ::core::option::Option::Some(__off) = __prefix
+                                && <#fty as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN
+                                && let ::core::option::Option::Some((__rel, __m)) =
+                                    #raf::WireEncode::wire_bulk_align_hint(&self.#fname)
+                            {
+                                return ::core::option::Option::Some((
+                                    __off.saturating_add(__rel),
+                                    __m,
+                                ));
+                            }
+                        });
+                        if !is_last {
+                            align_const_steps.push(quote! {
+                                __prefix = #raf::internal::wire_buf::sum_fixed_size(
+                                    __prefix,
+                                    <#fty as #raf::WireEncode>::FIXED_WIRE_SIZE,
+                                );
+                            });
+                            align_hint_steps.push(quote! {
+                                __prefix = #raf::internal::wire_buf::sum_fixed_size(
+                                    __prefix,
+                                    <#fty as #raf::WireEncode>::FIXED_WIRE_SIZE,
+                                );
+                            });
+                        }
                     }
                 }
+
+                let (may_detach_tail, detached_tail_len_body, encode_tail_body) =
+                    if let Some((last_fname, last_ty)) = last_detach_info {
+                        (
+                            quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL },
+                            Some(quote! {
+                                if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                    #raf::WireEncode::wire_detached_tail_len(&self.#last_fname)
+                                } else {
+                                    0usize
+                                }
+                            }),
+                            Some(quote! {
+                                if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                    return <Self as #raf::WireEncode>::wire_encode(
+                                        self,
+                                        __raf_dst,
+                                        __raf_ctx,
+                                    );
+                                }
+                                __raf_ctx.enter_nested(|__raf_ctx| {
+                                    let __detached = if __raf_ctx.can_detach_tail() {
+                                        #raf::WireEncode::wire_detached_tail_len(self)
+                                    } else {
+                                        0usize
+                                    };
+                                    let __hint = #raf::WireEncode::wire_size_hint(self)
+                                        .saturating_sub(__detached);
+                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    #(#enc_tail_stmts)*
+                                    __raf_ctx.check_frame_budget(__raf_dst)
+                                })
+                            }),
+                        )
+                    } else {
+                        (quote! { false }, None, None)
+                    };
+
+                let (may_have_bulk_align, bulk_align_hint_body) = if n_fields == 0 {
+                    (quote! { false }, None)
+                } else {
+                    (
+                        quote! {
+                            {
+                                #[allow(unused_mut)]
+                                let mut __prefix: ::core::option::Option<usize> =
+                                    ::core::option::Option::Some(0usize);
+                                let mut __has = false;
+                                #(#align_const_steps)*
+                                let _ = __prefix;
+                                __has
+                            }
+                        },
+                        Some(quote! {
+                            if !<Self as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN {
+                                return ::core::option::Option::None;
+                            }
+                            #[allow(unused_mut)]
+                            let mut __prefix: ::core::option::Option<usize> =
+                                ::core::option::Option::Some(0usize);
+                            #(#align_hint_steps)*
+                            let _ = __prefix;
+                            ::core::option::Option::None
+                        }),
+                    )
+                };
 
                 WireCodecExpansion {
                     enc_min_wire_bytes: quote! { 0usize #(.saturating_add(#enc_min_exprs))* },
@@ -463,6 +596,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             0usize
                         }
                     },
+                    may_detach_tail,
+                    may_have_bulk_align,
+                    detached_tail_len_body,
+                    bulk_align_hint_body,
+                    encode_tail_body,
                     dec_fixed_size: fold_fixed_size_expr(&raf, &dec_fixed_acc),
                     dec_fixed_depth: if depth_acc.is_empty() {
                         quote! { 1u8 }
@@ -560,30 +698,45 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                 }
             }
             Fields::Unnamed(unnamed) => {
-                let mut hint_exprs = Vec::with_capacity(unnamed.unnamed.len());
-                let mut enc_stmts = Vec::with_capacity(unnamed.unnamed.len());
-                let mut enc_fixed_stmts = Vec::with_capacity(unnamed.unnamed.len());
-                let mut dec_stmts = Vec::with_capacity(unnamed.unnamed.len());
-                let mut dec_fixed_stmts = Vec::with_capacity(unnamed.unnamed.len());
-                let mut enc_min_exprs = Vec::with_capacity(unnamed.unnamed.len());
-                let mut min_exprs = Vec::with_capacity(unnamed.unnamed.len());
-                let mut enc_fixed_acc = Vec::with_capacity(unnamed.unnamed.len());
-                let mut dec_fixed_acc = Vec::with_capacity(unnamed.unnamed.len());
-                let mut enc_depth_acc = Vec::with_capacity(unnamed.unnamed.len());
-                let mut depth_acc = Vec::with_capacity(unnamed.unnamed.len());
-                let mut enc_zst_acc = Vec::with_capacity(unnamed.unnamed.len());
-                let mut zst_acc = Vec::with_capacity(unnamed.unnamed.len());
-                let mut bindings = Vec::with_capacity(unnamed.unnamed.len());
+                let n_fields = unnamed.unnamed.len();
+                let mut hint_exprs = Vec::with_capacity(n_fields);
+                let mut enc_stmts = Vec::with_capacity(n_fields);
+                let mut enc_tail_stmts = Vec::with_capacity(n_fields);
+                let mut enc_fixed_stmts = Vec::with_capacity(n_fields);
+                let mut dec_stmts = Vec::with_capacity(n_fields);
+                let mut dec_fixed_stmts = Vec::with_capacity(n_fields);
+                let mut enc_min_exprs = Vec::with_capacity(n_fields);
+                let mut min_exprs = Vec::with_capacity(n_fields);
+                let mut enc_fixed_acc = Vec::with_capacity(n_fields);
+                let mut dec_fixed_acc = Vec::with_capacity(n_fields);
+                let mut enc_depth_acc = Vec::with_capacity(n_fields);
+                let mut depth_acc = Vec::with_capacity(n_fields);
+                let mut enc_zst_acc = Vec::with_capacity(n_fields);
+                let mut zst_acc = Vec::with_capacity(n_fields);
+                let mut bindings = Vec::with_capacity(n_fields);
+                let mut align_const_steps = Vec::with_capacity(n_fields);
+                let mut align_hint_steps = Vec::with_capacity(n_fields);
+                let mut last_detach_info: Option<(Index, &Type)> = None;
 
                 for (i, f) in unnamed.unnamed.iter().enumerate() {
                     let idx = Index::from(i);
                     let bind = format_ident!("__raf_f_{i}");
                     let fty = &f.ty;
+                    let is_last = i + 1 == n_fields;
                     bindings.push(bind.clone());
                     hint_exprs.push(quote! { #raf::WireEncode::wire_size_hint(&self.#idx) });
                     enc_stmts.push(quote! {
                         #raf::WireEncode::wire_encode(&self.#idx, __raf_dst, __raf_ctx)?;
                     });
+                    if is_last {
+                        enc_tail_stmts.push(quote! {
+                            #raf::WireEncode::wire_encode_tail(&self.#idx, __raf_dst, __raf_ctx)?;
+                        });
+                    } else {
+                        enc_tail_stmts.push(quote! {
+                            #raf::WireEncode::wire_encode(&self.#idx, __raf_dst, __raf_ctx)?;
+                        });
+                    }
                     enc_fixed_stmts.push(quote! {
                         <#fty as #raf::WireEncode>::wire_encode_fixed(&self.#idx, __raf_w);
                     });
@@ -603,7 +756,16 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                         min_exprs.push(quote! { 0usize });
                         enc_fixed_acc.push(quote! { ::core::option::Option::None });
                         dec_fixed_acc.push(quote! { ::core::option::Option::None });
+                        if !is_last {
+                            align_const_steps
+                                .push(quote! { __prefix = ::core::option::Option::None; });
+                            align_hint_steps
+                                .push(quote! { __prefix = ::core::option::Option::None; });
+                        }
                     } else {
+                        if is_last {
+                            last_detach_info = Some((idx.clone(), fty));
+                        }
                         enc_min_exprs
                             .push(quote! { <#fty as #raf::WireEncode>::ENCODE_MIN_WIRE_BYTES });
                         min_exprs.push(quote! { <#fty as #raf::WireDecode>::MIN_WIRE_BYTES });
@@ -629,8 +791,107 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             let __fu = <#fty as #raf::WireDecode>::ZST_WORK_UNITS;
                             __u = __u.saturating_add(if __fu == 0 { 1usize } else { __fu });
                         });
+                        align_const_steps.push(quote! {
+                            if __prefix.is_some()
+                                && <#fty as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN
+                            {
+                                __has = true;
+                            }
+                        });
+                        align_hint_steps.push(quote! {
+                            if let ::core::option::Option::Some(__off) = __prefix
+                                && <#fty as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN
+                                && let ::core::option::Option::Some((__rel, __m)) =
+                                    #raf::WireEncode::wire_bulk_align_hint(&self.#idx)
+                            {
+                                return ::core::option::Option::Some((
+                                    __off.saturating_add(__rel),
+                                    __m,
+                                ));
+                            }
+                        });
+                        if !is_last {
+                            align_const_steps.push(quote! {
+                                __prefix = #raf::internal::wire_buf::sum_fixed_size(
+                                    __prefix,
+                                    <#fty as #raf::WireEncode>::FIXED_WIRE_SIZE,
+                                );
+                            });
+                            align_hint_steps.push(quote! {
+                                __prefix = #raf::internal::wire_buf::sum_fixed_size(
+                                    __prefix,
+                                    <#fty as #raf::WireEncode>::FIXED_WIRE_SIZE,
+                                );
+                            });
+                        }
                     }
                 }
+
+                let (may_detach_tail, detached_tail_len_body, encode_tail_body) =
+                    if let Some((last_idx, last_ty)) = last_detach_info {
+                        (
+                            quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL },
+                            Some(quote! {
+                                if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                    #raf::WireEncode::wire_detached_tail_len(&self.#last_idx)
+                                } else {
+                                    0usize
+                                }
+                            }),
+                            Some(quote! {
+                                if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                    return <Self as #raf::WireEncode>::wire_encode(
+                                        self,
+                                        __raf_dst,
+                                        __raf_ctx,
+                                    );
+                                }
+                                __raf_ctx.enter_nested(|__raf_ctx| {
+                                    let __detached = if __raf_ctx.can_detach_tail() {
+                                        #raf::WireEncode::wire_detached_tail_len(self)
+                                    } else {
+                                        0usize
+                                    };
+                                    let __hint = #raf::WireEncode::wire_size_hint(self)
+                                        .saturating_sub(__detached);
+                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    #(#enc_tail_stmts)*
+                                    __raf_ctx.check_frame_budget(__raf_dst)
+                                })
+                            }),
+                        )
+                    } else {
+                        (quote! { false }, None, None)
+                    };
+
+                let (may_have_bulk_align, bulk_align_hint_body) = if n_fields == 0 {
+                    (quote! { false }, None)
+                } else {
+                    (
+                        quote! {
+                            {
+                                #[allow(unused_mut)]
+                                let mut __prefix: ::core::option::Option<usize> =
+                                    ::core::option::Option::Some(0usize);
+                                let mut __has = false;
+                                #(#align_const_steps)*
+                                let _ = __prefix;
+                                __has
+                            }
+                        },
+                        Some(quote! {
+                            if !<Self as #raf::WireEncode>::MAY_HAVE_BULK_ALIGN {
+                                return ::core::option::Option::None;
+                            }
+                            #[allow(unused_mut)]
+                            let mut __prefix: ::core::option::Option<usize> =
+                                ::core::option::Option::Some(0usize);
+                            #(#align_hint_steps)*
+                            let _ = __prefix;
+                            ::core::option::Option::None
+                        }),
+                    )
+                };
 
                 WireCodecExpansion {
                     enc_min_wire_bytes: quote! { 0usize #(.saturating_add(#enc_min_exprs))* },
@@ -658,6 +919,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             0usize
                         }
                     },
+                    may_detach_tail,
+                    may_have_bulk_align,
+                    detached_tail_len_body,
+                    bulk_align_hint_body,
+                    encode_tail_body,
                     dec_fixed_size: fold_fixed_size_expr(&raf, &dec_fixed_acc),
                     dec_fixed_depth: if depth_acc.is_empty() {
                         quote! { 1u8 }
@@ -776,6 +1042,9 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
 
             let mut hint_arms = Vec::with_capacity(de.variants.len());
             let mut enc_arms = Vec::with_capacity(de.variants.len());
+            let mut enc_tail_arms = Vec::with_capacity(de.variants.len());
+            let mut detach_len_arms = Vec::with_capacity(de.variants.len());
+            let mut variant_may_detach = Vec::with_capacity(de.variants.len());
             let mut enc_fixed_arms = Vec::with_capacity(de.variants.len());
             let mut dec_arms = Vec::with_capacity(de.variants.len());
             let mut variant_min_wire_exprs = Vec::with_capacity(de.variants.len());
@@ -836,7 +1105,14 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                 match &variant.fields {
                     Fields::Unit => {
                         hint_arms.push(quote! { Self::#v_ident => #tag_bytes });
+                        detach_len_arms.push(quote! { Self::#v_ident => 0usize });
                         enc_arms.push(quote! {
+                            Self::#v_ident => {
+                                __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
+                                #put_tag
+                            }
+                        });
+                        enc_tail_arms.push(quote! {
                             Self::#v_ident => {
                                 __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
                                 #put_tag
@@ -854,23 +1130,32 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                         });
                     }
                     Fields::Unnamed(unnamed) => {
-                        let mut binds = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut hints = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut encs = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut enc_fixed = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut decs = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut dec_fixed = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut enc_fixed_acc = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut dec_fixed_acc = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut enc_depth_acc = Vec::with_capacity(unnamed.unnamed.len());
-                        let mut depth_acc = Vec::with_capacity(unnamed.unnamed.len());
+                        let vn = unnamed.unnamed.len();
+                        let mut binds = Vec::with_capacity(vn);
+                        let mut hints = Vec::with_capacity(vn);
+                        let mut encs = Vec::with_capacity(vn);
+                        let mut encs_tail = Vec::with_capacity(vn);
+                        let mut enc_fixed = Vec::with_capacity(vn);
+                        let mut decs = Vec::with_capacity(vn);
+                        let mut dec_fixed = Vec::with_capacity(vn);
+                        let mut enc_fixed_acc = Vec::with_capacity(vn);
+                        let mut dec_fixed_acc = Vec::with_capacity(vn);
+                        let mut enc_depth_acc = Vec::with_capacity(vn);
+                        let mut depth_acc = Vec::with_capacity(vn);
+                        let mut last_bind_ty: Option<(Ident, &Type)> = None;
 
                         for (fi, f) in unnamed.unnamed.iter().enumerate() {
                             let bind = format_ident!("__raf_v_{fi}");
                             let fty = &f.ty;
+                            let is_last = fi + 1 == vn;
                             binds.push(bind.clone());
                             hints.push(quote! { #raf::WireEncode::wire_size_hint(#bind) });
                             encs.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
+                            if is_last {
+                                encs_tail.push(quote! { #raf::WireEncode::wire_encode_tail(#bind, __raf_dst, __raf_ctx)?; });
+                            } else {
+                                encs_tail.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
+                            }
                             enc_fixed.push(quote! {
                                 <#fty as #raf::WireEncode>::wire_encode_fixed(#bind, __raf_w);
                             });
@@ -891,6 +1176,9 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                 dec_fixed_acc
                                     .push(quote! { __acc = ::core::option::Option::None; });
                             } else {
+                                if is_last {
+                                    last_bind_ty = Some((bind.clone(), fty));
+                                }
                                 enc_fixed_acc.push(quote! {
                                     __acc = #raf::internal::wire_buf::sum_fixed_size(
                                         __acc,
@@ -917,6 +1205,39 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                 });
                             }
                         }
+
+                        if let Some((ref last_b, last_ty)) = last_bind_ty {
+                            variant_may_detach
+                                .push(quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL });
+                            let detach_pats: Vec<TokenStream> = binds
+                                .iter()
+                                .map(|b| {
+                                    if b == last_b {
+                                        quote! { #b }
+                                    } else {
+                                        quote! { _ }
+                                    }
+                                })
+                                .collect();
+                            detach_len_arms.push(quote! {
+                                Self::#v_ident(#(#detach_pats),*) => {
+                                    #raf::WireEncode::wire_detached_tail_len(#last_b)
+                                }
+                            });
+                        } else {
+                            detach_len_arms.push(quote! { Self::#v_ident(..) => 0usize });
+                        }
+                        let tail_detach_expr = if let Some((ref last_b, _)) = last_bind_ty {
+                            quote! {
+                                if __raf_ctx.can_detach_tail() {
+                                    #raf::WireEncode::wire_detached_tail_len(#last_b)
+                                } else {
+                                    0usize
+                                }
+                            }
+                        } else {
+                            quote! { 0usize }
+                        };
 
                         hint_arms.push(quote! {
                             Self::#v_ident(#(#binds),*) => #tag_bytes #(.saturating_add(#hints))*
@@ -957,6 +1278,44 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                 }
                             }
                         });
+                        enc_tail_arms.push(quote! {
+                            Self::#v_ident(#(#binds),*) => {
+                                let __fixed_opt: ::core::option::Option<usize> = {
+                                    let mut __acc = ::core::option::Option::Some(0usize);
+                                    #(#enc_fixed_acc)*
+                                    __acc
+                                };
+                                if let ::core::option::Option::Some(__payload_fixed) = __fixed_opt
+                                    && __payload_fixed > 0usize
+                                {
+                                    let __depth: u8 = {
+                                        let mut __d = 0u8;
+                                        #(#enc_depth_acc)*
+                                        __d
+                                    };
+                                    __raf_ctx.check_fixed_depth(__depth)?;
+                                    let __total = (#tag_bytes).saturating_add(__payload_fixed);
+                                    __raf_ctx.check_additional_budget(__raf_dst, __total)?;
+                                    #raf::internal::wire_buf::write_fixed_with(
+                                        __raf_dst,
+                                        __total,
+                                        |__raf_w| {
+                                            #put_tag_fixed
+                                            #(#enc_fixed)*
+                                        },
+                                    );
+                                } else {
+                                    __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
+                                    let __detached = #tail_detach_expr;
+                                    let __hint = (#tag_bytes #(.saturating_add(#hints))*)
+                                        .saturating_sub(__detached);
+                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    #put_tag
+                                    #(#encs_tail)*
+                                    __raf_ctx.check_frame_budget(__raf_dst)?;
+                                }
+                            }
+                        });
                         dec_arms.push(quote! {
                             #tag_pat => {
                                 let __fixed_opt: ::core::option::Option<usize> = {
@@ -987,26 +1346,35 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                         });
                     }
                     Fields::Named(named) => {
-                        let mut pat_fields = Vec::with_capacity(named.named.len());
-                        let mut init_fields = Vec::with_capacity(named.named.len());
-                        let mut hints = Vec::with_capacity(named.named.len());
-                        let mut encs = Vec::with_capacity(named.named.len());
-                        let mut enc_fixed = Vec::with_capacity(named.named.len());
-                        let mut decs = Vec::with_capacity(named.named.len());
-                        let mut dec_fixed = Vec::with_capacity(named.named.len());
-                        let mut enc_fixed_acc = Vec::with_capacity(named.named.len());
-                        let mut dec_fixed_acc = Vec::with_capacity(named.named.len());
-                        let mut enc_depth_acc = Vec::with_capacity(named.named.len());
-                        let mut depth_acc = Vec::with_capacity(named.named.len());
+                        let vn = named.named.len();
+                        let mut pat_fields = Vec::with_capacity(vn);
+                        let mut init_fields = Vec::with_capacity(vn);
+                        let mut hints = Vec::with_capacity(vn);
+                        let mut encs = Vec::with_capacity(vn);
+                        let mut encs_tail = Vec::with_capacity(vn);
+                        let mut enc_fixed = Vec::with_capacity(vn);
+                        let mut decs = Vec::with_capacity(vn);
+                        let mut dec_fixed = Vec::with_capacity(vn);
+                        let mut enc_fixed_acc = Vec::with_capacity(vn);
+                        let mut dec_fixed_acc = Vec::with_capacity(vn);
+                        let mut enc_depth_acc = Vec::with_capacity(vn);
+                        let mut depth_acc = Vec::with_capacity(vn);
+                        let mut last_named_ty: Option<(&Ident, Ident, &Type)> = None;
 
                         for (fi, f) in named.named.iter().enumerate() {
                             let fname = f.ident.as_ref().expect("named field");
                             let bind = format_ident!("__raf_f_{fi}");
                             let fty = &f.ty;
+                            let is_last = fi + 1 == vn;
                             pat_fields.push(quote! { #fname: #bind });
                             init_fields.push(quote! { #fname: #bind });
                             hints.push(quote! { #raf::WireEncode::wire_size_hint(#bind) });
                             encs.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
+                            if is_last {
+                                encs_tail.push(quote! { #raf::WireEncode::wire_encode_tail(#bind, __raf_dst, __raf_ctx)?; });
+                            } else {
+                                encs_tail.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
+                            }
                             enc_fixed.push(quote! {
                                 <#fty as #raf::WireEncode>::wire_encode_fixed(#bind, __raf_w);
                             });
@@ -1027,6 +1395,9 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                 dec_fixed_acc
                                     .push(quote! { __acc = ::core::option::Option::None; });
                             } else {
+                                if is_last {
+                                    last_named_ty = Some((fname, bind.clone(), fty));
+                                }
                                 enc_fixed_acc.push(quote! {
                                     __acc = #raf::internal::wire_buf::sum_fixed_size(
                                         __acc,
@@ -1053,6 +1424,29 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                 });
                             }
                         }
+
+                        if let Some((last_fname, ref last_b, last_ty)) = last_named_ty {
+                            variant_may_detach
+                                .push(quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL });
+                            detach_len_arms.push(quote! {
+                                Self::#v_ident { #last_fname: #last_b, .. } => {
+                                    #raf::WireEncode::wire_detached_tail_len(#last_b)
+                                }
+                            });
+                        } else {
+                            detach_len_arms.push(quote! { Self::#v_ident { .. } => 0usize });
+                        }
+                        let tail_detach_expr = if let Some((_, ref last_b, _)) = last_named_ty {
+                            quote! {
+                                if __raf_ctx.can_detach_tail() {
+                                    #raf::WireEncode::wire_detached_tail_len(#last_b)
+                                } else {
+                                    0usize
+                                }
+                            }
+                        } else {
+                            quote! { 0usize }
+                        };
 
                         hint_arms.push(quote! {
                             Self::#v_ident { #(#pat_fields),* } => #tag_bytes #(.saturating_add(#hints))*
@@ -1089,6 +1483,44 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                     __raf_ctx.reserve_bounded(__raf_dst, __hint);
                                     #put_tag
                                     #(#encs)*
+                                    __raf_ctx.check_frame_budget(__raf_dst)?;
+                                }
+                            }
+                        });
+                        enc_tail_arms.push(quote! {
+                            Self::#v_ident { #(#pat_fields),* } => {
+                                let __fixed_opt: ::core::option::Option<usize> = {
+                                    let mut __acc = ::core::option::Option::Some(0usize);
+                                    #(#enc_fixed_acc)*
+                                    __acc
+                                };
+                                if let ::core::option::Option::Some(__payload_fixed) = __fixed_opt
+                                    && __payload_fixed > 0usize
+                                {
+                                    let __depth: u8 = {
+                                        let mut __d = 0u8;
+                                        #(#enc_depth_acc)*
+                                        __d
+                                    };
+                                    __raf_ctx.check_fixed_depth(__depth)?;
+                                    let __total = (#tag_bytes).saturating_add(__payload_fixed);
+                                    __raf_ctx.check_additional_budget(__raf_dst, __total)?;
+                                    #raf::internal::wire_buf::write_fixed_with(
+                                        __raf_dst,
+                                        __total,
+                                        |__raf_w| {
+                                            #put_tag_fixed
+                                            #(#enc_fixed)*
+                                        },
+                                    );
+                                } else {
+                                    __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
+                                    let __detached = #tail_detach_expr;
+                                    let __hint = (#tag_bytes #(.saturating_add(#hints))*)
+                                        .saturating_sub(__detached);
+                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    #put_tag
+                                    #(#encs_tail)*
                                     __raf_ctx.check_frame_budget(__raf_dst)?;
                                 }
                             }
@@ -1154,6 +1586,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                     enc_fixed_size: quote! { ::core::option::Option::Some(#tag_bytes) },
                     enc_fixed_depth: quote! { 1u8 },
                     enc_zst_work_units: quote! { 0usize },
+                    may_detach_tail: quote! { false },
+                    may_have_bulk_align: quote! { false },
+                    detached_tail_len_body: None,
+                    bulk_align_hint_body: None,
+                    encode_tail_body: None,
                     dec_fixed_size: quote! { ::core::option::Option::Some(#tag_bytes) },
                     dec_fixed_depth: quote! { 1u8 },
                     zst_work_units: quote! { 0usize },
@@ -1191,11 +1628,51 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                     min_wire_bytes: quote! { #tag_bytes },
                 }
             } else {
+                let enum_may_detach = if variant_may_detach.is_empty() {
+                    quote! { false }
+                } else {
+                    quote! { false #(|| #variant_may_detach)* }
+                };
                 WireCodecExpansion {
                     enc_min_wire_bytes: quote! { #tag_bytes },
                     enc_fixed_size: quote! { ::core::option::Option::None },
                     enc_fixed_depth: quote! { 0u8 },
                     enc_zst_work_units: quote! { 0usize },
+                    may_detach_tail: enum_may_detach,
+                    may_have_bulk_align: quote! { false },
+                    detached_tail_len_body: if variant_may_detach.is_empty() {
+                        None
+                    } else {
+                        Some(quote! {
+                            if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                match self {
+                                    #(#detach_len_arms,)*
+                                }
+                            } else {
+                                0usize
+                            }
+                        })
+                    },
+                    bulk_align_hint_body: None,
+                    encode_tail_body: if variant_may_detach.is_empty() {
+                        None
+                    } else {
+                        Some(quote! {
+                            if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                return <Self as #raf::WireEncode>::wire_encode(
+                                    self,
+                                    __raf_dst,
+                                    __raf_ctx,
+                                );
+                            }
+                            __raf_ctx.enter_nested(|__raf_ctx| {
+                                match self {
+                                    #(#enc_tail_arms)*
+                                }
+                                ::core::result::Result::Ok(())
+                            })
+                        })
+                    },
                     dec_fixed_size: quote! { ::core::option::Option::None },
                     dec_fixed_depth: quote! { 0u8 },
                     zst_work_units: quote! { 0usize },
@@ -1247,6 +1724,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
         mut enc_fixed_size,
         mut enc_fixed_depth,
         mut enc_zst_work_units,
+        mut may_detach_tail,
+        mut may_have_bulk_align,
+        mut detached_tail_len_body,
+        mut bulk_align_hint_body,
+        mut encode_tail_body,
         mut dec_fixed_size,
         mut dec_fixed_depth,
         mut zst_work_units,
@@ -1261,6 +1743,11 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
         enc_fixed_size = quote! { ::core::option::Option::None };
         enc_fixed_depth = quote! { 0u8 };
         enc_zst_work_units = quote! { 0usize };
+        may_detach_tail = quote! { false };
+        may_have_bulk_align = quote! { false };
+        detached_tail_len_body = None;
+        bulk_align_hint_body = None;
+        encode_tail_body = None;
         dec_fixed_size = quote! { ::core::option::Option::None };
         dec_fixed_depth = quote! { 0u8 };
         zst_work_units = quote! { 0usize };
@@ -1268,6 +1755,34 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
         decode_fixed_body = None;
     }
 
+    let detached_tail_len_method = detached_tail_len_body.map(|body| {
+        quote! {
+            #[inline]
+            fn wire_detached_tail_len(&self) -> usize {
+                #body
+            }
+        }
+    });
+    let bulk_align_hint_method = bulk_align_hint_body.map(|body| {
+        quote! {
+            #[inline]
+            fn wire_bulk_align_hint(&self) -> ::core::option::Option<(usize, u8)> {
+                #body
+            }
+        }
+    });
+    let encode_tail_method = encode_tail_body.map(|body| {
+        quote! {
+            #[inline(never)]
+            fn wire_encode_tail(
+                &self,
+                __raf_dst: &mut #raf::internal::BytesMut,
+                __raf_ctx: &mut #raf::EncodeCtx<'_>,
+            ) -> ::core::result::Result<(), #raf::ActorError> {
+                #body
+            }
+        }
+    });
     let encode_fixed_method = encode_fixed_body.map(|body| {
         quote! {
             #[inline]
@@ -1293,11 +1808,16 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
             const FIXED_WIRE_SIZE: ::core::option::Option<usize> = #enc_fixed_size;
             const ENCODE_FIXED_WIRE_DEPTH: u8 = #enc_fixed_depth;
             const ENCODE_ZST_WORK_UNITS: usize = #enc_zst_work_units;
+            const MAY_DETACH_TAIL: bool = #may_detach_tail;
+            const MAY_HAVE_BULK_ALIGN: bool = #may_have_bulk_align;
 
             #[inline]
             fn wire_size_hint(&self) -> usize {
                 #size_hint_body
             }
+
+            #detached_tail_len_method
+            #bulk_align_hint_method
 
             #[inline]
             fn wire_encode(
@@ -1308,6 +1828,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                 #encode_body
             }
 
+            #encode_tail_method
             #encode_fixed_method
         }
 

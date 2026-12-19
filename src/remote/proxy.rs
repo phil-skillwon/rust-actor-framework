@@ -9,10 +9,10 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::actor::{ActorRef, Down};
-use crate::codec::{EncodeCtx, WireActorRef};
+use crate::codec::{EncodeCtx, WireActorRef, WireEncodePlan};
 use crate::error::{ActorError, ErrorCode, ExitReason, RequestError, SendError};
 use crate::id::{
     ActorAddr, ActorId, CodecId, ExportGeneration, InstanceNonce, MonitorId, NodeId, ProtocolId,
@@ -49,6 +49,40 @@ pub(crate) type ProtocolEncodeFn<P> =
 /// Function pointer encoding a type-erased reply `&R` for a request variant.
 pub(crate) type VariantReplyEncodeFn =
     fn(VariantId, &dyn Any, &mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>;
+
+/// Function pointer computing the pre-sizing / bulk-alignment plan for a
+/// type-erased reply `&R`.
+pub(crate) type VariantReplyPlanFn = fn(VariantId, &dyn Any) -> WireEncodePlan;
+
+/// Allocates an outbound frame buffer sized from `plan.contiguous_hint`
+/// (falling back to `fallback_cap` when unknown) and applies 32-byte relative
+/// source/destination alignment strictly when `plan.align_target` is present
+/// (`8 KiB..=16 KiB` copied bulk slices).
+#[inline]
+fn prepare_outbound_wire_buf(
+    frame_hdr_len: usize,
+    fallback_cap: usize,
+    max_frame_size: usize,
+    plan: WireEncodePlan,
+) -> BytesMut {
+    let initial_cap = match plan.contiguous_hint {
+        Some(hint) => frame_hdr_len
+            .saturating_add(hint)
+            .min(max_frame_size.max(frame_hdr_len)),
+        None => fallback_cap,
+    };
+    if let Some((body_off, src_mod)) = plan.align_target {
+        let mut buf = BytesMut::with_capacity(initial_cap.saturating_add(32));
+        let dst_data_mod = (buf.as_ptr().addr() + frame_hdr_len + body_off) & 31;
+        let pad = (usize::from(src_mod) + 32 - dst_data_mod) & 31;
+        if pad > 0 {
+            buf.put_bytes(0, pad);
+            buf.advance(pad);
+        }
+        return buf;
+    }
+    BytesMut::with_capacity(initial_cap)
+}
 
 /// Callback delivering a `Down` notification to an external endpoint
 /// (`AsyncClient` / `ScopedActor`).
@@ -389,20 +423,21 @@ impl ProxyControlBlock {
 
     /// Sends a pre-encoded business frame (`OneWay` or `Request`) over the
     /// active peer connection (or node-shared bounded pre-connect queue),
-    /// returning `bytes` back on failure so backpressured callers can retry
+    /// returning `frame` back on failure so backpressured callers can retry
     /// without re-encoding.
     fn send_business_frame_or_return(
         &self,
         priority: Priority,
-        bytes: Bytes,
+        frame: OutboundFrame,
         request_meta: Option<(Option<ActorId>, MessageId)>,
-    ) -> Result<(), (SendError, Bytes)> {
+    ) -> Result<(), (SendError, OutboundFrame)> {
         // Hot steady-state path: shared leaf `ready_conn.read()` + lock-free
-        // enqueue (ZERO `Mutex<ProxyState>`, ZERO `Arc::clone`/`Arc::drop`).
+        // enqueue (ZERO `Mutex<ProxyState>`, ZERO `Arc::clone`/`Arc::drop`,
+        // ZERO payload copy for `OutboundFrame::Segmented`).
         {
             let guard = self.ready_conn.read().unwrap_or_else(|p| p.into_inner());
             if let Some(ref conn) = *guard {
-                match conn.try_send_business_bytes_or_return(bytes, priority) {
+                match conn.try_send_business_frame_or_return(frame, priority) {
                     Ok(()) => return Ok(()),
                     Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
                         let old_attempt = conn.attempt_id();
@@ -413,7 +448,7 @@ impl ProxyControlBlock {
                             && cur.attempt_id() != old_attempt
                             && cur.peer_nonce() == expected_nonce
                         {
-                            return cur.try_send_business_bytes_or_return(returned, priority);
+                            return cur.try_send_business_frame_or_return(returned, priority);
                         }
                         drop(next_guard);
                         if let Some(cur) = self
@@ -423,7 +458,7 @@ impl ProxyControlBlock {
                             && cur.attempt_id() != old_attempt
                             && !cur.is_writes_retired()
                         {
-                            return cur.try_send_business_bytes_or_return(returned, priority);
+                            return cur.try_send_business_frame_or_return(returned, priority);
                         }
                         return Err((SendError::ProxyUnreachable, returned));
                     }
@@ -439,6 +474,7 @@ impl ProxyControlBlock {
                 ProxyConnState::Ready(conn) => Arc::clone(conn),
                 ProxyConnState::Routed => {
                     drop(st);
+                    let bytes = frame.into_contiguous();
                     return self
                         .system
                         .remote_manager()
@@ -447,7 +483,8 @@ impl ProxyControlBlock {
                             self.addr.node_id,
                             bytes,
                             priority,
-                        );
+                        )
+                        .map_err(|(err, returned)| (err, OutboundFrame::Contiguous(returned)));
                 }
                 ProxyConnState::Connecting {
                     queued,
@@ -455,7 +492,7 @@ impl ProxyControlBlock {
                     ..
                 } => {
                     let cfg = self.system.config();
-                    let byte_len = bytes.len();
+                    let byte_len = frame.len();
                     // Enforce per-target-node shared pre-connect quota (SPEC §13).
                     if !self
                         .system
@@ -468,8 +505,9 @@ impl ProxyControlBlock {
                             cfg.max_write_queue_bytes,
                         )
                     {
-                        return Err((SendError::WriteQueueFull, bytes));
+                        return Err((SendError::WriteQueueFull, frame));
                     }
+                    let bytes = frame.into_contiguous();
                     *queued_bytes += byte_len;
                     queued.push_back(QueuedPreConnectFrame {
                         priority,
@@ -479,11 +517,11 @@ impl ProxyControlBlock {
                     return Ok(());
                 }
                 ProxyConnState::Closed(reason) => {
-                    return Err((closed_reason_to_send_error(reason), bytes));
+                    return Err((closed_reason_to_send_error(reason), frame));
                 }
             }
         };
-        match ready_conn.try_send_business_bytes_or_return(bytes, priority) {
+        match ready_conn.try_send_business_frame_or_return(frame, priority) {
             Ok(()) => Ok(()),
             Err((SendError::ProxyUnreachable, returned)) if ready_conn.is_writes_retired() => {
                 if let Some(cur) = self
@@ -493,7 +531,7 @@ impl ProxyControlBlock {
                     && cur.attempt_id() != ready_conn.attempt_id()
                     && !cur.is_writes_retired()
                 {
-                    return cur.try_send_business_bytes_or_return(returned, priority);
+                    return cur.try_send_business_frame_or_return(returned, priority);
                 }
                 Err((SendError::ProxyUnreachable, returned))
             }
@@ -506,10 +544,10 @@ impl ProxyControlBlock {
     fn send_business_frame(
         &self,
         priority: Priority,
-        bytes: Bytes,
+        frame: OutboundFrame,
         request_meta: Option<(Option<ActorId>, MessageId)>,
     ) -> Result<(), SendError> {
-        self.send_business_frame_or_return(priority, bytes, request_meta)
+        self.send_business_frame_or_return(priority, frame, request_meta)
             .map_err(|(err, _)| err)
     }
 
@@ -520,7 +558,7 @@ impl ProxyControlBlock {
     async fn send_encoded_frame_async(
         &self,
         priority: Priority,
-        mut bytes: Bytes,
+        mut frame: OutboundFrame,
         caller_system: Option<&ActorSystem>,
         timeout: Option<std::time::Duration>,
     ) -> Result<(), SendError> {
@@ -529,9 +567,9 @@ impl ProxyControlBlock {
             return Err(SendError::SystemShutdown);
         }
         // Fast path: single synchronous enqueue attempt.
-        bytes = match self.send_business_frame_or_return(priority, bytes, None) {
+        frame = match self.send_business_frame_or_return(priority, frame, None) {
             Ok(()) => return Ok(()),
-            Err((SendError::WriteQueueFull, b)) => b,
+            Err((SendError::WriteQueueFull, f)) => f,
             Err((err, _)) => return Err(self.refine_closed_error(err)),
         };
         if timeout == Some(std::time::Duration::ZERO) {
@@ -540,7 +578,7 @@ impl ProxyControlBlock {
 
         let custom_clock = eff_sys.uses_custom_clock().then(|| eff_sys.clock());
         let mut deadline = timeout.map(|dur| AsyncDeadline::new(dur, custom_clock));
-        let mut pending = Some(bytes);
+        let mut pending = Some(frame);
 
         loop {
             if eff_sys.is_fully_shutdown() || self.system.is_fully_shutdown() {
@@ -576,7 +614,7 @@ impl ProxyControlBlock {
                     };
                     let routed_len = pending
                         .as_ref()
-                        .map_or(0, Bytes::len)
+                        .map_or(0, OutboundFrame::len)
                         .saturating_add(ROUTED_ENVELOPE_HEADER_LEN);
                     let max_routed_frame = self
                         .system
@@ -657,7 +695,7 @@ impl ProxyControlBlock {
                     }
                 }
                 WaitTarget::Ready(conn) => {
-                    let frame_len = pending.as_ref().map_or(0, Bytes::len);
+                    let frame_len = pending.as_ref().map_or(0, OutboundFrame::len);
                     if frame_len > conn.max_bytes() {
                         return Err(SendError::WriteQueueFull);
                     }
@@ -672,7 +710,7 @@ impl ProxyControlBlock {
                         std::sync::atomic::fence(Ordering::SeqCst);
 
                         let b = pending.take().expect("pending frame present");
-                        match conn.try_send_business_bytes_or_return(b, priority) {
+                        match conn.try_send_business_frame_or_return(b, priority) {
                             Ok(()) => {
                                 guard.mark_succeeded_with_space(|| conn.available_write_budget());
                                 return Ok(());
@@ -728,7 +766,7 @@ impl ProxyControlBlock {
                     }
                 }
                 WaitTarget::Connecting => {
-                    let frame_len = pending.as_ref().map_or(0, Bytes::len);
+                    let frame_len = pending.as_ref().map_or(0, OutboundFrame::len);
                     if frame_len > self.system.config().max_write_queue_bytes {
                         return Err(SendError::WriteQueueFull);
                     }
@@ -801,16 +839,16 @@ impl ProxyControlBlock {
     fn send_encoded_frame_blocking_timeout(
         &self,
         priority: Priority,
-        mut bytes: Bytes,
+        mut frame: OutboundFrame,
         caller_system: &ActorSystem,
         timeout: std::time::Duration,
     ) -> Result<(), SendError> {
         if caller_system.is_fully_shutdown() || self.system.is_fully_shutdown() {
             return Err(SendError::SystemShutdown);
         }
-        bytes = match self.send_business_frame_or_return(priority, bytes, None) {
+        frame = match self.send_business_frame_or_return(priority, frame, None) {
             Ok(()) => return Ok(()),
-            Err((SendError::WriteQueueFull, b)) => b,
+            Err((SendError::WriteQueueFull, f)) => f,
             Err((err, _)) => return Err(self.refine_closed_error(err)),
         };
         if timeout.is_zero() {
@@ -821,7 +859,7 @@ impl ProxyControlBlock {
         let uses_custom_clock = caller_system.uses_custom_clock();
         // `None` when `now + timeout` overflows (e.g. `Duration::MAX`) -> unbounded wait!
         let deadline = clock.now().checked_add(timeout);
-        let mut pending = Some(bytes);
+        let mut pending = Some(frame);
 
         loop {
             if caller_system.is_fully_shutdown() || self.system.is_fully_shutdown() {
@@ -857,7 +895,7 @@ impl ProxyControlBlock {
                     };
                     let routed_len = pending
                         .as_ref()
-                        .map_or(0, Bytes::len)
+                        .map_or(0, OutboundFrame::len)
                         .saturating_add(ROUTED_ENVELOPE_HEADER_LEN);
                     let max_routed_frame = self
                         .system
@@ -964,7 +1002,7 @@ impl ProxyControlBlock {
                     }
                 }
                 WaitTarget::Ready(conn) => {
-                    let frame_len = pending.as_ref().map_or(0, Bytes::len);
+                    let frame_len = pending.as_ref().map_or(0, OutboundFrame::len);
                     if frame_len > conn.max_bytes() {
                         return Err(SendError::WriteQueueFull);
                     }
@@ -997,7 +1035,7 @@ impl ProxyControlBlock {
                         std::sync::atomic::fence(Ordering::SeqCst);
 
                         let b = pending.take().expect("pending frame present");
-                        match conn.try_send_business_bytes_or_return(b, priority) {
+                        match conn.try_send_business_frame_or_return(b, priority) {
                             Ok(()) => {
                                 guard.mark_succeeded();
                                 return Ok(());
@@ -1065,7 +1103,7 @@ impl ProxyControlBlock {
                     }
                 }
                 WaitTarget::Connecting => {
-                    let frame_len = pending.as_ref().map_or(0, Bytes::len);
+                    let frame_len = pending.as_ref().map_or(0, OutboundFrame::len);
                     if frame_len > self.system.config().max_write_queue_bytes {
                         return Err(SendError::WriteQueueFull);
                     }
@@ -1355,7 +1393,7 @@ impl ProxyControlBlock {
             };
             return Err(send_err);
         }
-        self.send_business_frame(priority, wire_buf.freeze(), None)
+        self.send_business_frame(priority, OutboundFrame::Contiguous(wire_buf.freeze()), None)
     }
 
     #[inline]
@@ -1861,7 +1899,11 @@ pub(crate) struct RemoteProxyRef<P: Protocol> {
 }
 
 /// Pre-encoded remote business frame ready for synchronous or backpressured enqueue.
-type EncodedWireEnvelope = (Priority, Bytes, Option<(Option<ActorId>, MessageId)>);
+type EncodedWireEnvelope = (
+    Priority,
+    OutboundFrame,
+    Option<(Option<ActorId>, MessageId)>,
+);
 
 impl<P: Protocol> RemoteProxyRef<P> {
     /// Creates a handle taking ownership of ONE already-incremented strong ref
@@ -2393,10 +2435,22 @@ fn encode_envelope_for_pcb_exact<P: Protocol>(
         _ => return Err(RemoteEncodeError::Send(SendError::ActorStopped)),
     };
 
-    let mut wire_buf = BytesMut::with_capacity(192);
+    let plan = payload_ref.remote_wire_encode_plan();
+    let frame_hdr_len = if is_request {
+        8 + 46
+    } else {
+        let has_sn = sender_actor.is_some() && sender_node.is_some();
+        8 + if has_sn { 46 } else { 38 } + if broadcaster.is_some() { 16 } else { 0 }
+    };
+    let mut wire_buf = prepare_outbound_wire_buf(
+        frame_hdr_len,
+        192,
+        pcb.system().config().max_frame_size,
+        plan,
+    );
     let mut enc = EncodeCtx::new(pcb.system());
     let encode_res = if is_request {
-        WireFrame::encode_request_in_place(
+        WireFrame::encode_request_segmented_in_place(
             &mut wire_buf,
             &mut enc,
             sender_actor,
@@ -2410,7 +2464,7 @@ fn encode_envelope_for_pcb_exact<P: Protocol>(
             |dst, ctx| encode_fn(payload_ref, dst, ctx),
         )
     } else {
-        WireFrame::encode_one_way_in_place(
+        WireFrame::encode_one_way_segmented_in_place(
             &mut wire_buf,
             &mut enc,
             sender_actor,
@@ -2426,21 +2480,32 @@ fn encode_envelope_for_pcb_exact<P: Protocol>(
         )
     };
 
-    if let Err(err) = encode_res {
-        log::warn!(
-            "failed to encode remote message to {} ({}): {err}",
-            pcb.addr,
-            P::WIRE_NAME
-        );
-        return Err(RemoteEncodeError::Codec(err));
-    }
+    let detached_tail = match encode_res {
+        Ok(tail) => tail,
+        Err(err) => {
+            log::warn!(
+                "failed to encode remote message to {} ({}): {err}",
+                pcb.addr,
+                P::WIRE_NAME
+            );
+            return Err(RemoteEncodeError::Codec(err));
+        }
+    };
+
+    let outbound = match detached_tail {
+        Some(payload) => OutboundFrame::Segmented {
+            header: wire_buf.freeze(),
+            payload,
+        },
+        None => OutboundFrame::Contiguous(wire_buf.freeze()),
+    };
 
     let request_meta = if is_request {
         Some((sender_actor, message_id))
     } else {
         None
     };
-    Ok((priority, wire_buf.freeze(), request_meta))
+    Ok((priority, outbound, request_meta))
 }
 
 impl<P: Protocol> Clone for RemoteProxyRef<P> {
@@ -3765,6 +3830,7 @@ pub(crate) struct RemoteReplySink {
     priority: Priority,
     variant_id: VariantId,
     encode_reply: VariantReplyEncodeFn,
+    plan_reply: VariantReplyPlanFn,
 }
 
 impl RemoteReplySink {
@@ -3780,6 +3846,7 @@ impl RemoteReplySink {
         priority: Priority,
         variant_id: VariantId,
         encode_reply: VariantReplyEncodeFn,
+        plan_reply: VariantReplyPlanFn,
     ) -> Self {
         Self {
             sys,
@@ -3792,22 +3859,23 @@ impl RemoteReplySink {
             priority,
             variant_id,
             encode_reply,
+            plan_reply,
         }
     }
 
     #[inline]
-    fn send_control_bytes_fast(&self, bytes: Bytes) {
+    fn send_control_outbound_fast(&self, frame: OutboundFrame) {
         if let Some(nonce) = self.peer_nonce {
             if let Some(conn) = self.conn_hint.upgrade()
                 && !conn.is_writes_retired()
             {
-                match conn.send_control_bytes_or_return(bytes) {
+                match conn.send_control_outbound_or_return(frame) {
                     Ok(()) => return,
                     Err((SendError::ProxyUnreachable, returned)) => {
                         let _ = self
                             .sys
                             .remote_manager()
-                            .send_control_bytes_to_peer_nonce(self.peer, nonce, returned);
+                            .send_control_outbound_to_peer_nonce(self.peer, nonce, returned);
                         return;
                     }
                     Err(_) => return,
@@ -3816,17 +3884,18 @@ impl RemoteReplySink {
             let _ = self
                 .sys
                 .remote_manager()
-                .send_control_bytes_to_peer_nonce(self.peer, nonce, bytes);
+                .send_control_outbound_to_peer_nonce(self.peer, nonce, frame);
         } else if self.sys.config().allow_indirect_routing {
-            let _ = self
-                .sys
-                .remote_manager()
-                .send_routed_encoded_frame(&self.sys, self.peer, bytes);
+            let _ = self.sys.remote_manager().send_routed_encoded_frame(
+                &self.sys,
+                self.peer,
+                frame.into_contiguous(),
+            );
         } else {
             let _ = self
                 .sys
                 .remote_manager()
-                .send_control_bytes_to_peer(self.peer, bytes);
+                .send_control_outbound_to_peer(self.peer, frame);
         }
     }
 
@@ -3862,11 +3931,13 @@ impl ReplySink for RemoteReplySink {
         let Some(dest_actor) = self.dest_actor else {
             return;
         };
-        let mut wire_buf = BytesMut::with_capacity(128);
+        let variant_id = self.variant_id;
+        let plan = (self.plan_reply)(variant_id, &*value);
+        let mut wire_buf =
+            prepare_outbound_wire_buf(8 + 24, 128, self.sys.config().max_frame_size, plan);
         let mut enc = EncodeCtx::new(&self.sys);
         let encode_reply = self.encode_reply;
-        let variant_id = self.variant_id;
-        match WireFrame::encode_response_ok_in_place(
+        match WireFrame::encode_response_ok_segmented_in_place(
             &mut wire_buf,
             &mut enc,
             Some(self.source_actor),
@@ -3875,8 +3946,14 @@ impl ReplySink for RemoteReplySink {
             self.priority,
             |dst, ctx| encode_reply(variant_id, &*value, dst, ctx),
         ) {
-            Ok(()) => {
-                self.send_control_bytes_fast(wire_buf.freeze());
+            Ok(Some(payload)) => {
+                self.send_control_outbound_fast(OutboundFrame::Segmented {
+                    header: wire_buf.freeze(),
+                    payload,
+                });
+            }
+            Ok(None) => {
+                self.send_control_outbound_fast(OutboundFrame::Contiguous(wire_buf.freeze()));
             }
             Err(err) => {
                 log::warn!(
@@ -4512,5 +4589,24 @@ mod tests {
 
         conn.close();
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn prepare_outbound_wire_buf_achieves_exact_32b_relative_alignment() {
+        for frame_hdr_len in [32usize, 46, 54] {
+            for body_off in [4usize, 12, 20] {
+                for src_mod in 0u8..32 {
+                    let plan = super::WireEncodePlan {
+                        contiguous_hint: Some(body_off + 8192),
+                        align_target: Some((body_off, src_mod)),
+                    };
+                    let buf = super::prepare_outbound_wire_buf(frame_hdr_len, 192, 64 * 1024, plan);
+                    assert!(buf.is_empty());
+                    assert!(buf.capacity() >= frame_hdr_len + body_off + 8192);
+                    let dst_mod = (buf.as_ptr().addr() + frame_hdr_len + body_off) & 31;
+                    assert_eq!(dst_mod, usize::from(src_mod));
+                }
+            }
+        }
     }
 }

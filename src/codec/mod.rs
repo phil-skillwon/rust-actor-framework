@@ -2,6 +2,7 @@
 //! [`WireEncode`], [`WireDecode`], [`RemoteProtocol`], [`RemoteRequestMessage`],
 //! and [`SerdeWincodeCodec`].
 
+use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -23,6 +24,36 @@ pub mod wire_buf;
 pub use binary::{WireDecode, WireEncode};
 pub use native_wincode::{WincodeCodec, WincodePayload};
 pub use serde_wincode::SerdeWincodeCodec;
+
+/// Minimum trailing [`Bytes`] payload length (`16 KiB`) at which unicast
+/// `raf_binary` frames detach the trailing `Bytes` into an
+/// `OutboundFrame::Segmented { header, payload }` for zero-copy `write_vectored`
+/// / TLS streaming without incurring scatter-gather overhead on smaller frames.
+pub(crate) const UNICAST_SEGMENTED_BYTES_THRESHOLD: usize = 16 * 1024;
+
+/// Lower byte-length bound (`8 KiB`) for 32-byte relative source/destination
+/// frame-start alignment on copied bulk primitive slices.
+pub(crate) const ALIGN_BULK_MIN_BYTES: usize = 8 * 1024;
+
+/// Upper byte-length bound (`16 KiB`) for 32-byte relative source/destination
+/// frame-start alignment on copied bulk primitive slices.
+pub(crate) const ALIGN_BULK_MAX_BYTES: usize = 16 * 1024;
+
+/// Internal pre-sizing and alignment plan returned by `raf_binary` encoders so
+/// outbound frame builders allocate the exact contiguous header + payload size
+/// in one shot and apply 32-byte relative alignment strictly inside the
+/// `8 KiB..=16 KiB` bulk-copy window.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct WireEncodePlan {
+    /// Conservative contiguous byte length written into `dst` (excluding any
+    /// trailing `Bytes` segment eligible for zero-copy detachment). `None` means
+    /// unknown and falls back to the caller's default initial capacity.
+    pub contiguous_hint: Option<usize>,
+    /// Optional `(body_offset, src_ptr_mod_32)` alignment target when the
+    /// payload contains a bulk little-endian primitive slice in `8 KiB..=16 KiB`.
+    pub align_target: Option<(usize, u8)>,
+}
 
 /// High flag bit (`0x80`) in [`WireActorRef`]'s transport byte indicating an
 /// appended UTF-8 DNS hostname + port extension (backward-compatible with
@@ -416,6 +447,8 @@ pub struct EncodeCtx<'a> {
     max_frame_bytes: usize,
     frame_start: usize,
     depth: u8,
+    allow_detached_tail: bool,
+    has_detached_tail: bool,
     remaining_elements: usize,
     remaining_zst_elements: usize,
     remaining_actor_refs: usize,
@@ -424,22 +457,121 @@ pub struct EncodeCtx<'a> {
 
 /// Saved per-frame accounting snapshot for [`EncodeCtx::begin_frame`] /
 /// [`EncodeCtx::restore_frame`], ensuring nested or unwinding frame encodes
-/// restore exact `frame_start`, nesting depth, and remaining quotas (`R12`).
+/// restore exact `frame_start`, `max_frame_bytes`, nesting depth, tail mode,
+/// and remaining quotas (`R12`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EncodeFrameSnapshot {
+    max_frame_bytes: usize,
     frame_start: usize,
     depth: u8,
+    allow_detached_tail: bool,
+    has_detached_tail: bool,
     remaining_elements: usize,
     remaining_zst_elements: usize,
     remaining_actor_refs: usize,
 }
 
-// Keep formatting and allocation off the inlined encode paths.
+thread_local! {
+    /// Out-of-band stack holding detached trailing [`Bytes`] payloads (`>= 16 KiB`)
+    /// together with `(dst_len_after_prefix, prev_max_frame_bytes)`.
+    ///
+    /// Keeping this off [`EncodeCtx`] preserves `EncodeCtx`'s exact stack size,
+    /// avoids `Option<Bytes>` drop glue in non-segmented frames, and keeps every
+    /// frame budget check completely branchless.
+    static DETACHED_TAIL_STACK: RefCell<Vec<(Bytes, usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
 #[cold]
+#[inline(never)]
+fn push_detached_tail(tail: Bytes, dst_len_after_prefix: usize, prev_max_frame_bytes: usize) {
+    DETACHED_TAIL_STACK.with(|slot| {
+        slot.borrow_mut()
+            .push((tail, dst_len_after_prefix, prev_max_frame_bytes));
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn pop_detached_tail() -> (Bytes, usize, usize) {
+    DETACHED_TAIL_STACK.with(|slot| {
+        slot.borrow_mut()
+            .pop()
+            .expect("DETACHED_TAIL_STACK must hold an entry when has_detached_tail is true")
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn discard_detached_tail() {
+    DETACHED_TAIL_STACK.with(|slot| {
+        let _ = slot.borrow_mut().pop();
+    });
+}
+
+// Keep formatting and allocation off the inlined encode/decode paths.
+#[cold]
+#[inline(never)]
 fn frame_too_large(size: usize, max: usize) -> ActorError {
     ActorError::with_message(
         ErrorCode::FrameTooLarge,
         format!("encoded frame length {size} exceeds max_frame_size {max}"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn nesting_too_deep() -> ActorError {
+    ActorError::with_message(
+        ErrorCode::NestingTooDeep,
+        format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn decode_collection_too_large(len: usize, remaining: usize) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::CollectionTooLarge,
+        format!(
+            "declared collection length {len} exceeds limit (max={MAX_COLLECTION_LEN}, remaining_budget={remaining})"
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn decode_collection_truncated(
+    len: usize,
+    min_required: usize,
+    remaining_bytes: usize,
+) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::SerializationFailed,
+        format!(
+            "declared collection length {len} requires at least {min_required} bytes, only {remaining_bytes} remaining"
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn decode_zst_cap_exceeded(count: usize, remaining: usize) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::CollectionTooLarge,
+        format!(
+            "zero-byte element count {count} exceeds remaining decode-wide ZST cap ({remaining})"
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn encode_zst_cap_exceeded(count: usize, remaining: usize) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::CollectionTooLarge,
+        format!(
+            "zero-byte element count {count} exceeds remaining encode-wide ZST cap ({remaining})"
+        ),
     )
 }
 
@@ -453,6 +585,8 @@ impl<'a> EncodeCtx<'a> {
             max_frame_bytes: sys.config().max_frame_size,
             frame_start: 0,
             depth: 0,
+            allow_detached_tail: false,
+            has_detached_tail: false,
             remaining_elements: MAX_COLLECTION_LEN,
             remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE,
             remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE,
@@ -464,15 +598,31 @@ impl<'a> EncodeCtx<'a> {
     /// byte offset `start`, and resets per-frame quotas (`R12`).
     #[inline]
     pub(crate) fn begin_frame(&mut self, start: usize) -> EncodeFrameSnapshot {
+        self.begin_frame_with_tail_mode(start, false)
+    }
+
+    /// Saves current frame accounting state and enables or disables zero-copy
+    /// trailing [`Bytes`] detachment for this frame.
+    #[inline]
+    pub(crate) fn begin_frame_with_tail_mode(
+        &mut self,
+        start: usize,
+        allow_detached_tail: bool,
+    ) -> EncodeFrameSnapshot {
         let prev = EncodeFrameSnapshot {
+            max_frame_bytes: self.max_frame_bytes,
             frame_start: self.frame_start,
             depth: self.depth,
+            allow_detached_tail: self.allow_detached_tail,
+            has_detached_tail: self.has_detached_tail,
             remaining_elements: self.remaining_elements,
             remaining_zst_elements: self.remaining_zst_elements,
             remaining_actor_refs: self.remaining_actor_refs,
         };
         self.frame_start = start;
         self.depth = 0;
+        self.allow_detached_tail = allow_detached_tail;
+        self.has_detached_tail = false;
         self.remaining_elements = MAX_COLLECTION_LEN;
         self.remaining_zst_elements = MAX_ZST_ELEMENTS_PER_DECODE;
         self.remaining_actor_refs = MAX_ACTOR_REFS_PER_DECODE;
@@ -482,11 +632,53 @@ impl<'a> EncodeCtx<'a> {
     /// Restores a snapshot previously returned by [`Self::begin_frame`] (`R12`).
     #[inline]
     pub(crate) fn restore_frame(&mut self, snap: EncodeFrameSnapshot) {
+        if self.has_detached_tail {
+            discard_detached_tail();
+        }
+        self.max_frame_bytes = snap.max_frame_bytes;
         self.frame_start = snap.frame_start;
         self.depth = snap.depth;
+        self.allow_detached_tail = snap.allow_detached_tail;
+        self.has_detached_tail = snap.has_detached_tail;
         self.remaining_elements = snap.remaining_elements;
         self.remaining_zst_elements = snap.remaining_zst_elements;
         self.remaining_actor_refs = snap.remaining_actor_refs;
+    }
+
+    /// Returns `true` when the active frame builder accepts a zero-copy
+    /// detached trailing [`Bytes`] segment and none has been recorded yet.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn can_detach_tail(&self) -> bool {
+        self.allow_detached_tail
+    }
+
+    /// Records a detached trailing [`Bytes`] payload together with `dst.len()`
+    /// immediately after its length prefix so the frame builder can verify no
+    /// subsequent bytes were appended after the detached tail.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_detached_tail(&mut self, tail: Bytes, dst_len_after_prefix: usize) {
+        debug_assert!(self.allow_detached_tail && !self.has_detached_tail);
+        let tail_len = tail.len();
+        let prev_max = self.max_frame_bytes;
+        push_detached_tail(tail, dst_len_after_prefix, prev_max);
+        self.max_frame_bytes = prev_max.saturating_sub(tail_len);
+        self.allow_detached_tail = false;
+        self.has_detached_tail = true;
+    }
+
+    /// Takes any detached trailing [`Bytes`] recorded for the current frame
+    /// together with the expected `dst.len()` at detachment time.
+    #[inline]
+    pub(crate) fn take_detached_tail(&mut self) -> Option<(Bytes, usize)> {
+        if !self.has_detached_tail {
+            return None;
+        }
+        self.has_detached_tail = false;
+        let (tail, end_pos, prev_max) = pop_detached_tail();
+        self.max_frame_bytes = prev_max;
+        Some((tail, end_pos))
     }
 
     /// Anchors frame budget accounting at byte offset `start` inside a shared
@@ -529,10 +721,7 @@ impl<'a> EncodeCtx<'a> {
     #[inline]
     pub fn check_fixed_depth(&self, additional_depth: u8) -> Result<(), ActorError> {
         if usize::from(self.depth) + usize::from(additional_depth) > MAX_NESTING_DEPTH {
-            return Err(ActorError::with_message(
-                ErrorCode::NestingTooDeep,
-                format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
-            ));
+            return Err(nesting_too_deep());
         }
         Ok(())
     }
@@ -540,14 +729,7 @@ impl<'a> EncodeCtx<'a> {
     #[inline]
     pub(crate) fn push_depth(&mut self) -> Result<(), ActorError> {
         if usize::from(self.depth) >= MAX_NESTING_DEPTH {
-            #[cold]
-            fn limit_exceeded() -> ActorError {
-                ActorError::with_message(
-                    ErrorCode::NestingTooDeep,
-                    format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
-                )
-            }
-            return Err(limit_exceeded());
+            return Err(nesting_too_deep());
         }
         self.depth += 1;
         Ok(())
@@ -605,13 +787,7 @@ impl<'a> EncodeCtx<'a> {
     #[inline]
     pub fn consume_zst_budget(&mut self, count: usize) -> Result<(), ActorError> {
         if count > self.remaining_zst_elements {
-            return Err(ActorError::with_message(
-                ErrorCode::CollectionTooLarge,
-                format!(
-                    "zero-byte element count {count} exceeds remaining encode-wide ZST cap ({})",
-                    self.remaining_zst_elements
-                ),
-            ));
+            return Err(encode_zst_cap_exceeded(count, self.remaining_zst_elements));
         }
         self.remaining_zst_elements -= count;
         Ok(())
@@ -646,8 +822,8 @@ impl<'a> EncodeCtx<'a> {
     /// Returns the remaining byte budget available in the current frame.
     #[inline]
     pub fn remaining_frame_budget(&self, dst: &BytesMut) -> usize {
-        let used = dst.len().saturating_sub(self.frame_start);
-        self.max_frame_bytes.saturating_sub(used)
+        self.max_frame_bytes
+            .saturating_sub(dst.len().saturating_sub(self.frame_start))
     }
 
     /// Reserves `additional` bytes in `dst` strictly capped to the remaining
@@ -658,8 +834,10 @@ impl<'a> EncodeCtx<'a> {
         dst: &mut BytesMut,
         exact_additional: usize,
     ) -> Result<(), ActorError> {
-        let used = dst.len().saturating_sub(self.frame_start);
-        let projected = used.saturating_add(exact_additional);
+        let projected = dst
+            .len()
+            .saturating_sub(self.frame_start)
+            .saturating_add(exact_additional);
         if projected > self.max_frame_bytes {
             return Err(frame_too_large(projected, self.max_frame_bytes));
         }
@@ -685,8 +863,8 @@ impl<'a> EncodeCtx<'a> {
         self.resolver.clone()
     }
 
-    /// Verifies that the current frame length (`dst.len() - frame_start`) has
-    /// not exceeded `max_frame_bytes`.
+    /// Verifies that the current frame length (`dst.len() - frame_start`)
+    /// has not exceeded `max_frame_bytes`.
     #[inline]
     pub fn check_frame_budget(&self, dst: &BytesMut) -> Result<(), ActorError> {
         let frame_len = dst.len().saturating_sub(self.frame_start);
@@ -730,8 +908,10 @@ impl<'a> EncodeCtx<'a> {
         dst: &BytesMut,
         additional: usize,
     ) -> Result<(), ActorError> {
-        let used = dst.len().saturating_sub(self.frame_start);
-        let total = used.saturating_add(additional);
+        let total = dst
+            .len()
+            .saturating_sub(self.frame_start)
+            .saturating_add(additional);
         if total > self.max_frame_bytes {
             return Err(frame_too_large(total, self.max_frame_bytes));
         }
@@ -866,10 +1046,7 @@ impl<'a> DecodeCtx<'a> {
     #[inline]
     pub fn check_fixed_depth(&self, additional_depth: u8) -> Result<(), ActorError> {
         if usize::from(self.depth) + usize::from(additional_depth) > MAX_NESTING_DEPTH {
-            return Err(ActorError::with_message(
-                ErrorCode::NestingTooDeep,
-                format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
-            ));
+            return Err(nesting_too_deep());
         }
         Ok(())
     }
@@ -915,10 +1092,7 @@ impl<'a> DecodeCtx<'a> {
         f: impl FnOnce(&mut Self) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
         if usize::from(self.depth) >= MAX_NESTING_DEPTH {
-            return Err(ActorError::with_message(
-                ErrorCode::NestingTooDeep,
-                format!("wire payload exceeded max nesting depth ({MAX_NESTING_DEPTH})"),
-            ));
+            return Err(nesting_too_deep());
         }
         struct DecodeDepthGuard<'a, 'b>(&'a mut DecodeCtx<'b>);
         impl Drop for DecodeDepthGuard<'_, '_> {
@@ -947,24 +1121,17 @@ impl<'a> DecodeCtx<'a> {
         min_elem_wire_bytes: usize,
     ) -> Result<(), ActorError> {
         if len > MAX_COLLECTION_LEN || len > self.remaining_elements {
-            return Err(ActorError::with_message(
-                ErrorCode::CollectionTooLarge,
-                format!(
-                    "declared collection length {len} exceeds limit (max={MAX_COLLECTION_LEN}, remaining_budget={})",
-                    self.remaining_elements
-                ),
-            ));
+            return Err(decode_collection_too_large(len, self.remaining_elements));
         }
         if min_elem_wire_bytes == 0 {
             self.consume_zst_budget(len)?;
         } else {
             let min_required = len.saturating_mul(min_elem_wire_bytes);
             if min_required > remaining_bytes {
-                return Err(ActorError::with_message(
-                    ErrorCode::SerializationFailed,
-                    format!(
-                        "declared collection length {len} requires at least {min_required} bytes, only {remaining_bytes} remaining"
-                    ),
+                return Err(decode_collection_truncated(
+                    len,
+                    min_required,
+                    remaining_bytes,
                 ));
             }
         }
@@ -980,13 +1147,7 @@ impl<'a> DecodeCtx<'a> {
     #[inline]
     pub fn consume_collection_elements(&mut self, len: usize) -> Result<(), ActorError> {
         if len > MAX_COLLECTION_LEN || len > self.remaining_elements {
-            return Err(ActorError::with_message(
-                ErrorCode::CollectionTooLarge,
-                format!(
-                    "declared collection length {len} exceeds limit (max={MAX_COLLECTION_LEN}, remaining_budget={})",
-                    self.remaining_elements
-                ),
-            ));
+            return Err(decode_collection_too_large(len, self.remaining_elements));
         }
         self.remaining_elements -= len;
         Ok(())
@@ -999,13 +1160,7 @@ impl<'a> DecodeCtx<'a> {
     #[inline]
     pub fn consume_zst_budget(&mut self, count: usize) -> Result<(), ActorError> {
         if count > self.remaining_zst_elements {
-            return Err(ActorError::with_message(
-                ErrorCode::CollectionTooLarge,
-                format!(
-                    "zero-byte element count {count} exceeds remaining decode-wide ZST cap ({})",
-                    self.remaining_zst_elements
-                ),
-            ));
+            return Err(decode_zst_cap_exceeded(count, self.remaining_zst_elements));
         }
         self.remaining_zst_elements -= count;
         Ok(())
@@ -1137,6 +1292,25 @@ pub trait RemoteProtocol: Protocol {
                 Self::WIRE_NAME
             ),
         ))
+    }
+
+    /// Pre-sizing and bulk-alignment plan for encoding `msg` into a remote
+    /// frame (`0` hint falls back to the proxy's default initial capacity).
+    #[doc(hidden)]
+    #[inline]
+    fn encode_plan(_msg: &Self) -> WireEncodePlan {
+        WireEncodePlan::default()
+    }
+
+    /// Pre-sizing and bulk-alignment plan for encoding a type-erased reply
+    /// produced for `variant_id` inside `RemoteReplySink`.
+    #[doc(hidden)]
+    #[inline]
+    fn reply_plan_for_variant(
+        _variant_id: VariantId,
+        _reply: &dyn std::any::Any,
+    ) -> WireEncodePlan {
+        WireEncodePlan::default()
     }
 }
 
@@ -2166,5 +2340,303 @@ mod tests {
         dns_wire.encode_wire(&mut buf);
         let mut s: &[u8] = &buf;
         assert_eq!(WireActorRef::decode_wire(&mut s).unwrap(), dns_wire);
+    }
+
+    #[cfg(feature = "macros")]
+    #[tokio::test]
+    async fn raf_binary_segmented_tail_alignment_plan_and_fast_decode_invariants() {
+        use crate::mailbox::Priority;
+        use crate::remote::frame::{FrameDecoder, WireFrame};
+        use crate::request::MessageId;
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        struct TailBytesMsg {
+            tag: u64,
+            data: Bytes,
+        }
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        struct MiddleBytesMsg {
+            data: Bytes,
+            trailer: u32,
+        }
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        struct BulkNums {
+            tag: u64,
+            values: Vec<u32>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        struct FixedRec {
+            price: f64,
+            qty: u64,
+            orders: u32,
+        }
+
+        #[derive(crate::Protocol, Clone, Debug, PartialEq)]
+        #[protocol(name = "raf.test.opt.segmented", codec = "raf_binary", remote)]
+        enum OptProto {
+            #[request(reply = TailBytesMsg)]
+            Tail(TailBytesMsg),
+            #[request(reply = MiddleBytesMsg)]
+            Mid(MiddleBytesMsg),
+            #[request(reply = BulkNums)]
+            Nums(BulkNums),
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            max_frame_size: 256 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Compile-time type classification checks
+        const {
+            assert!(TailBytesMsg::MAY_DETACH_TAIL);
+            assert!(!MiddleBytesMsg::MAY_DETACH_TAIL);
+            assert!(!BulkNums::MAY_DETACH_TAIL);
+            assert!(BulkNums::MAY_HAVE_BULK_ALIGN);
+            assert!(!FixedRec::MAY_HAVE_BULK_ALIGN);
+        }
+
+        // 2. Trailing Bytes below 16 KiB stays contiguous; >= 16 KiB detaches zero-copy
+        //    and produces bit-for-bit identical wire bytes to contiguous framing.
+        let small_msg = OptProto::Tail(TailBytesMsg {
+            tag: 11,
+            data: Bytes::from(vec![0x5Au8; UNICAST_SEGMENTED_BYTES_THRESHOLD - 1]),
+        });
+        let small_plan = small_msg.remote_wire_encode_plan();
+        assert_eq!(
+            small_plan.contiguous_hint,
+            Some(8 + 4 + UNICAST_SEGMENTED_BYTES_THRESHOLD - 1)
+        );
+        // 16 KiB - 1 is inside [8 KiB, 16 KiB) copied Bytes window -> alignment active
+        assert!(small_plan.align_target.is_some());
+
+        let mut small_buf = BytesMut::new();
+        let mut enc = EncodeCtx::new(&sys);
+        let small_tail = WireFrame::encode_request_segmented_in_place(
+            &mut small_buf,
+            &mut enc,
+            Some(ActorId::new(1)),
+            ActorId::new(2),
+            ExportGeneration::INITIAL,
+            OptProto::PROTOCOL_ID,
+            OptProto::PROTOCOL_VERSION,
+            OptProto::CODEC_ID,
+            MessageId::from_raw(7),
+            Priority::Normal,
+            |dst, ctx| OptProto::encode_variant(&small_msg, dst, ctx),
+        )
+        .unwrap();
+        assert!(small_tail.is_none());
+
+        let large_bytes = Bytes::from(
+            (0..32_768usize)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let large_msg = OptProto::Tail(TailBytesMsg {
+            tag: 99,
+            data: large_bytes.clone(),
+        });
+        let large_plan = large_msg.remote_wire_encode_plan();
+        assert_eq!(large_plan.contiguous_hint, Some(12));
+        assert!(large_plan.align_target.is_none());
+
+        let mut seg_hdr = BytesMut::with_capacity(54 + 12);
+        let seg_tail = WireFrame::encode_request_segmented_in_place(
+            &mut seg_hdr,
+            &mut enc,
+            Some(ActorId::new(1)),
+            ActorId::new(2),
+            ExportGeneration::INITIAL,
+            OptProto::PROTOCOL_ID,
+            OptProto::PROTOCOL_VERSION,
+            OptProto::CODEC_ID,
+            MessageId::from_raw(8),
+            Priority::Normal,
+            |dst, ctx| OptProto::encode_variant(&large_msg, dst, ctx),
+        )
+        .unwrap()
+        .expect("trailing >= 16 KiB Bytes must detach");
+        assert_eq!(seg_hdr.len(), 54 + 12);
+        assert_eq!(seg_tail.as_ptr(), large_bytes.as_ptr());
+
+        let mut contig_buf = BytesMut::new();
+        WireFrame::encode_request_in_place(
+            &mut contig_buf,
+            &mut enc,
+            Some(ActorId::new(1)),
+            ActorId::new(2),
+            ExportGeneration::INITIAL,
+            OptProto::PROTOCOL_ID,
+            OptProto::PROTOCOL_VERSION,
+            OptProto::CODEC_ID,
+            MessageId::from_raw(8),
+            Priority::Normal,
+            |dst, ctx| OptProto::encode_variant(&large_msg, dst, ctx),
+        )
+        .unwrap();
+
+        let mut reassembled = Vec::with_capacity(seg_hdr.len() + seg_tail.len());
+        reassembled.extend_from_slice(&seg_hdr);
+        reassembled.extend_from_slice(&seg_tail);
+        assert_eq!(reassembled, &contig_buf[..]);
+
+        // Decode reassembled segmented frame through FrameDecoder + WireDecode
+        let mut decoder = FrameDecoder::new(256 * 1024);
+        decoder.push_bytes(&reassembled);
+        let raw = decoder.try_decode_next().unwrap().unwrap();
+        let mut dec = DecodeCtx::new(&sys);
+        let WireFrame::Request(req) = WireFrame::decode_raw(raw, &mut dec).unwrap() else {
+            panic!("expected Request frame");
+        };
+        let mut body_rd: &[u8] = &req.payload;
+        let mut body_dec = DecodeCtx::new(&sys).with_backing_bytes(req.payload.clone());
+        let decoded =
+            OptProto::decode_variant(req.variant_id, &mut body_rd, &mut body_dec).unwrap();
+        assert_eq!(decoded, large_msg);
+        assert!(body_rd.is_empty());
+
+        // 3. Middle Bytes (followed by trailer) MUST NOT detach
+        let mid_msg = OptProto::Mid(MiddleBytesMsg {
+            data: large_bytes.clone(),
+            trailer: 0xDEAD_BEEF,
+        });
+        let mut mid_buf = BytesMut::new();
+        let mid_tail = WireFrame::encode_request_segmented_in_place(
+            &mut mid_buf,
+            &mut enc,
+            Some(ActorId::new(1)),
+            ActorId::new(2),
+            ExportGeneration::INITIAL,
+            OptProto::PROTOCOL_ID,
+            OptProto::PROTOCOL_VERSION,
+            OptProto::CODEC_ID,
+            MessageId::from_raw(9),
+            Priority::Normal,
+            |dst, ctx| OptProto::encode_variant(&mid_msg, dst, ctx),
+        )
+        .unwrap();
+        assert!(mid_tail.is_none());
+
+        // 4. Oversized detached tail enforces max_frame_size and rolls back dst cleanly
+        let huge_msg = OptProto::Tail(TailBytesMsg {
+            tag: 1,
+            data: Bytes::from(vec![0u8; 300 * 1024]),
+        });
+        let mut err_buf = BytesMut::from(&b"keep"[..]);
+        let err = WireFrame::encode_request_segmented_in_place(
+            &mut err_buf,
+            &mut enc,
+            Some(ActorId::new(1)),
+            ActorId::new(2),
+            ExportGeneration::INITIAL,
+            OptProto::PROTOCOL_ID,
+            OptProto::PROTOCOL_VERSION,
+            OptProto::CODEC_ID,
+            MessageId::from_raw(10),
+            Priority::Normal,
+            |dst, ctx| OptProto::encode_variant(&huge_msg, dst, ctx),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+        assert_eq!(&err_buf[..], b"keep");
+        assert!(DETACHED_TAIL_STACK.with(|slot| slot.borrow().is_empty()));
+
+        // Verify unwind safety when a segmented body panics after detaching a tail
+        let mut panic_buf = BytesMut::from(&b"stay"[..]);
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = WireFrame::encode_request_segmented_in_place(
+                &mut panic_buf,
+                &mut enc,
+                Some(ActorId::new(1)),
+                ActorId::new(2),
+                ExportGeneration::INITIAL,
+                OptProto::PROTOCOL_ID,
+                OptProto::PROTOCOL_VERSION,
+                OptProto::CODEC_ID,
+                MessageId::from_raw(11),
+                Priority::Normal,
+                |dst, ctx| {
+                    let _ = OptProto::encode_variant(&large_msg, dst, ctx)?;
+                    panic!("simulated post-detach unwind");
+                },
+            );
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(&panic_buf[..], b"stay");
+        assert!(DETACHED_TAIL_STACK.with(|slot| slot.borrow().is_empty()));
+        assert_eq!(enc.max_frame_bytes(), 256 * 1024);
+
+        // 5. Bulk alignment window strictly covers 8 KiB..=16 KiB
+        let nums_4k = BulkNums {
+            tag: 1,
+            values: vec![1u32; 1024],
+        };
+        let nums_8k = BulkNums {
+            tag: 2,
+            values: vec![2u32; 2048],
+        };
+        let nums_16k = BulkNums {
+            tag: 3,
+            values: vec![3u32; 4096],
+        };
+        let nums_32k = BulkNums {
+            tag: 4,
+            values: vec![4u32; 8192],
+        };
+        assert!(nums_4k.wire_encode_plan().align_target.is_none());
+        assert_eq!(
+            nums_8k.wire_encode_plan().align_target,
+            Some((12, (nums_8k.values.as_ptr().addr() & 31) as u8))
+        );
+        assert_eq!(
+            nums_16k.wire_encode_plan().align_target,
+            Some((12, (nums_16k.values.as_ptr().addr() & 31) as u8))
+        );
+        assert!(nums_32k.wire_encode_plan().align_target.is_none());
+
+        // 6. Fast Vec<FixedStruct>, [u32; N], and UTF-8 String/Arc<str> roundtrips
+        let recs: Vec<FixedRec> = (0..64)
+            .map(|i| FixedRec {
+                price: 100.0 + f64::from(i) * 0.25,
+                qty: 1000 + u64::from(i),
+                orders: i,
+            })
+            .collect();
+        let arr: [u32; 32] = std::array::from_fn(|i| (i as u32).wrapping_mul(2654435761));
+        let ascii_s = "A".repeat(140);
+        let utf8_tail_s = format!("{}\u{4E2D}\u{6587}\u{1F680}", "x".repeat(130));
+        let arc_s: Arc<str> = Arc::from(utf8_tail_s.as_str());
+
+        let mut payload_buf = BytesMut::new();
+        let mut enc2 = EncodeCtx::new(&sys);
+        recs.wire_encode(&mut payload_buf, &mut enc2).unwrap();
+        arr.wire_encode(&mut payload_buf, &mut enc2).unwrap();
+        ascii_s.wire_encode(&mut payload_buf, &mut enc2).unwrap();
+        utf8_tail_s
+            .wire_encode(&mut payload_buf, &mut enc2)
+            .unwrap();
+        arc_s.wire_encode(&mut payload_buf, &mut enc2).unwrap();
+
+        let mut rd: &[u8] = &payload_buf;
+        let mut dec2 = DecodeCtx::new(&sys);
+        assert_eq!(
+            Vec::<FixedRec>::wire_decode(&mut rd, &mut dec2).unwrap(),
+            recs
+        );
+        assert_eq!(<[u32; 32]>::wire_decode(&mut rd, &mut dec2).unwrap(), arr);
+        assert_eq!(String::wire_decode(&mut rd, &mut dec2).unwrap(), ascii_s);
+        assert_eq!(
+            String::wire_decode(&mut rd, &mut dec2).unwrap(),
+            utf8_tail_s
+        );
+        assert_eq!(Arc::<str>::wire_decode(&mut rd, &mut dec2).unwrap(), arc_s);
+        assert!(rd.is_empty());
+
+        sys.shutdown().await.unwrap();
     }
 }

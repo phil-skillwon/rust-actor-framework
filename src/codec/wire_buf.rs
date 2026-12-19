@@ -684,7 +684,10 @@ fn validate_utf8_long(raw: &[u8]) -> Result<&str, std::str::Utf8Error> {
     let (chunks, rem) = raw.as_chunks::<64>();
     for chunk in chunks {
         if !chunk.is_ascii() {
-            std::str::from_utf8(&raw[offset..])?;
+            if std::str::from_utf8(&raw[offset..]).is_err() {
+                // Reconstruct the standard error with the absolute byte offset.
+                return std::str::from_utf8(raw);
+            }
             // SAFETY: `raw[..offset]` consists strictly of bytes `< 0x80`
             // (which cannot start or bisect a multi-byte UTF-8 sequence) and
             // `raw[offset..]` was just validated by `std::str::from_utf8`.
@@ -692,8 +695,8 @@ fn validate_utf8_long(raw: &[u8]) -> Result<&str, std::str::Utf8Error> {
         }
         offset += 64;
     }
-    if !rem.is_ascii() {
-        std::str::from_utf8(rem)?;
+    if !rem.is_ascii() && std::str::from_utf8(rem).is_err() {
+        return std::str::from_utf8(raw);
     }
     // SAFETY: Every 64-byte chunk in `raw[..offset]` is pure ASCII and `rem`
     // is either pure ASCII or just passed `std::str::from_utf8`.
@@ -1423,6 +1426,12 @@ mod tests {
         let mut bad_tail = vec![b'b'; 130];
         bad_tail.push(0x80);
         assert!(validate_utf8(&bad_tail).is_err());
+        for offset in [64, 65, 127, 128, 130] {
+            let mut input = vec![b'a'; 131];
+            input[offset] = 0xff;
+            assert_eq!(validate_utf8(&input), std::str::from_utf8(&input));
+        }
+        assert_eq!(validate_utf8(&bad_tail), std::str::from_utf8(&bad_tail));
     }
 
     /// Miri-verified test for unaligned `get_le_array` across small and heap-routed sizes.

@@ -1848,18 +1848,13 @@ pub(crate) fn encode_frame_segmented_in_place<F>(
 where
     F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
 {
-    struct FrameEncodeGuard<'a, 'ctx> {
+    struct FrameEncodeGuard<'a> {
         dst: &'a mut BytesMut,
-        ctx: &'a mut EncodeCtx<'ctx>,
         start: usize,
-        prev_state: Option<crate::codec::EncodeFrameSnapshot>,
         committed: bool,
     }
-    impl Drop for FrameEncodeGuard<'_, '_> {
+    impl Drop for FrameEncodeGuard<'_> {
         fn drop(&mut self) {
-            if let Some(prev) = self.prev_state.take() {
-                self.ctx.restore_frame(prev);
-            }
             if !self.committed {
                 self.dst.truncate(self.start);
             }
@@ -1867,25 +1862,26 @@ where
     }
 
     let reservation = wire_buf::skip_header(dst, FRAME_HEADER_LEN);
-    let prev_state = ctx.begin_frame_with_tail_mode(reservation.start(), allow_detached_tail);
     let mut guard = FrameEncodeGuard {
         dst,
-        ctx,
         start: reservation.start(),
-        prev_state: Some(prev_state),
         committed: false,
     };
+    let mut detached = None;
+    {
+        let mut frame_ctx =
+            ctx.for_frame(guard.start, allow_detached_tail.then_some(&mut detached));
+        encode_body(guard.dst, &mut frame_ctx)?;
+    }
 
-    encode_body(guard.dst, guard.ctx)?;
-
-    let detached = guard.ctx.take_detached_tail();
     let payload_len = match &detached {
         Some((tail, end_pos)) => {
-            assert_eq!(
-                guard.dst.len(),
-                *end_pos,
-                "detached trailing Bytes segment must be the final wire bytes of the frame"
-            );
+            if guard.dst.len() != *end_pos {
+                return Err(ActorError::with_message(
+                    ErrorCode::SerializationFailed,
+                    "unexpected bytes after a detached frame payload",
+                ));
+            }
             reservation
                 .payload_len(guard.dst)
                 .checked_add(tail.len())
@@ -1895,9 +1891,9 @@ where
     };
     let total_len = FRAME_HEADER_LEN.saturating_add(payload_len);
     let effective_limit = if kind.is_handshake() {
-        MAX_HANDSHAKE_FRAME_SIZE.min(guard.ctx.max_frame_bytes())
+        MAX_HANDSHAKE_FRAME_SIZE.min(ctx.max_frame_bytes())
     } else {
-        guard.ctx.max_frame_bytes().min(HARD_MAX_FRAME_SIZE)
+        ctx.max_frame_bytes().min(HARD_MAX_FRAME_SIZE)
     };
 
     if total_len > effective_limit {
@@ -2203,6 +2199,143 @@ mod tests {
     use crate::config::ActorSystemConfig;
     use crate::error::PanicError;
     use crate::runtime::ActorSystem;
+
+    #[tokio::test]
+    async fn segmented_tail_belongs_to_the_frame_across_scoped_threads_and_context_replacement() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let mut parent = EncodeCtx::new(&sys);
+        let payload = Bytes::from(vec![37; crate::codec::UNICAST_SEGMENTED_BYTES_THRESHOLD]);
+        for threaded in [false, true] {
+            let mut buf = BytesMut::from(&b"prefix"[..]);
+            let detached = encode_frame_segmented_in_place(
+                &mut buf,
+                FrameKind::ResponseOk,
+                0,
+                &mut parent,
+                true,
+                |dst, ctx| {
+                    if threaded {
+                        std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| payload.wire_encode_tail(dst, ctx))
+                                .join()
+                                .unwrap()
+                        })?;
+                    } else {
+                        payload.wire_encode_tail(dst, ctx)?;
+                        *ctx = EncodeCtx::new(ctx.system());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(detached.as_ptr(), payload.as_ptr());
+            let mut expected = BytesMut::from(&b"prefix"[..]);
+            encode_frame_in_place(
+                &mut expected,
+                FrameKind::ResponseOk,
+                0,
+                &mut parent,
+                |dst, ctx| payload.wire_encode(dst, ctx),
+            )
+            .unwrap();
+            buf.extend_from_slice(&detached);
+            assert_eq!(buf, expected);
+            assert!(!parent.can_detach_tail());
+        }
+        assert!(payload.is_unique());
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nested_frame_error_does_not_consume_outer_tail_or_budget() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let mut ctx = EncodeCtx::new(&sys);
+        let outer = Bytes::from(vec![1; 16 * 1024]);
+        let inner = Bytes::from(vec![2; 16 * 1024]);
+        let mut dst = BytesMut::new();
+        let tail = encode_frame_segmented_in_place(
+            &mut dst,
+            FrameKind::ResponseOk,
+            0,
+            &mut ctx,
+            true,
+            |dst, ctx| {
+                outer.wire_encode_tail(dst, ctx)?;
+                let left = ctx.remaining_frame_budget(dst);
+                let mut nested = BytesMut::from(&b"keep"[..]);
+                let err = encode_frame_segmented_in_place(
+                    &mut nested,
+                    FrameKind::ResponseOk,
+                    0,
+                    ctx,
+                    true,
+                    |buf, ctx| {
+                        inner.wire_encode_tail(buf, ctx)?;
+                        1u8.wire_encode(buf, ctx)
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::SerializationFailed);
+                assert_eq!(&nested[..], b"keep");
+                assert!(inner.is_unique());
+                assert_eq!(ctx.remaining_frame_budget(dst), left);
+                assert!(!ctx.can_detach_tail());
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tail.as_ptr(), outer.as_ptr());
+        assert_eq!(ctx.max_frame_bytes(), sys.config().max_frame_size);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn planned_variable_collection_estimates_once_and_accepts_underestimates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct Item(u32);
+        impl WireEncode for Item {
+            fn wire_size_hint(&self) -> usize {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                0
+            }
+
+            fn wire_encode(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                self.0.wire_encode(dst, ctx)
+            }
+        }
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let values: Vec<_> = (0..128).map(Item).collect();
+        let plan = values.wire_encode_plan();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 32);
+        let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + plan.contiguous_hint.unwrap());
+        let tail = encode_frame_segmented_in_place(
+            &mut buf,
+            FrameKind::ResponseOk,
+            0,
+            &mut EncodeCtx::new(&sys),
+            true,
+            |dst, ctx| values.wire_encode(dst, ctx),
+        )
+        .unwrap();
+        assert!(tail.is_none());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 32);
+        let mut src = &buf[FRAME_HEADER_LEN..];
+        assert_eq!(
+            Vec::<u32>::wire_decode(&mut src, &mut DecodeCtx::new(&sys)).unwrap(),
+            (0..128).collect::<Vec<_>>()
+        );
+        assert!(src.is_empty());
+        sys.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn all_17_frame_kinds_roundtrip_via_in_place_skip_backpatch_and_streaming_decoder() {

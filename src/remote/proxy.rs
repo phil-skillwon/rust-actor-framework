@@ -55,7 +55,7 @@ pub(crate) type VariantReplyEncodeFn =
 pub(crate) type VariantReplyPlanFn = fn(VariantId, &dyn Any) -> WireEncodePlan;
 
 /// Allocates an outbound frame buffer sized from `plan.contiguous_hint`
-/// (falling back to `fallback_cap` when unknown) and applies 32-byte relative
+/// (using a small fallback for unknown or oversized estimates) and applies 32-byte relative
 /// source/destination alignment strictly when `plan.align_target` is present
 /// (`8 KiB..=16 KiB` copied bulk slices).
 #[inline]
@@ -65,15 +65,26 @@ fn prepare_outbound_wire_buf(
     max_frame_size: usize,
     plan: WireEncodePlan,
 ) -> BytesMut {
-    let initial_cap = match plan.contiguous_hint {
-        Some(hint) => frame_hdr_len
-            .saturating_add(hint)
-            .min(max_frame_size.max(frame_hdr_len)),
-        None => fallback_cap,
+    let Some(initial_cap) = plan
+        .contiguous_hint
+        .and_then(|hint| frame_hdr_len.checked_add(hint))
+        .filter(|&size| size <= max_frame_size)
+    else {
+        // An overestimate is not a reason to allocate the entire frame budget
+        // or to reject a message. The actual encoder checks every write.
+        return BytesMut::with_capacity(fallback_cap.min(max_frame_size));
     };
-    if let Some((body_off, src_mod)) = plan.align_target {
-        let mut buf = BytesMut::with_capacity(initial_cap.saturating_add(32));
-        let dst_data_mod = (buf.as_ptr().addr() + frame_hdr_len + body_off) & 31;
+    if let Some((body_off, src_mod)) = plan.align_target
+        && body_off < initial_cap.saturating_sub(frame_hdr_len)
+    {
+        let mut buf = BytesMut::with_capacity(initial_cap.saturating_add(31));
+        // Only the low five bits matter. Custom plans supply hints, not bounds.
+        let dst_data_mod = (buf
+            .as_ptr()
+            .addr()
+            .wrapping_add(frame_hdr_len)
+            .wrapping_add(body_off))
+            & 31;
         let pad = (usize::from(src_mod) + 32 - dst_data_mod) & 31;
         if pad > 0 {
             buf.put_bytes(0, pad);
@@ -4589,6 +4600,27 @@ mod tests {
 
         conn.close();
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn oversized_alignment_offset_is_ignored() {
+        let plan = super::WireEncodePlan {
+            contiguous_hint: Some(8192),
+            align_target: Some((usize::MAX, 0)),
+        };
+        let buf = super::prepare_outbound_wire_buf(54, 192, 65536, plan);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() >= 54 + 8192);
+
+        for hint in [65536, usize::MAX] {
+            let plan = super::WireEncodePlan {
+                contiguous_hint: Some(hint),
+                align_target: Some((12, 0)),
+            };
+            let buf = super::prepare_outbound_wire_buf(54, 192, 65536, plan);
+            assert!(buf.is_empty());
+            assert_eq!(buf.capacity(), 192);
+        }
     }
 
     #[test]

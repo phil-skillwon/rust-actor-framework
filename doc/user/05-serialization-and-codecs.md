@@ -46,8 +46,8 @@ use raf::prelude::*;
 
 /// Fixed-size fields can use direct fixed-layout encoding, while `Bytes`
 /// can be decoded as a slice of the backing frame when retention rules allow it.
-/// Placing a large `Bytes` field last (`>= 16 KiB`) also enables zero-copy
-/// segmented unicast framing on outbound requests and replies.
+/// A trailing `Bytes` field of at least 16 KiB can also be sent as a
+/// separate segment on a direct unicast connection.
 #[derive(Clone, Debug, PartialEq, Eq, WireCodec)]
 pub struct BlobUpload {
     pub object_id: u64,
@@ -75,11 +75,12 @@ pub enum IngestProto {
 
 #### `raf_binary` Framing and Fast-Path Characteristics
 
-Without altering its wire format (`CodecId = 2`) or security budgets, `raf_binary` applies compile-time type traits and size-gated fast paths automatically:
+`raf_binary` keeps codec ID 2 and the same wire layout for contiguous and segmented frames.
 
-- **Exact outbound pre-sizing & bulk alignment**: `#[derive(WireCodec)]` and `#[derive(Protocol)]` compute exact contiguous frame sizes upfront to avoid intermediate `BytesMut` reallocations on outbound requests and replies, and align copied bulk numeric slices in the `8 KiB..=16 KiB` range to match source 32-byte alignment.
-- **Zero-copy segmented trailing `Bytes` (`>= 16 KiB`)**: When a unicast request or reply ends with a trailing `Bytes` field of at least `16 KiB`, RAF writes the wire header and length prefix into a compact buffer and streams the `Bytes` payload directly via vectored/segmented writes (`OutboundFrame::Segmented`) without copying the payload bytes.
-- **Direct fixed-layout and ASCII-fast decoding**: `Vec<T>` of fixed-layout structs writes directly into pre-allocated spare capacity with unwind-safe initialization guards, `[T; N]` of little-endian numeric primitives decodes in one bulk copy, and `String`/`Arc<str>` decoding skips multi-byte UTF-8 state machines on ASCII spans while falling back directly on the first non-ASCII chunk.
+- **Capacity planning.** Derived protocols estimate the contiguous bytes needed for each outgoing frame. Variable-width collections can use sampled estimates. A short estimate allows the buffer to grow, and an oversized estimate falls back to a small initial allocation. The encoder checks actual frame and collection limits independently.
+- **Relative alignment.** For eligible bulk numeric copies of 8–16 KiB with a known offset, the proxy can adjust the frame start so the source and destination addresses have the same remainder modulo 32. The adjustment adds no padding to the wire. Its benefit varies with the allocator and workload.
+- **Trailing bytes.** On direct unicast paths, an eligible final `Bytes` field of at least 16 KiB can share its storage with the outgoing frame. The encoder writes the length prefix into the header buffer. Plain TCP supports vectored writes. TLS may coalesce or encrypt the data into another buffer, and indirect routes or pre-connect queues may need contiguous frames.
+- **Decoding.** Fixed-width vectors use spare capacity when bounded allocation permits it. Little-endian numeric arrays can use a bulk copy. Strings skip validated ASCII chunks and retain field-relative byte offsets on malformed UTF-8.
 
 ## 2. Handwritten `WireEncode` / `WireDecode` and Untrusted-Input Defense
 

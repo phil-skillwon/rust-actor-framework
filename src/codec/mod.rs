@@ -2,7 +2,6 @@
 //! [`WireEncode`], [`WireDecode`], [`RemoteProtocol`], [`RemoteRequestMessage`],
 //! and [`SerdeWincodeCodec`].
 
-use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -447,66 +446,19 @@ pub struct EncodeCtx<'a> {
     max_frame_bytes: usize,
     frame_start: usize,
     depth: u8,
-    allow_detached_tail: bool,
-    has_detached_tail: bool,
+    // Only the current frame owns a tail. A borrowed slot follows a scoped
+    // encoder onto another thread without growing the standalone context.
+    detached_tail: Option<&'a mut Option<(Bytes, usize)>>,
     remaining_elements: usize,
-    remaining_zst_elements: usize,
-    remaining_actor_refs: usize,
+    remaining_zst_elements: u16,
+    remaining_actor_refs: u16,
     resolver: Option<Arc<dyn ActorRefWireResolver>>,
 }
 
-/// Saved per-frame accounting snapshot for [`EncodeCtx::begin_frame`] /
-/// [`EncodeCtx::restore_frame`], ensuring nested or unwinding frame encodes
-/// restore exact `frame_start`, `max_frame_bytes`, nesting depth, tail mode,
-/// and remaining quotas (`R12`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct EncodeFrameSnapshot {
-    max_frame_bytes: usize,
-    frame_start: usize,
-    depth: u8,
-    allow_detached_tail: bool,
-    has_detached_tail: bool,
-    remaining_elements: usize,
-    remaining_zst_elements: usize,
-    remaining_actor_refs: usize,
-}
-
-thread_local! {
-    /// Out-of-band stack holding detached trailing [`Bytes`] payloads (`>= 16 KiB`)
-    /// together with `(dst_len_after_prefix, prev_max_frame_bytes)`.
-    ///
-    /// Keeping this off [`EncodeCtx`] preserves `EncodeCtx`'s exact stack size,
-    /// avoids `Option<Bytes>` drop glue in non-segmented frames, and keeps every
-    /// frame budget check completely branchless.
-    static DETACHED_TAIL_STACK: RefCell<Vec<(Bytes, usize, usize)>> = const { RefCell::new(Vec::new()) };
-}
-
-#[cold]
-#[inline(never)]
-fn push_detached_tail(tail: Bytes, dst_len_after_prefix: usize, prev_max_frame_bytes: usize) {
-    DETACHED_TAIL_STACK.with(|slot| {
-        slot.borrow_mut()
-            .push((tail, dst_len_after_prefix, prev_max_frame_bytes));
-    });
-}
-
-#[cold]
-#[inline(never)]
-fn pop_detached_tail() -> (Bytes, usize, usize) {
-    DETACHED_TAIL_STACK.with(|slot| {
-        slot.borrow_mut()
-            .pop()
-            .expect("DETACHED_TAIL_STACK must hold an entry when has_detached_tail is true")
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn discard_detached_tail() {
-    DETACHED_TAIL_STACK.with(|slot| {
-        let _ = slot.borrow_mut().pop();
-    });
-}
+const _: () = {
+    assert!(MAX_ZST_ELEMENTS_PER_DECODE <= u16::MAX as usize);
+    assert!(MAX_ACTOR_REFS_PER_DECODE <= u16::MAX as usize);
+};
 
 // Keep formatting and allocation off the inlined encode/decode paths.
 #[cold]
@@ -585,119 +537,69 @@ impl<'a> EncodeCtx<'a> {
             max_frame_bytes: sys.config().max_frame_size,
             frame_start: 0,
             depth: 0,
-            allow_detached_tail: false,
-            has_detached_tail: false,
+            detached_tail: None,
             remaining_elements: MAX_COLLECTION_LEN,
-            remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE,
-            remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE,
+            remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE as u16,
+            remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE as u16,
             resolver: None,
         }
     }
 
-    /// Saves current frame accounting state, anchors frame budget accounting at
-    /// byte offset `start`, and resets per-frame quotas (`R12`).
+    /// Start a fresh accounting scope. Nested encoding, error and unwind
+    /// cannot alter the parent context or consume another frame's tail.
     #[inline]
-    pub(crate) fn begin_frame(&mut self, start: usize) -> EncodeFrameSnapshot {
-        self.begin_frame_with_tail_mode(start, false)
-    }
-
-    /// Saves current frame accounting state and enables or disables zero-copy
-    /// trailing [`Bytes`] detachment for this frame.
-    #[inline]
-    pub(crate) fn begin_frame_with_tail_mode(
-        &mut self,
+    pub(crate) fn for_frame<'frame>(
+        &'frame self,
         start: usize,
-        allow_detached_tail: bool,
-    ) -> EncodeFrameSnapshot {
-        let prev = EncodeFrameSnapshot {
+        tail: Option<&'frame mut Option<(Bytes, usize)>>,
+    ) -> EncodeCtx<'frame> {
+        EncodeCtx {
             max_frame_bytes: self.max_frame_bytes,
-            frame_start: self.frame_start,
-            depth: self.depth,
-            allow_detached_tail: self.allow_detached_tail,
-            has_detached_tail: self.has_detached_tail,
-            remaining_elements: self.remaining_elements,
-            remaining_zst_elements: self.remaining_zst_elements,
-            remaining_actor_refs: self.remaining_actor_refs,
-        };
-        self.frame_start = start;
-        self.depth = 0;
-        self.allow_detached_tail = allow_detached_tail;
-        self.has_detached_tail = false;
-        self.remaining_elements = MAX_COLLECTION_LEN;
-        self.remaining_zst_elements = MAX_ZST_ELEMENTS_PER_DECODE;
-        self.remaining_actor_refs = MAX_ACTOR_REFS_PER_DECODE;
-        prev
-    }
-
-    /// Restores a snapshot previously returned by [`Self::begin_frame`] (`R12`).
-    #[inline]
-    pub(crate) fn restore_frame(&mut self, snap: EncodeFrameSnapshot) {
-        if self.has_detached_tail {
-            discard_detached_tail();
+            frame_start: start,
+            detached_tail: tail,
+            resolver: self.resolver.clone(),
+            ..EncodeCtx::new(self.sys)
         }
-        self.max_frame_bytes = snap.max_frame_bytes;
-        self.frame_start = snap.frame_start;
-        self.depth = snap.depth;
-        self.allow_detached_tail = snap.allow_detached_tail;
-        self.has_detached_tail = snap.has_detached_tail;
-        self.remaining_elements = snap.remaining_elements;
-        self.remaining_zst_elements = snap.remaining_zst_elements;
-        self.remaining_actor_refs = snap.remaining_actor_refs;
     }
 
-    /// Returns `true` when the active frame builder accepts a zero-copy
-    /// detached trailing [`Bytes`] segment and none has been recorded yet.
+    /// Whether the current frame can accept one trailing segment.
     #[doc(hidden)]
     #[inline]
     pub const fn can_detach_tail(&self) -> bool {
-        self.allow_detached_tail
+        self.detached_tail.is_some()
     }
 
-    /// Records a detached trailing [`Bytes`] payload together with `dst.len()`
-    /// immediately after its length prefix so the frame builder can verify no
-    /// subsequent bytes were appended after the detached tail.
+    /// Record a trailing payload and charge it against the frame byte limit.
     #[doc(hidden)]
     #[inline]
-    pub fn set_detached_tail(&mut self, tail: Bytes, dst_len_after_prefix: usize) {
-        debug_assert!(self.allow_detached_tail && !self.has_detached_tail);
-        let tail_len = tail.len();
-        let prev_max = self.max_frame_bytes;
-        push_detached_tail(tail, dst_len_after_prefix, prev_max);
-        self.max_frame_bytes = prev_max.saturating_sub(tail_len);
-        self.allow_detached_tail = false;
-        self.has_detached_tail = true;
-    }
-
-    /// Takes any detached trailing [`Bytes`] recorded for the current frame
-    /// together with the expected `dst.len()` at detachment time.
-    #[inline]
-    pub(crate) fn take_detached_tail(&mut self) -> Option<(Bytes, usize)> {
-        if !self.has_detached_tail {
-            return None;
+    pub fn set_detached_tail(
+        &mut self,
+        tail: Bytes,
+        dst_len_after_prefix: usize,
+    ) -> Result<(), ActorError> {
+        let slot = self
+            .detached_tail
+            .take()
+            .ok_or_else(|| ActorError::new(ErrorCode::SerializationFailed))?;
+        let used = dst_len_after_prefix.saturating_sub(self.frame_start);
+        let total = used.saturating_add(tail.len());
+        if total > self.max_frame_bytes {
+            return Err(frame_too_large(total, self.max_frame_bytes));
         }
-        self.has_detached_tail = false;
-        let (tail, end_pos, prev_max) = pop_detached_tail();
-        self.max_frame_bytes = prev_max;
-        Some((tail, end_pos))
-    }
-
-    /// Anchors frame budget accounting at byte offset `start` inside a shared
-    /// multi-frame `BytesMut` buffer and resets per-frame element/ZST/ActorRef
-    /// quotas, returning the previous `frame_start`.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn set_frame_start(&mut self, start: usize) -> usize {
-        self.begin_frame(start).frame_start
+        self.max_frame_bytes -= tail.len();
+        *slot = Some((tail, dst_len_after_prefix));
+        Ok(())
     }
 
     #[inline]
     pub(crate) fn remaining_actor_refs(&self) -> usize {
-        self.remaining_actor_refs
+        usize::from(self.remaining_actor_refs)
     }
 
     #[inline]
     pub(crate) fn set_remaining_actor_refs(&mut self, rem: usize) {
-        self.remaining_actor_refs = rem;
+        debug_assert!(rem <= MAX_ACTOR_REFS_PER_DECODE);
+        self.remaining_actor_refs = rem as u16;
     }
 
     /// Consumes one embedded [`ActorRef<P>`] encode slot (`<= 256` per frame,
@@ -786,16 +688,19 @@ impl<'a> EncodeCtx<'a> {
     #[doc(hidden)]
     #[inline]
     pub fn consume_zst_budget(&mut self, count: usize) -> Result<(), ActorError> {
-        if count > self.remaining_zst_elements {
-            return Err(encode_zst_cap_exceeded(count, self.remaining_zst_elements));
+        if count > self.remaining_zst_elements() {
+            return Err(encode_zst_cap_exceeded(
+                count,
+                self.remaining_zst_elements(),
+            ));
         }
-        self.remaining_zst_elements -= count;
+        self.remaining_zst_elements -= count as u16;
         Ok(())
     }
 
     #[inline]
     pub(crate) const fn remaining_zst_elements(&self) -> usize {
-        self.remaining_zst_elements
+        self.remaining_zst_elements as usize
     }
 
     /// Attaches a custom [`ActorRefWireResolver`] (used by M4 `ExportTable` and
@@ -845,6 +750,18 @@ impl<'a> EncodeCtx<'a> {
             dst.reserve(exact_additional);
         }
         Ok(())
+    }
+
+    /// Skip repeated size estimation in segmented unicast frames. The proxy
+    /// has already reserved from the payload plan before opening the tail slot.
+    /// Estimates are optional: each actual write still checks its byte budget
+    /// and grows the buffer if a variable-width estimate was too small.
+    #[doc(hidden)]
+    #[inline]
+    pub fn reserve_unplanned(&self, dst: &mut BytesMut, estimate: impl FnOnce() -> usize) {
+        if self.detached_tail.is_none() {
+            self.reserve_bounded(dst, estimate());
+        }
     }
 
     /// Reserves up to `hint` bytes in `dst`, clamped to the remaining frame
@@ -1295,7 +1212,7 @@ pub trait RemoteProtocol: Protocol {
     }
 
     /// Pre-sizing and bulk-alignment plan for encoding `msg` into a remote
-    /// frame (`0` hint falls back to the proxy's default initial capacity).
+    /// frame (`None` falls back to the proxy's default initial capacity).
     #[doc(hidden)]
     #[inline]
     fn encode_plan(_msg: &Self) -> WireEncodePlan {
@@ -2544,9 +2461,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::FrameTooLarge);
         assert_eq!(&err_buf[..], b"keep");
-        assert!(DETACHED_TAIL_STACK.with(|slot| slot.borrow().is_empty()));
+        assert!(!enc.can_detach_tail());
+        assert!(matches!(&huge_msg, OptProto::Tail(msg) if msg.data.is_unique()));
 
         // Verify unwind safety when a segmented body panics after detaching a tail
+        drop((seg_tail, large_bytes, mid_msg));
         let mut panic_buf = BytesMut::from(&b"stay"[..]);
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = WireFrame::encode_request_segmented_in_place(
@@ -2568,7 +2487,8 @@ mod tests {
         }));
         assert!(panic_res.is_err());
         assert_eq!(&panic_buf[..], b"stay");
-        assert!(DETACHED_TAIL_STACK.with(|slot| slot.borrow().is_empty()));
+        assert!(!enc.can_detach_tail());
+        assert!(matches!(&large_msg, OptProto::Tail(msg) if msg.data.is_unique()));
         assert_eq!(enc.max_frame_bytes(), 256 * 1024);
 
         // 5. Bulk alignment window strictly covers 8 KiB..=16 KiB

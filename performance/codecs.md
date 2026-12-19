@@ -40,7 +40,7 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 - Six trials alternate which codec runs first. Network p50 and p99 are nearest-rank quantiles for each trial. The summary uses medians of trial results. These are sequential round trips, so throughput here does not measure saturation under concurrent load.
 - `codec_allocations` enables separate process-wide allocation plus reallocation counting for two trials. Network counts include runtime activity and may vary. Keep the instrumented run separate from latency measurements.
 - `--test` is a smoke check with three iterations per trial. Its timings are unsuitable for comparison.
-- For `raf_binary`, the network path uses exact outbound frame pre-sizing, `8 KiB..=16 KiB` 32-byte relative alignment for copied bulk numeric slices, and zero-copy segmented writes for trailing `Bytes` payloads of at least `16 KiB` (which applies to both `shared` and `borrowed` requests and replies without changing the wire format).
+- Only the network cases exercise proxy pre-sizing and segmented transmission of trailing `Bytes` in `shared` and `borrowed`. Heap counts cover both nodes and may depend on frame shape and transport. The 4 KiB and 1 MiB numeric cases fall outside the proxy's 8–16 KiB alignment window.
 
 ## Boundaries
 
@@ -48,4 +48,4 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 
 Adding a schema requires reviewing its size, depth, tags, allocation bounds and borrowed layout. A derive alone cannot enforce RAF's structural limits. The native path does not handle recursive schemas, collections of zero-width elements, embedded actor references, or arbitrary Serde representations. The two protocols have distinct identities and never negotiate a silent format change.
 
-The [integer-vector sweep](../benches/integer_vectors.rs) isolates `raf_binary` encoding for tagged `u16`, `u32`, and `u64` collections, including 4,080, 4,096, and 4,112 bytes. Check the data size and protocol columns when comparing revisions. Each body also includes an eight-byte tag and a four-byte length. The sweep checks the encoded size and a round trip before timing.
+The [integer-vector sweep](../benches/integer_vectors.rs) isolates `raf_binary` encoding for tagged `u16`, `u32`, and `u64` collections, including 4,080, 4,096, and 4,112 bytes. Check the data size and protocol columns when comparing revisions. Each body also includes an eight-byte tag and a four-byte length. The sweep checks the encoded size and a round trip before timing. It reuses a buffer and calls `encode_variant` directly. It does not measure proxy allocation, frame-start alignment or socket writes. Use complete frame construction with and without an alignment target to isolate those costs.

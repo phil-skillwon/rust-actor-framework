@@ -14,11 +14,12 @@ The initial public GitHub and crates.io release is `0.3.0`.
 - Removed unused Criterion and its transitive CLI parser.
 - **Breaking change.** Retired the original Serde wire codec (ID 1) and its maintenance advisory exception. The default Serde path and spawn arguments now use `wincode_serde` (ID 5). Upgrade both peers together. Native `wincode` uses ID 4. See the [migration guide](doc/user/05-serialization-and-codecs.md).
 - Optimized `raf_binary` integer-vector encoding while preserving its wire format. Added separate vector, codec timing and allocation benchmarks.
-- Further optimized `raf_binary` framing and decoding (100% wire-compatible with `CodecId = 2`) and `wincode_serde` context overhead:
-  - Replaced hardcoded outbound frame capacities with exact `WireEncodePlan` pre-sizing (eliminating 2 heap allocations per RPC round trip) and scoped 32-byte relative alignment to `8 KiB..=16 KiB` copied bulk numeric slices.
-  - Added zero-copy segmented unicast framing (`OutboundFrame::Segmented`) for trailing `Bytes` request and reply payloads `>= 16 KiB`.
-  - Added unwind-safe spare-capacity `Vec<FixedStruct>` decoding (`wire_buf::read_fixed_vec`), single-copy little-endian primitive array decoding (`wire_buf::get_le_array`), and chunked ASCII-fast UTF-8 validation (`wire_buf::validate_utf8`) for `String`/`Arc<str>`.
-  - Eliminated per-operation `Rc` heap allocations in `SerdeWincodeCodec` thread-local scoping while preserving re-entrancy and unwind safety.
+- Optimized `raf_binary` framing and decoding while preserving codec ID 2 and its wire format.
+  - Use bounded frame size estimates and avoid recomputing them during unicast encoding. Eligible 8–16 KiB numeric slices support 32-byte relative alignment.
+  - Allow direct unicast frames to share a trailing `Bytes` payload of at least 16 KiB. Each frame owns its segment across nested and scoped-thread encoding. Invalid writes after a detached payload return a serialization error.
+  - Write contiguous string and byte prefixes together with their payloads. Fixed-layout vectors support unwind-safe initialization, and UTF-8 errors preserve the original byte offset.
+  - Support empty tuple and named variants in generated frame plans.
+- Removed two bookkeeping allocations from the `wincode_serde` scope per encode or decode.
 
 ## [0.3.0] - 2026-12-17
 

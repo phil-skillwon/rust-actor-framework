@@ -330,3 +330,28 @@ async fn serde_bridge_matches_wincode_schemas_in_both_directions() {
     }
     sys.shutdown().await.unwrap();
 }
+
+#[test]
+fn empty_variant_shapes_have_empty_raf_binary_plans_and_bodies() {
+    #[derive(Protocol, Debug, PartialEq)]
+    #[protocol(name = "raf.test.empty.shapes", remote, codec = "raf_binary")]
+    enum Shapes {
+        Unit,
+        Tuple(),
+        Named {},
+    }
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    for message in [Shapes::Unit, Shapes::Tuple(), Shapes::Named {}] {
+        let plan = Shapes::encode_plan(&message);
+        assert_eq!(plan.contiguous_hint, Some(0));
+        assert!(plan.align_target.is_none());
+        let mut buf = BytesMut::new();
+        let id = Shapes::encode_variant(&message, &mut buf, &mut EncodeCtx::new(&sys)).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(
+            Shapes::decode_variant(id, &mut &buf[..], &mut DecodeCtx::new(&sys)).unwrap(),
+            message
+        );
+    }
+    sys.shutdown_blocking().unwrap();
+}

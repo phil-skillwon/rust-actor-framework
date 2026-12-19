@@ -54,8 +54,14 @@ fn slice_size_hint<T: WireEncode>(slice: &[T]) -> usize {
     }
     const SAMPLES: usize = 32;
     let mut sum = 0usize;
+    // Compute floor(i * span / intervals) without overflowing usize or
+    // paying for a wide division for every sampled element.
+    let span = slice.len() - 1;
+    let intervals = SAMPLES - 1;
+    let step = span / intervals;
+    let remainder = span % intervals;
     for i in 0..SAMPLES {
-        let index = (i as u128 * (slice.len() - 1) as u128 / (SAMPLES - 1) as u128) as usize;
+        let index = i * step + i * remainder / intervals;
         sum = sum.saturating_add(slice[index].wire_size_hint());
     }
     sum.saturating_mul(slice.len()).div_ceil(SAMPLES)
@@ -210,7 +216,7 @@ pub trait WireEncode: Send + 'static {
             });
             return Ok(());
         }
-        ctx.reserve_bounded(dst, slice_size_hint(slice));
+        ctx.reserve_unplanned(dst, || slice_size_hint(slice));
         for item in slice {
             let before_len = dst.len();
             let before_zst = ctx.remaining_zst_elements();
@@ -624,6 +630,25 @@ fn encode_len(len: usize, dst: &mut BytesMut) -> Result<(), ActorError> {
     Ok(())
 }
 
+// Reserve and commit a contiguous length prefix and payload together.
+// The collection limit bounds both the u32 conversion and the addition.
+#[inline]
+fn encode_bytes(
+    value: &[u8],
+    dst: &mut BytesMut,
+    ctx: &mut EncodeCtx<'_>,
+) -> Result<(), ActorError> {
+    const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize - 4) }
+    ctx.consume_collection_elements(value.len())?;
+    let len = 4 + value.len();
+    ctx.check_additional_budget(dst, len)?;
+    wire_buf::write_fixed_with(dst, len, |writer| {
+        writer.put_u32_le(value.len() as u32);
+        writer.put_bytes(value);
+    });
+    Ok(())
+}
+
 impl WireEncode for String {
     #[inline]
     fn wire_size_hint(&self) -> usize {
@@ -632,11 +657,7 @@ impl WireEncode for String {
 
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        ctx.consume_collection_elements(self.len())?;
-        ctx.check_and_reserve(dst, 4usize.saturating_add(self.len()))?;
-        encode_len(self.len(), dst)?;
-        wire_buf::put_bytes(dst, self.as_bytes());
-        Ok(())
+        encode_bytes(self.as_bytes(), dst, ctx)
     }
 }
 
@@ -680,11 +701,7 @@ impl WireEncode for Arc<str> {
 
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        ctx.consume_collection_elements(self.len())?;
-        ctx.check_and_reserve(dst, 4usize.saturating_add(self.len()))?;
-        encode_len(self.len(), dst)?;
-        wire_buf::put_bytes(dst, self.as_bytes());
-        Ok(())
+        encode_bytes(self.as_bytes(), dst, ctx)
     }
 }
 
@@ -731,11 +748,7 @@ impl WireEncode for Bytes {
 
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        ctx.consume_collection_elements(self.len())?;
-        ctx.check_and_reserve(dst, 4usize.saturating_add(self.len()))?;
-        encode_len(self.len(), dst)?;
-        wire_buf::put_bytes(dst, self.as_ref());
-        Ok(())
+        encode_bytes(self.as_ref(), dst, ctx)
     }
 
     #[inline]
@@ -749,8 +762,7 @@ impl WireEncode for Bytes {
             ctx.check_additional_budget(dst, 4usize.saturating_add(self.len()))?;
             const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize) }
             wire_buf::put_u32_le(dst, self.len() as u32);
-            ctx.set_detached_tail(self.clone(), dst.len());
-            return Ok(());
+            return ctx.set_detached_tail(self.clone(), dst.len());
         }
         self.wire_encode(dst, ctx)
     }
@@ -848,7 +860,7 @@ impl<K: WireEncode, V: WireEncode, S: BuildHasher + Send + 'static> WireEncode
         ctx.enter_nested(|ctx| {
             ctx.consume_collection_elements(self.len())?;
             ctx.check_additional_budget(dst, 4)?;
-            ctx.reserve_bounded(dst, self.wire_size_hint());
+            ctx.reserve_unplanned(dst, || self.wire_size_hint());
             encode_len(self.len(), dst)?;
             for (k, v) in self {
                 let before_len = dst.len();
@@ -945,7 +957,7 @@ impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
         ctx.enter_nested(|ctx| {
             ctx.consume_collection_elements(self.len())?;
             ctx.check_additional_budget(dst, 4)?;
-            ctx.reserve_bounded(dst, self.wire_size_hint());
+            ctx.reserve_unplanned(dst, || self.wire_size_hint());
             encode_len(self.len(), dst)?;
             for (k, v) in self {
                 let before_len = dst.len();

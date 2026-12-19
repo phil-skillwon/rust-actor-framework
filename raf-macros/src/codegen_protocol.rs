@@ -430,20 +430,6 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
             VariantKind::OneWay { fields } => {
                 if derive_remote && is_raf_binary {
                     match fields {
-                        OneWayFields::Unit => {
-                            payload_plan_arms.push(quote! {
-                                Self::#var_ident => #raf::internal::WireEncodePlan {
-                                    contiguous_hint: ::core::option::Option::Some(0usize),
-                                    align_target: ::core::option::Option::None,
-                                }
-                            });
-                            payload_encode_arms.push(quote! {
-                                Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
-                            });
-                            payload_decode_arms.push(quote! {
-                                #vid_const_ident => ::core::result::Result::Ok(Self::#var_ident)
-                            });
-                        }
                         OneWayFields::SingleTuple(ty) => {
                             payload_plan_arms.push(quote! {
                                 Self::#var_ident(__msg) => #raf::WireEncode::wire_encode_plan(__msg)
@@ -494,7 +480,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                 }
                             });
                         }
-                        OneWayFields::MultiTuple(tys) => {
+                        OneWayFields::MultiTuple(tys) if !tys.is_empty() => {
                             let n_fields = tys.len();
                             let mut binds = Vec::with_capacity(n_fields);
                             let mut hints = Vec::with_capacity(n_fields);
@@ -633,16 +619,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        let __detached = if <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL
-                                            && ctx.can_detach_tail()
-                                        {
-                                            #raf::WireEncode::wire_detached_tail_len(#last_bind)
-                                        } else {
-                                            0usize
-                                        };
-                                        let __hint = (0usize #(.saturating_add(#hints))*)
-                                            .saturating_sub(__detached);
-                                        ctx.reserve_bounded(dst, __hint);
+                                        ctx.reserve_unplanned(dst, || 0usize #(.saturating_add(#hints))*);
                                         #(#encs)*
                                         ctx.check_frame_budget(dst)?;
                                     }
@@ -678,7 +655,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                 }
                             });
                         }
-                        OneWayFields::Named(named_fields) => {
+                        OneWayFields::Named(named_fields) if !named_fields.is_empty() => {
                             let n_fields = named_fields.len();
                             let mut pat_fields = Vec::with_capacity(n_fields);
                             let mut init_fields = Vec::with_capacity(n_fields);
@@ -784,20 +761,6 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             } else {
                                 quote! { 0usize }
                             };
-                            let named_ctx_detach_expr = if let Some(ref lb) = last_bind_opt {
-                                let last_ty = &named_fields.last().expect("Named non-empty").1;
-                                quote! {
-                                    if <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL
-                                        && ctx.can_detach_tail()
-                                    {
-                                        #raf::WireEncode::wire_detached_tail_len(#lb)
-                                    } else {
-                                        0usize
-                                    }
-                                }
-                            } else {
-                                quote! { 0usize }
-                            };
                             payload_plan_arms.push(quote! {
                                 Self::#var_ident { #(#pat_fields),* } => {
                                     let __detached = #named_detach_expr;
@@ -843,10 +806,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                             },
                                         );
                                     } else {
-                                        let __detached = #named_ctx_detach_expr;
-                                        let __hint = (0usize #(.saturating_add(#hints))*)
-                                            .saturating_sub(__detached);
-                                        ctx.reserve_bounded(dst, __hint);
+                                        ctx.reserve_unplanned(dst, || 0usize #(.saturating_add(#hints))*);
                                         #(#encs)*
                                         ctx.check_frame_budget(dst)?;
                                     }
@@ -880,6 +840,25 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         ::core::result::Result::Ok(Self::#var_ident { #(#init_fields),* })
                                     }
                                 }
+                            });
+                        }
+                        empty => {
+                            let value = match empty {
+                                OneWayFields::MultiTuple(_) => quote! { Self::#var_ident() },
+                                OneWayFields::Named(_) => quote! { Self::#var_ident {} },
+                                _ => quote! { Self::#var_ident },
+                            };
+                            payload_plan_arms.push(quote! {
+                                #value => #raf::internal::WireEncodePlan {
+                                    contiguous_hint: ::core::option::Option::Some(0usize),
+                                    align_target: ::core::option::Option::None,
+                                }
+                            });
+                            payload_encode_arms.push(quote! {
+                                #value => ::core::result::Result::Ok(#vid_expr)
+                            });
+                            payload_decode_arms.push(quote! {
+                                #vid_const_ident => ::core::result::Result::Ok(#value)
                             });
                         }
                     }

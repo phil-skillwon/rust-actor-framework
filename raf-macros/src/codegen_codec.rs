@@ -504,42 +504,39 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                     }
                 }
 
-                let (may_detach_tail, detached_tail_len_body, encode_tail_body) =
-                    if let Some((last_fname, last_ty)) = last_detach_info {
-                        (
-                            quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL },
-                            Some(quote! {
-                                if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
-                                    #raf::WireEncode::wire_detached_tail_len(&self.#last_fname)
-                                } else {
-                                    0usize
-                                }
-                            }),
-                            Some(quote! {
-                                if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
-                                    return <Self as #raf::WireEncode>::wire_encode(
-                                        self,
-                                        __raf_dst,
-                                        __raf_ctx,
-                                    );
-                                }
-                                __raf_ctx.enter_nested(|__raf_ctx| {
-                                    let __detached = if __raf_ctx.can_detach_tail() {
-                                        #raf::WireEncode::wire_detached_tail_len(self)
-                                    } else {
-                                        0usize
-                                    };
-                                    let __hint = #raf::WireEncode::wire_size_hint(self)
-                                        .saturating_sub(__detached);
-                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
-                                    #(#enc_tail_stmts)*
-                                    __raf_ctx.check_frame_budget(__raf_dst)
-                                })
-                            }),
-                        )
-                    } else {
-                        (quote! { false }, None, None)
-                    };
+                let (may_detach_tail, detached_tail_len_body, encode_tail_body) = if let Some((
+                    last_fname,
+                    last_ty,
+                )) =
+                    last_detach_info
+                {
+                    (
+                        quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL },
+                        Some(quote! {
+                            if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                #raf::WireEncode::wire_detached_tail_len(&self.#last_fname)
+                            } else {
+                                0usize
+                            }
+                        }),
+                        Some(quote! {
+                            if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                return <Self as #raf::WireEncode>::wire_encode(
+                                    self,
+                                    __raf_dst,
+                                    __raf_ctx,
+                                );
+                            }
+                            __raf_ctx.enter_nested(|__raf_ctx| {
+                                __raf_ctx.reserve_unplanned(__raf_dst, || #raf::WireEncode::wire_size_hint(self));
+                                #(#enc_tail_stmts)*
+                                __raf_ctx.check_frame_budget(__raf_dst)
+                            })
+                        }),
+                    )
+                } else {
+                    (quote! { false }, None, None)
+                };
 
                 let (may_have_bulk_align, bulk_align_hint_body) = if n_fields == 0 {
                     (quote! { false }, None)
@@ -657,8 +654,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             return ::core::result::Result::Ok(());
                         }
                         __raf_ctx.enter_nested(|__raf_ctx| {
-                            let __hint = #raf::WireEncode::wire_size_hint(self);
-                            __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                            __raf_ctx.reserve_unplanned(__raf_dst, || #raf::WireEncode::wire_size_hint(self));
                             #(#enc_stmts)*
                             __raf_ctx.check_frame_budget(__raf_dst)
                         })
@@ -827,42 +823,39 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                     }
                 }
 
-                let (may_detach_tail, detached_tail_len_body, encode_tail_body) =
-                    if let Some((last_idx, last_ty)) = last_detach_info {
-                        (
-                            quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL },
-                            Some(quote! {
-                                if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
-                                    #raf::WireEncode::wire_detached_tail_len(&self.#last_idx)
-                                } else {
-                                    0usize
-                                }
-                            }),
-                            Some(quote! {
-                                if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
-                                    return <Self as #raf::WireEncode>::wire_encode(
-                                        self,
-                                        __raf_dst,
-                                        __raf_ctx,
-                                    );
-                                }
-                                __raf_ctx.enter_nested(|__raf_ctx| {
-                                    let __detached = if __raf_ctx.can_detach_tail() {
-                                        #raf::WireEncode::wire_detached_tail_len(self)
-                                    } else {
-                                        0usize
-                                    };
-                                    let __hint = #raf::WireEncode::wire_size_hint(self)
-                                        .saturating_sub(__detached);
-                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
-                                    #(#enc_tail_stmts)*
-                                    __raf_ctx.check_frame_budget(__raf_dst)
-                                })
-                            }),
-                        )
-                    } else {
-                        (quote! { false }, None, None)
-                    };
+                let (may_detach_tail, detached_tail_len_body, encode_tail_body) = if let Some((
+                    last_idx,
+                    last_ty,
+                )) =
+                    last_detach_info
+                {
+                    (
+                        quote! { <#last_ty as #raf::WireEncode>::MAY_DETACH_TAIL },
+                        Some(quote! {
+                            if <Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                #raf::WireEncode::wire_detached_tail_len(&self.#last_idx)
+                            } else {
+                                0usize
+                            }
+                        }),
+                        Some(quote! {
+                            if !<Self as #raf::WireEncode>::MAY_DETACH_TAIL {
+                                return <Self as #raf::WireEncode>::wire_encode(
+                                    self,
+                                    __raf_dst,
+                                    __raf_ctx,
+                                );
+                            }
+                            __raf_ctx.enter_nested(|__raf_ctx| {
+                                __raf_ctx.reserve_unplanned(__raf_dst, || #raf::WireEncode::wire_size_hint(self));
+                                #(#enc_tail_stmts)*
+                                __raf_ctx.check_frame_budget(__raf_dst)
+                            })
+                        }),
+                    )
+                } else {
+                    (quote! { false }, None, None)
+                };
 
                 let (may_have_bulk_align, bulk_align_hint_body) = if n_fields == 0 {
                     (quote! { false }, None)
@@ -980,8 +973,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             return ::core::result::Result::Ok(());
                         }
                         __raf_ctx.enter_nested(|__raf_ctx| {
-                            let __hint = #raf::WireEncode::wire_size_hint(self);
-                            __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                            __raf_ctx.reserve_unplanned(__raf_dst, || #raf::WireEncode::wire_size_hint(self));
                             #(#enc_stmts)*
                             __raf_ctx.check_frame_budget(__raf_dst)
                         })
@@ -1227,18 +1219,6 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                         } else {
                             detach_len_arms.push(quote! { Self::#v_ident(..) => 0usize });
                         }
-                        let tail_detach_expr = if let Some((ref last_b, _)) = last_bind_ty {
-                            quote! {
-                                if __raf_ctx.can_detach_tail() {
-                                    #raf::WireEncode::wire_detached_tail_len(#last_b)
-                                } else {
-                                    0usize
-                                }
-                            }
-                        } else {
-                            quote! { 0usize }
-                        };
-
                         hint_arms.push(quote! {
                             Self::#v_ident(#(#binds),*) => #tag_bytes #(.saturating_add(#hints))*
                         });
@@ -1270,8 +1250,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                     );
                                 } else {
                                     __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
-                                    let __hint = #tag_bytes #(.saturating_add(#hints))*;
-                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    __raf_ctx.reserve_unplanned(__raf_dst, || #tag_bytes #(.saturating_add(#hints))*);
                                     #put_tag
                                     #(#encs)*
                                     __raf_ctx.check_frame_budget(__raf_dst)?;
@@ -1306,10 +1285,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                     );
                                 } else {
                                     __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
-                                    let __detached = #tail_detach_expr;
-                                    let __hint = (#tag_bytes #(.saturating_add(#hints))*)
-                                        .saturating_sub(__detached);
-                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    __raf_ctx.reserve_unplanned(__raf_dst, || #tag_bytes #(.saturating_add(#hints))*);
                                     #put_tag
                                     #(#encs_tail)*
                                     __raf_ctx.check_frame_budget(__raf_dst)?;
@@ -1436,18 +1412,6 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                         } else {
                             detach_len_arms.push(quote! { Self::#v_ident { .. } => 0usize });
                         }
-                        let tail_detach_expr = if let Some((_, ref last_b, _)) = last_named_ty {
-                            quote! {
-                                if __raf_ctx.can_detach_tail() {
-                                    #raf::WireEncode::wire_detached_tail_len(#last_b)
-                                } else {
-                                    0usize
-                                }
-                            }
-                        } else {
-                            quote! { 0usize }
-                        };
-
                         hint_arms.push(quote! {
                             Self::#v_ident { #(#pat_fields),* } => #tag_bytes #(.saturating_add(#hints))*
                         });
@@ -1479,8 +1443,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                     );
                                 } else {
                                     __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
-                                    let __hint = #tag_bytes #(.saturating_add(#hints))*;
-                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    __raf_ctx.reserve_unplanned(__raf_dst, || #tag_bytes #(.saturating_add(#hints))*);
                                     #put_tag
                                     #(#encs)*
                                     __raf_ctx.check_frame_budget(__raf_dst)?;
@@ -1515,10 +1478,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                                     );
                                 } else {
                                     __raf_ctx.check_additional_budget(__raf_dst, #tag_bytes)?;
-                                    let __detached = #tail_detach_expr;
-                                    let __hint = (#tag_bytes #(.saturating_add(#hints))*)
-                                        .saturating_sub(__detached);
-                                    __raf_ctx.reserve_bounded(__raf_dst, __hint);
+                                    __raf_ctx.reserve_unplanned(__raf_dst, || #tag_bytes #(.saturating_add(#hints))*);
                                     #put_tag
                                     #(#encs_tail)*
                                     __raf_ctx.check_frame_budget(__raf_dst)?;

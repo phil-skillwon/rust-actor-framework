@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::BytesMut;
-use raf::codec::{BincodeCodec, DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+use raf::codec::{DecodeCtx, EncodeCtx, SerdeWincodeCodec, WireDecode, WireEncode};
 use raf::constants::MAX_NESTING_DEPTH;
 use raf::{ActorError, ActorSystem, ActorSystemConfig, ErrorCode};
 
@@ -15,7 +15,7 @@ enum Chain {
 }
 
 #[tokio::test]
-async fn bincode_leaf_depth_matches_the_decoder() {
+async fn wincode_serde_leaf_depth_matches_the_decoder() {
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
     for (mut value, leaf_depth) in [(Chain::End, 1), (Chain::Maybe(None), 2)] {
         for _ in leaf_depth..MAX_NESTING_DEPTH {
@@ -23,33 +23,35 @@ async fn bincode_leaf_depth_matches_the_decoder() {
         }
         let mut buf = BytesMut::new();
         let mut enc = EncodeCtx::new(&sys);
-        BincodeCodec::encode(&value, &mut buf, &mut enc).unwrap();
+        SerdeWincodeCodec::encode(&value, &mut buf, &mut enc).unwrap();
         let decoded: Chain =
-            BincodeCodec::decode(&mut &buf[..], &mut DecodeCtx::new(&sys)).unwrap();
+            SerdeWincodeCodec::decode(&mut &buf[..], &mut DecodeCtx::new(&sys)).unwrap();
         assert_eq!(decoded, value);
         let prefix = buf.clone();
         let too_deep = Chain::Next(Box::new(value));
-        let raw = bincode::serialize(&too_deep).unwrap();
+        // Append one recursive wrapper to the independently checked boundary value.
+        let mut raw = 1u32.to_le_bytes().to_vec();
+        raw.extend_from_slice(&prefix);
         assert_eq!(
-            BincodeCodec::decode::<Chain>(&mut &raw[..], &mut DecodeCtx::new(&sys))
+            SerdeWincodeCodec::decode::<Chain>(&mut &raw[..], &mut DecodeCtx::new(&sys))
                 .unwrap_err()
                 .code,
             ErrorCode::NestingTooDeep
         );
         assert_eq!(
-            BincodeCodec::encode(&too_deep, &mut buf, &mut enc)
+            SerdeWincodeCodec::encode(&too_deep, &mut buf, &mut enc)
                 .unwrap_err()
                 .code,
             ErrorCode::NestingTooDeep
         );
         assert_eq!(buf, prefix);
-        BincodeCodec::encode(&Chain::End, &mut buf, &mut enc).unwrap();
+        SerdeWincodeCodec::encode(&Chain::End, &mut buf, &mut enc).unwrap();
     }
     sys.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn bincode_checks_frame_space_before_growing_the_output() {
+async fn wincode_serde_checks_frame_space_before_growing_the_output() {
     let sys = ActorSystem::new(ActorSystemConfig {
         max_frame_size: 64,
         ..Default::default()
@@ -60,14 +62,14 @@ async fn bincode_checks_frame_space_before_growing_the_output() {
     let original = buf.capacity();
     let mut enc = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&"x".repeat(256 * 1024), &mut buf, &mut enc)
+        SerdeWincodeCodec::encode(&"x".repeat(256 * 1024), &mut buf, &mut enc)
             .unwrap_err()
             .code,
         ErrorCode::FrameTooLarge
     );
     assert_eq!(&buf[..], b"prefix");
     assert_eq!(buf.capacity(), original);
-    BincodeCodec::encode(&"x".repeat(50), &mut buf, &mut enc).unwrap();
+    SerdeWincodeCodec::encode(&"x".repeat(50), &mut buf, &mut enc).unwrap();
     assert_eq!(buf.len(), 64);
     sys.shutdown().await.unwrap();
 }

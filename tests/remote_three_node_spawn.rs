@@ -32,7 +32,12 @@ pub struct DoubleReq(pub i64);
 pub struct GetLogReq;
 
 #[derive(Protocol, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[protocol(name = "raf.test.s25.worker", version = 1, codec = "bincode", remote)]
+#[protocol(
+    name = "raf.test.s25.worker",
+    version = 1,
+    codec = "wincode_serde",
+    remote
+)]
 pub enum WorkerProto {
     Log(LogEvent),
     #[request(reply = i64)]
@@ -60,7 +65,12 @@ pub struct EchoRefReply {
 pub struct BrokerPingReq(pub u32);
 
 #[derive(Protocol, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[protocol(name = "raf.test.s25.broker", version = 1, codec = "bincode", remote)]
+#[protocol(
+    name = "raf.test.s25.broker",
+    version = 1,
+    codec = "wincode_serde",
+    remote
+)]
 pub enum BrokerProto {
     #[request(reply = ActorRef<WorkerProto>)]
     GetWorker(GetWorkerReq),
@@ -91,7 +101,7 @@ pub struct GetActiveCountReq;
 #[protocol(
     name = "raf.test.s26.server_stats",
     version = 1,
-    codec = "bincode",
+    codec = "wincode_serde",
     remote
 )]
 pub enum ServerStatsProto {
@@ -112,7 +122,7 @@ pub struct SpawnedPairReply {
 #[protocol(
     name = "raf.test.s26.spawn_broker",
     version = 1,
-    codec = "bincode",
+    codec = "wincode_serde",
     remote
 )]
 pub enum SpawnBrokerProto {
@@ -1373,7 +1383,7 @@ fn s46_three_node_hostname_connect_advertised_host_and_lazy_dns_direct_connect()
     });
 
     // 2. Node B connects to Node C strictly via hostname (`ConnectConfig::tcp_host` & `RemoteTarget::Host`)
-    //    and publishes BOTH a Bincode broker and a `raf_binary` broker holding C's proxy!
+    //    and publishes BOTH a SerdeWincode broker and a `raf_binary` broker holding C's proxy!
     let ep_b = sys_b.block_on(async {
         let ep = sys_b
             .open(
@@ -1393,7 +1403,7 @@ fn s46_three_node_hostname_connect_advertised_host_and_lazy_dns_direct_connect()
             .expect("Node B remote_lookup via (host, port) RemoteTarget::Host");
         assert_eq!(worker_by_default, worker_by_host_target);
 
-        let bincode_broker = sys_b
+        let wincode_serde_broker = sys_b
             .spawn_ready(BrokerActor {
                 worker_on_c: worker_by_default.clone(),
             })
@@ -1405,7 +1415,7 @@ fn s46_three_node_hostname_connect_advertised_host_and_lazy_dns_direct_connect()
             })
             .await
             .unwrap();
-        sys_b.publish(bincode_broker, ep).await.unwrap();
+        sys_b.publish(wincode_serde_broker, ep).await.unwrap();
         sys_b
             .publish_named("bin_broker", bin_broker, ep)
             .await
@@ -1415,10 +1425,10 @@ fn s46_three_node_hostname_connect_advertised_host_and_lazy_dns_direct_connect()
 
     // 3. Node A connects ONLY to Node B via hostname (`ConnectConfig::tcp_host`),
     //    receives Node C's ActorRef carrying `FLAG_HOST_ADDR ("localhost", port_c)`
-    //    across BOTH `bincode` AND `raf_binary`, lazily resolves `"localhost"` in
+    //    across BOTH `wincode_serde` AND `raf_binary`, lazily resolves `"localhost"` in
     //    the background without blocking B's reader loop, and executes direct RPCs to C!
     sys_a.block_on(async {
-        let bincode_broker = sys_a
+        let wincode_serde_broker = sys_a
             .remote_actor::<BrokerProto>(ConnectConfig::tcp_host("localhost", ep_b.addr.port()))
             .await
             .expect("Node A remote_actor to B via tcp_host(localhost)");
@@ -1428,23 +1438,23 @@ fn s46_three_node_hostname_connect_advertised_host_and_lazy_dns_direct_connect()
             .expect("Node A remote_lookup bin_broker via RemoteTarget::Host");
 
         let ac = sys_a.async_client();
-        let worker_c_via_bincode = ac
+        let worker_c_via_wincode_serde = ac
             .mail(GetWorkerReq)
-            .request(&bincode_broker, Duration::from_secs(5))
+            .request(&wincode_serde_broker, Duration::from_secs(5))
             .await
-            .expect("A gets C's ActorRef via B (Bincode + FLAG_HOST_ADDR)");
+            .expect("A gets C's ActorRef via B (SerdeWincode + FLAG_HOST_ADDR)");
         let worker_c_via_binary = ac
             .mail(BinGetWorkerReq)
             .request(&bin_broker, Duration::from_secs(5))
             .await
             .expect("A gets C's ActorRef via B (raf_binary + FLAG_HOST_ADDR)");
-        assert_eq!(worker_c_via_bincode, worker_c_via_binary);
-        assert_eq!(worker_c_via_bincode.addr().node_id, sys_c.node_id());
+        assert_eq!(worker_c_via_wincode_serde, worker_c_via_binary);
+        assert_eq!(worker_c_via_wincode_serde.addr().node_id, sys_c.node_id());
 
         // Immediately send request while proxy transitions Connecting -> Ready via async DNS!
         assert_eq!(
             ac.mail(DoubleReq(21))
-                .request(&worker_c_via_bincode, Duration::from_secs(5))
+                .request(&worker_c_via_wincode_serde, Duration::from_secs(5))
                 .await
                 .expect("A -> C direct RPC after lazy DNS connect"),
             42

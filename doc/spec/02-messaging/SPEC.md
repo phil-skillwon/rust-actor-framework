@@ -144,7 +144,7 @@ Discarded one-way messages use trace-level dead-letter diagnostics; the core doe
 
 - `name` defaults from the crate/module/type path. Public remote protocols should use an explicit stable name because renaming any default component changes its identity.
 - `version` defaults to `1`.
-- `codec` defaults to `bincode`; `raf_binary` selects the handwritten codec.
+- `codec` defaults to `wincode_serde`. Select `raf_binary` for the handwritten codec or `wincode` for native schemas.
 - `#[variant(id = N)]` pins a stable wire identity. It is unrelated to a request's `MessageId`.
 - Variant IDs are generated deterministically and checked for intra-protocol collisions at compile time.
 - `max_inline_size` adds an enum-size guard. Large cold variants should generally be boxed or shared.

@@ -1,6 +1,6 @@
 //! First-class wire codec pipeline: [`EncodeCtx`], [`DecodeCtx`],
 //! [`WireEncode`], [`WireDecode`], [`RemoteProtocol`], [`RemoteRequestMessage`],
-//! and [`BincodeCodec`].
+//! and [`SerdeWincodeCodec`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -16,11 +16,13 @@ use crate::remote::{AdvertisedEndpoint, EndpointAddr, TransportKind};
 use crate::runtime::ActorSystem;
 
 pub(crate) mod binary;
-pub(crate) mod bincode_adapter;
+mod native_wincode;
+pub(crate) mod serde_wincode;
 pub mod wire_buf;
 
 pub use binary::{WireDecode, WireEncode};
-pub use bincode_adapter::BincodeCodec;
+pub use native_wincode::{WincodeCodec, WincodePayload};
+pub use serde_wincode::SerdeWincodeCodec;
 
 /// High flag bit (`0x80`) in [`WireActorRef`]'s transport byte indicating an
 /// appended UTF-8 DNS hostname + port extension (backward-compatible with
@@ -408,7 +410,7 @@ pub(crate) trait ActorRefWireResolver: Send + Sync + 'static {
 }
 
 /// First-class encoding context passed directly to [`WireEncode`],
-/// [`RemoteProtocol`], and [`BincodeCodec`] (zero-copy `BytesMut` pipeline).
+/// [`RemoteProtocol`], and [`SerdeWincodeCodec`] (zero-copy `BytesMut` pipeline).
 pub struct EncodeCtx<'a> {
     sys: &'a ActorSystem,
     max_frame_bytes: usize,
@@ -773,8 +775,6 @@ pub struct DecodeCtx<'a> {
     remaining_elements: usize,
     remaining_zst_elements: usize,
     remaining_actor_refs: usize,
-    recorded_error: Option<ActorError>,
-    bincode_size_hint_cap: usize,
     backing_bytes: Option<Bytes>,
     resolver: Option<Arc<dyn ActorRefWireResolver>>,
 }
@@ -790,8 +790,6 @@ impl<'a> DecodeCtx<'a> {
             remaining_elements: MAX_COLLECTION_LEN,
             remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE,
             remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE,
-            recorded_error: None,
-            bincode_size_hint_cap: MAX_ZST_ELEMENTS_PER_DECODE,
             backing_bytes: None,
             resolver: None,
         }
@@ -803,25 +801,8 @@ impl<'a> DecodeCtx<'a> {
     }
 
     #[inline]
-    pub(crate) fn remaining_elements(&self) -> usize {
-        self.remaining_elements
-    }
-
-    #[inline]
     pub(crate) fn set_remaining_actor_refs(&mut self, rem: usize) {
         self.remaining_actor_refs = rem;
-    }
-
-    #[inline]
-    pub(crate) fn record_error(&mut self, err: ActorError) {
-        if self.recorded_error.is_none() {
-            self.recorded_error = Some(err);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn take_recorded_error(&mut self) -> Option<ActorError> {
-        self.recorded_error.take()
     }
 
     #[inline]
@@ -1036,33 +1017,6 @@ impl<'a> DecodeCtx<'a> {
         self.remaining_zst_elements
     }
 
-    #[inline]
-    pub(crate) fn set_bincode_size_hint_cap(&mut self, cap: usize) -> usize {
-        std::mem::replace(&mut self.bincode_size_hint_cap, cap)
-    }
-
-    #[inline]
-    pub(crate) const fn bincode_size_hint_cap(&self) -> usize {
-        self.bincode_size_hint_cap
-    }
-
-    /// Consumes `count` elements from the decode-wide collection budget (used
-    /// by bounded `BincodeCodec` deserialization).
-    #[inline]
-    pub(crate) fn consume_collection_budget(&mut self, count: usize) -> Result<(), ActorError> {
-        if count > MAX_COLLECTION_LEN || count > self.remaining_elements {
-            return Err(ActorError::with_message(
-                ErrorCode::CollectionTooLarge,
-                format!(
-                    "collection element budget exceeded (requested={count}, remaining={})",
-                    self.remaining_elements
-                ),
-            ));
-        }
-        self.remaining_elements -= count;
-        Ok(())
-    }
-
     /// Resolves a decoded [`WireActorRef`] into an [`ActorRef<P>`] per SPEC §12.3:
     /// - Validates `wire.protocol_id == P::PROTOCOL_ID` (`ProtocolMismatch` on mismatch).
     /// - For local `ActorAddr.node_id == sys.node_id()`: verifies export generation
@@ -1128,7 +1082,7 @@ impl<'a> DecodeCtx<'a> {
 
 /// Protocol-level static remote wire codec abstraction.
 ///
-/// Shared identically by both `BincodeCodec` (`CodecId::BINCODE`) and handwritten
+/// Shared identically by both `SerdeWincodeCodec` (`CodecId::WINCODE_SERDE`) and handwritten
 /// high-performance binary codecs (`CodecId::RAF_BINARY`) over the same
 /// zero-intermediate-copy `&mut BytesMut` frame pipeline.
 pub trait RemoteProtocol: Protocol {
@@ -1463,7 +1417,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actor_ref_wire_and_bincode_enforce_export_guard_and_dead_local_recovery() {
+    async fn actor_ref_wire_and_wincode_serde_enforce_export_guard_and_dead_local_recovery() {
         #[derive(Debug, serde::Serialize, serde::Deserialize)]
         struct EnvelopeMsg {
             tag: u32,
@@ -1473,10 +1427,10 @@ mod tests {
         let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
         let actor = sys.spawn_ready(SampleActor).await.unwrap();
 
-        // 1. Bare serde serialization outside RAF BincodeCodec MUST fail immediately!
-        assert!(bincode::serialize(&actor).is_err());
+        // 1. Bare serde serialization outside RAF SerdeWincodeCodec MUST fail immediately!
+        assert!(serde_wincode::encode_without_scope(&actor, &sys).is_err());
 
-        // 2. Private unexported ActorRef MUST fail both WireEncode and BincodeCodec with SerializationFailed!
+        // 2. Private unexported ActorRef MUST fail both WireEncode and SerdeWincodeCodec with SerializationFailed!
         let mut buf = BytesMut::new();
         let mut enc_priv = EncodeCtx::new(&sys);
         assert_eq!(
@@ -1484,13 +1438,13 @@ mod tests {
             ErrorCode::SerializationFailed
         );
         assert_eq!(
-            BincodeCodec::encode(&actor, &mut buf, &mut enc_priv)
+            SerdeWincodeCodec::encode(&actor, &mut buf, &mut enc_priv)
                 .unwrap_err()
                 .code,
             ErrorCode::SerializationFailed
         );
 
-        // 3. Exported ActorRef succeeds in BOTH handwritten WireCodec and BincodeCodec!
+        // 3. Exported ActorRef succeeds in BOTH handwritten WireCodec and SerdeWincodeCodec!
         let resolver = MockExportResolver::new();
         let ep = AdvertisedEndpoint::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000));
         resolver.export(WireActorRef {
@@ -1523,27 +1477,28 @@ mod tests {
         assert_eq!(decoded_live, actor);
         anon_mail(SampleProto::Ping(1)).send(&decoded_live).unwrap();
 
-        // 3b. BincodeCodec transparent nested `ActorRef<P>` via RAII thread-local scope!
+        // 3b. SerdeWincodeCodec transparent nested `ActorRef<P>` via RAII thread-local scope!
         let mut bc_buf = BytesMut::new();
         let msg = EnvelopeMsg {
             tag: 99,
             callback: actor.clone(),
         };
-        BincodeCodec::encode(&msg, &mut bc_buf, &mut enc_exp).unwrap();
+        SerdeWincodeCodec::encode(&msg, &mut bc_buf, &mut enc_exp).unwrap();
 
         let mut bc_rd: &[u8] = &bc_buf;
-        let decoded_msg: EnvelopeMsg = BincodeCodec::decode(&mut bc_rd, &mut dec_ok).unwrap();
+        let decoded_msg: EnvelopeMsg = SerdeWincodeCodec::decode(&mut bc_rd, &mut dec_ok).unwrap();
         assert_eq!(decoded_msg.tag, 99);
         assert_eq!(decoded_msg.callback, actor);
         assert!(bc_rd.is_empty());
 
         // Verify RAII guard cleaned up thread-local (bare serialize fails again!)
-        assert!(bincode::serialize(&actor).is_err());
+        assert!(serde_wincode::encode_without_scope(&actor, &sys).is_err());
 
         // 4. Unpublished / dead local ActorRef MUST recover as stopped handle (NOT fail outer msg!)
         resolver.unexport(actor.addr());
         let mut bc_rd2: &[u8] = &bc_buf;
-        let recovered_msg: EnvelopeMsg = BincodeCodec::decode(&mut bc_rd2, &mut dec_ok).unwrap();
+        let recovered_msg: EnvelopeMsg =
+            SerdeWincodeCodec::decode(&mut bc_rd2, &mut dec_ok).unwrap();
         assert_eq!(recovered_msg.tag, 99);
         assert_eq!(recovered_msg.callback.addr(), actor.addr());
         assert_eq!(

@@ -37,8 +37,8 @@ the separate internal archive. Public benchmark changes should include a
 reproducible workload, documented test conditions, and a reviewed summary of
 the results.
 
-## Experimental codecs
+## Codec benchmarks
 
-The repository includes a [standalone wincode comparison](https://github.com/rust-actor-framework/rust-actor-framework/tree/main/experiments/raf-wincode)
-with paired encode, decode, TCP and mutual TLS measurements. It runs separately
-from the release workspace and does not update the CI baseline.
+Run the [codec comparison](codecs.md) to measure integer vectors, paired
+`raf_binary` and wincode operations, heap allocations, TCP, and mutual TLS.
+These measurements leave the CI baseline unchanged.

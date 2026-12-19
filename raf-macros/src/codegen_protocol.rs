@@ -36,7 +36,8 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
     };
 
     let codec_id_expr = match spec.codec {
-        CodecSpec::Bincode => quote! { #raf::CodecId::BINCODE },
+        CodecSpec::Wincode => quote! { #raf::CodecId::WINCODE },
+        CodecSpec::SerdeWincode => quote! { #raf::CodecId::WINCODE_SERDE },
         CodecSpec::RafBinary => quote! { #raf::CodecId::RAF_BINARY },
         CodecSpec::Custom(id) => quote! { #raf::CodecId::new(#id) },
     };
@@ -58,10 +59,11 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
     let mut message_trait_impls = Vec::new();
     let mut remote_request_impls = Vec::new();
     let mut remote_reply_encode_arms = Vec::new();
-    let mut raf_binary_encode_arms = Vec::new();
-    let mut raf_binary_decode_arms = Vec::new();
+    let mut payload_encode_arms = Vec::new();
+    let mut payload_decode_arms = Vec::new();
     // Single dynamic values reserve inside wire_encode. Only multi-field
     // variants need to compute an aggregate hint here.
+    let is_wincode = matches!(spec.codec, CodecSpec::Wincode);
     let is_raf_binary = matches!(spec.codec, CodecSpec::RafBinary);
     let has_remote_bridge = spec.remote_mode != RemoteMode::None;
     let derive_remote = spec.remote_mode == RemoteMode::Auto;
@@ -108,6 +110,35 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
         is_broadcast_match_arms.push(quote! { #pat => #is_bc });
         let is_req = matches!(variant.kind, VariantKind::Request { .. });
         is_request_match_arms.push(quote! { #pat => ::core::option::Option::Some(#is_req) });
+
+        // Native schemas describe a complete variant body. The stable tag
+        // travels in the frame header, just as it does for raf_binary.
+        if derive_remote && is_wincode {
+            if matches!(
+                &variant.kind,
+                VariantKind::Broadcast { inner_ty: None }
+                    | VariantKind::OneWay {
+                        fields: OneWayFields::Unit
+                    }
+            ) {
+                payload_encode_arms.push(quote! {
+                    Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
+                });
+                payload_decode_arms.push(quote! {
+                    #vid_const_ident if src.is_empty() => ::core::result::Result::Ok(Self::#var_ident)
+                });
+            } else {
+                payload_encode_arms.push(quote! {
+                    Self::#var_ident(value) => {
+                        #raf::WincodeCodec::encode(value, dst, ctx)?;
+                        ::core::result::Result::Ok(#vid_expr)
+                    }
+                });
+                payload_decode_arms.push(quote! {
+                    #vid_const_ident => #raf::WincodeCodec::decode(src, ctx).map(Self::#var_ident)
+                });
+            }
+        }
 
         match &variant.kind {
             VariantKind::Request {
@@ -180,10 +211,15 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                 <Self::Reply as #raf::WireDecode>::wire_decode(src, ctx)
                             },
                         )
+                    } else if is_wincode {
+                        (
+                            quote! { #raf::WincodeCodec::encode(reply, dst, ctx) },
+                            quote! { #raf::WincodeCodec::decode(src, ctx) },
+                        )
                     } else {
                         (
-                            quote! { #raf::BincodeCodec::encode(reply, dst, ctx) },
-                            quote! { #raf::BincodeCodec::decode(src, ctx) },
+                            quote! { #raf::SerdeWincodeCodec::encode(reply, dst, ctx) },
+                            quote! { #raf::SerdeWincodeCodec::decode(src, ctx) },
                         )
                     };
 
@@ -224,7 +260,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                     });
 
                     if is_raf_binary {
-                        raf_binary_encode_arms.push(quote! {
+                        payload_encode_arms.push(quote! {
                             Self::#var_ident(__req) => {
                                 if let ::core::option::Option::Some(__fixed) =
                                     <#req_ty as #raf::WireEncode>::FIXED_WIRE_SIZE
@@ -257,7 +293,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                 ::core::result::Result::Ok(#vid_expr)
                             }
                         });
-                        raf_binary_decode_arms.push(quote! {
+                        payload_decode_arms.push(quote! {
                             #vid_const_ident => {
                                 let __req = <#req_ty as #raf::WireDecode>::wire_decode(src, ctx)?;
                                 ::core::result::Result::Ok(Self::#var_ident(__req))
@@ -270,7 +306,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                 if derive_remote && is_raf_binary {
                     match inner_ty {
                         Some(ty) => {
-                            raf_binary_encode_arms.push(quote! {
+                            payload_encode_arms.push(quote! {
                                 Self::#var_ident(__msg) => {
                                     if let ::core::option::Option::Some(__fixed) =
                                         <#ty as #raf::WireEncode>::FIXED_WIRE_SIZE
@@ -303,7 +339,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     ::core::result::Result::Ok(#vid_expr)
                                 }
                             });
-                            raf_binary_decode_arms.push(quote! {
+                            payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
                                     let __msg = <#ty as #raf::WireDecode>::wire_decode(src, ctx)?;
                                     ::core::result::Result::Ok(Self::#var_ident(__msg))
@@ -311,10 +347,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                         }
                         None => {
-                            raf_binary_encode_arms.push(quote! {
+                            payload_encode_arms.push(quote! {
                                 Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
                             });
-                            raf_binary_decode_arms.push(quote! {
+                            payload_decode_arms.push(quote! {
                                 #vid_const_ident => ::core::result::Result::Ok(Self::#var_ident)
                             });
                         }
@@ -352,15 +388,15 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                 if derive_remote && is_raf_binary {
                     match fields {
                         OneWayFields::Unit => {
-                            raf_binary_encode_arms.push(quote! {
+                            payload_encode_arms.push(quote! {
                                 Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
                             });
-                            raf_binary_decode_arms.push(quote! {
+                            payload_decode_arms.push(quote! {
                                 #vid_const_ident => ::core::result::Result::Ok(Self::#var_ident)
                             });
                         }
                         OneWayFields::SingleTuple(ty) => {
-                            raf_binary_encode_arms.push(quote! {
+                            payload_encode_arms.push(quote! {
                                 Self::#var_ident(__msg) => {
                                     if let ::core::option::Option::Some(__fixed) =
                                         <#ty as #raf::WireEncode>::FIXED_WIRE_SIZE
@@ -393,7 +429,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     ::core::result::Result::Ok(#vid_expr)
                                 }
                             });
-                            raf_binary_decode_arms.push(quote! {
+                            payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
                                     let __msg = <#ty as #raf::WireDecode>::wire_decode(src, ctx)?;
                                     ::core::result::Result::Ok(Self::#var_ident(__msg))
@@ -450,7 +486,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     );
                                 });
                             }
-                            raf_binary_encode_arms.push(quote! {
+                            payload_encode_arms.push(quote! {
                                 Self::#var_ident(#(#binds),*) => {
                                     let __fixed_opt: ::core::option::Option<usize> = {
                                         let mut __acc = ::core::option::Option::Some(0usize);
@@ -483,7 +519,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     ::core::result::Result::Ok(#vid_expr)
                                 }
                             });
-                            raf_binary_decode_arms.push(quote! {
+                            payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
                                     let __fixed_opt: ::core::option::Option<usize> = {
                                         let mut __acc = ::core::option::Option::Some(0usize);
@@ -566,7 +602,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     );
                                 });
                             }
-                            raf_binary_encode_arms.push(quote! {
+                            payload_encode_arms.push(quote! {
                                 Self::#var_ident { #(#pat_fields),* } => {
                                     let __fixed_opt: ::core::option::Option<usize> = {
                                         let mut __acc = ::core::option::Option::Some(0usize);
@@ -599,7 +635,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                     ::core::result::Result::Ok(#vid_expr)
                                 }
                             });
-                            raf_binary_decode_arms.push(quote! {
+                            payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
                                     let __fixed_opt: ::core::option::Option<usize> = {
                                         let mut __acc = ::core::option::Option::Some(0usize);
@@ -724,13 +760,13 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
     };
 
     let remote_protocol_impl = if derive_remote {
-        let (encode_variant_body, decode_variant_body) = if is_raf_binary {
-            let enc_body = if raf_binary_encode_arms.is_empty() {
+        let (encode_variant_body, decode_variant_body) = if is_raf_binary || is_wincode {
+            let enc_body = if payload_encode_arms.is_empty() {
                 quote! { match *msg {} }
             } else {
                 quote! {
                     match msg {
-                        #(#raf_binary_encode_arms,)*
+                        #(#payload_encode_arms,)*
                     }
                 }
             };
@@ -739,10 +775,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                 quote! {
                     #(#variant_id_consts)*
                     match variant_id.as_u32() {
-                        #(#raf_binary_decode_arms,)*
+                        #(#payload_decode_arms,)*
                         _ => ::core::result::Result::Err(#raf::ActorError::with_message(
                             #raf::ErrorCode::ProtocolMismatch,
-                            "unknown wire variant id for raf_binary protocol",
+                            "unknown wire variant id or invalid unit payload",
                         )),
                     }
                 },
@@ -750,11 +786,11 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
         } else {
             (
                 quote! {
-                    #raf::BincodeCodec::encode(msg, dst, ctx)?;
+                    #raf::SerdeWincodeCodec::encode(msg, dst, ctx)?;
                     ::core::result::Result::Ok(msg.variant_id())
                 },
                 quote! {
-                    let decoded: Self = #raf::BincodeCodec::decode(src, ctx)?;
+                    let decoded: Self = #raf::SerdeWincodeCodec::decode(src, ctx)?;
                     if decoded.variant_id() != variant_id {
                         return ::core::result::Result::Err(#raf::ActorError::with_message(
                             #raf::ErrorCode::ProtocolMismatch,

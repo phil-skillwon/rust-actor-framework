@@ -98,7 +98,8 @@ Remote operations require the relevant features, a reachable route, compatible a
 |---|---|---|
 | `WireEncode` / `WireDecode` | `remote` | Handwritten binary value encoding and decoding |
 | `EncodeCtx` / `DecodeCtx` | `remote` | Frame, depth, collection, actor-reference, and allocation budgets |
-| `BincodeCodec` | `remote` | Serde/Bincode integration |
+| `WincodeCodec` / `WincodePayload` | `remote` | Checked native wincode schemas |
+| `SerdeWincodeCodec` | `remote` | Serde traversal using wincode primitives |
 | `RemoteProtocol` / `RemoteRequestMessage` | `remote` | Protocol variant and typed reply codec integration |
 | `TcpClient` / `TcpServer` | `io` | TCP/TLS client and server brokers |
 | `TcpWriterHandle` / `ReadControlHandle` | `io` | Bounded writes, half-close, and read credit control |

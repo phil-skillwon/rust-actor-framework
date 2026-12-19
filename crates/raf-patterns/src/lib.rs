@@ -1077,7 +1077,7 @@ impl<Job: Send + 'static, Res: Send + 'static> Protocol for CoordinatorProto<Job
     const WIRE_NAME: &'static str = "raf.patterns.work_pulling";
     const PROTOCOL_ID: ProtocolId = raf::stable_protocol_id(Self::WIRE_NAME);
     const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
-    const CODEC_ID: CodecId = CodecId::BINCODE;
+    const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
 
     type BlockingMessage = ();
 

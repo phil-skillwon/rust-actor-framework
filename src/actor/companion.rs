@@ -704,7 +704,7 @@ mod tests {
             const WIRE_NAME: &'static str = "raf.test.m2.invalid_ring_companion";
             const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
             const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
-            const CODEC_ID: CodecId = CodecId::BINCODE;
+            const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
             const MAILBOX_POLICY: MailboxPolicy = MailboxPolicy::BoundedRing(0);
             type BlockingMessage = Self;
             fn into_blocking_message(

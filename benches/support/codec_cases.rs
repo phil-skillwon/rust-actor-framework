@@ -1,12 +1,10 @@
 //! Shared, finite message schemas used by both codecs and the integration tests.
 
-use std::any::Any;
 use std::net::{Ipv4Addr, SocketAddr};
 
-use bytes::{Bytes, BytesMut};
-use raf::codec::wire_buf::{get_u8, get_u32_le, get_u64_le, take_slice};
+use bytes::Bytes;
+use raf::codec::wire_buf::{get_u8, get_u32_le, take_slice};
 use raf::prelude::*;
-use raf_wincode::{WincodeCodec, WincodePayload};
 use wincode::{SchemaRead, SchemaWrite};
 
 macro_rules! owned_view {
@@ -92,16 +90,6 @@ impl Book {
     }
 }
 
-// The default wincode schema uses little-endian u64 counts. Prove the full
-// fixed-width range is present before the schema decoder can allocate.
-fn collection(src: &mut &[u8], width: usize, ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
-    let count = usize::try_from(get_u64_le(src)?)
-        .map_err(|_| ActorError::new(ErrorCode::CollectionTooLarge))?;
-    ctx.check_collection_len(count, src.len(), width)?;
-    take_slice(src, count * width)?;
-    Ok(())
-}
-
 impl WincodePayload for Book {
     owned_view!();
     const DEPTH: u8 = 3; // Book / Header / Side or Book / Vec / Level
@@ -124,10 +112,10 @@ impl WincodePayload for Book {
         }
         match get_u8(&mut src)? {
             0 => {}
-            1 => collection(&mut src, 1, ctx)?,
+            1 => WincodeCodec::check_collection(&mut src, 1, ctx)?,
             _ => return Err(ActorError::new(ErrorCode::SerializationFailed)),
         }
-        collection(&mut src, 8 + 8 + 4, ctx)
+        WincodeCodec::check_collection(&mut src, 8 + 8 + 4, ctx)
     }
 }
 
@@ -149,7 +137,7 @@ macro_rules! bulk {
 
             fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
                 take_slice(&mut src, 8)?;
-                collection(&mut src, $width, ctx)
+                WincodeCodec::check_collection(&mut src, $width, ctx)
             }
         }
     };
@@ -177,7 +165,6 @@ macro_rules! borrowed_view {
 bulk!(BorrowedBlob, Bytes, 1, borrowed_view);
 
 // Keep request IDs, types, replies and handler bodies identical across peers.
-// 0x5743 is a local experiment ID, with no reservation in RAF's CodecId.
 macro_rules! echo_protocols {
     ($($id:literal => $name:ident, $handler:ident);+ $(;)?) => {
         #[derive(Protocol, Debug, PartialEq)]
@@ -187,52 +174,10 @@ macro_rules! echo_protocols {
         }
 
         #[derive(Protocol, Debug, PartialEq)]
-        #[protocol(name = "bench.wire.wincode", codec = 22339, remote = "manual")]
+        #[protocol(name = "bench.wire.wincode", codec = "wincode", remote)]
         pub enum Candidate {
             $(#[variant(id = $id)] #[request(reply = $name)] $name($name),)+
         }
-
-        impl RemoteProtocol for Candidate {
-            fn encode_variant(msg: &Self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>)
-                -> Result<VariantId, ActorError>
-            {
-                match msg {
-                    $(Self::$name(value) => WincodeCodec::encode(value, dst, ctx)?,)+
-                }
-                Ok(msg.variant_id())
-            }
-
-            fn decode_variant(id: VariantId, src: &mut &[u8], ctx: &mut DecodeCtx<'_>)
-                -> Result<Self, ActorError>
-            {
-                match id.as_u32() {
-                    $($id => WincodeCodec::decode(src, ctx).map(Self::$name),)+
-                    _ => Err(ActorError::new(ErrorCode::ProtocolMismatch)),
-                }
-            }
-
-            fn encode_reply_for_variant(id: VariantId, value: &dyn Any, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>)
-                -> Result<(), ActorError>
-            {
-                match id.as_u32() {
-                    $($id => WincodeCodec::encode(
-                        value.downcast_ref::<$name>().ok_or_else(|| ActorError::new(ErrorCode::ProtocolMismatch))?, dst, ctx),)+
-                    _ => Err(ActorError::new(ErrorCode::ProtocolMismatch)),
-                }
-            }
-        }
-
-        $(
-            impl RemoteRequestMessage<Candidate> for $name {
-                fn encode_reply(value: &Self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-                    WincodeCodec::encode(value, dst, ctx)
-                }
-
-                fn decode_reply(src: &mut &[u8], ctx: &mut DecodeCtx<'_>) -> Result<Self, ActorError> {
-                    WincodeCodec::decode(src, ctx)
-                }
-            }
-        )+
 
         struct BinaryEcho;
         impl Actor for BinaryEcho { type Protocol = Binary; }

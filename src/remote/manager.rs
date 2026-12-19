@@ -4328,7 +4328,7 @@ mod tests {
         const WIRE_NAME: &'static str = "WatchProto";
         const PROTOCOL_ID: ProtocolId = ProtocolId::new(0x5210_0001);
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1);
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
         type BlockingMessage = ();
 
         fn into_blocking_message(_payload: Payload<Self>, _reply: Option<RawReplyRoute>) {}

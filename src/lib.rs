@@ -81,7 +81,7 @@
 //! - `macros` *(default)*: `#[derive(Protocol)]` (and `#[derive(WireCodec)]` with `remote`)
 //!   with sync, async, and per-variant `#[variant(async)]` mixed dispatch.
 //! - `io`: Optional 100% Safe Rust high-performance TCP/UDP IO Broker (`raf::io::{TcpServer, TcpClient, UdpEndpoint}`) with `ReadPolicy`, `ReadControlHandle`, bounded lock-free writes, and optional TLS.
-//! - `remote`: BASP-inspired TCP remoting, `WireCodec` (`raf_binary`) + `BincodeCodec`,
+//! - `remote`: BASP-inspired TCP remoting, `WireCodec` (`raf_binary`) + `SerdeWincodeCodec`,
 //!   async DNS / RFC 8305 Happy-Eyeballs, third-node lazy connect, and A+ `remote_spawn`.
 //! - `tls` / `tls-native-roots`: TLS/mTLS transport with DNS SNI & IP SAN verification,
 //!   ALPN `"raf/1"`, `from_rustls` escape hatches, and OS trust-store integration.
@@ -184,8 +184,8 @@ pub use blocking::{
 };
 #[cfg(feature = "remote")]
 pub use codec::{
-    BincodeCodec, DecodeCtx, EncodeCtx, RemoteProtocol, RemoteRequestMessage, WireDecode,
-    WireEncode,
+    DecodeCtx, EncodeCtx, RemoteProtocol, RemoteRequestMessage, SerdeWincodeCodec, WincodeCodec,
+    WincodePayload, WireDecode, WireEncode,
 };
 pub use config::{ActorSystemConfig, BlockingOptions, MailboxPolicy, SpawnOptions};
 #[cfg(feature = "remote")]

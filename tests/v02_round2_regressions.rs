@@ -707,8 +707,8 @@ mod remote_and_codec_r2 {
     use bytes::{Bytes, BytesMut};
     use raf::codec::{DecodeCtx, EncodeCtx, wire_buf};
     use raf::{
-        BincodeCodec, ConnectConfig, DeterministicIdentityGenerator, FactoryOptions, ListenConfig,
-        NodeId, RequestError, WireCodec, WireDecode, WireEncode,
+        ConnectConfig, DeterministicIdentityGenerator, FactoryOptions, ListenConfig, NodeId,
+        RequestError, SerdeWincodeCodec, WireCodec, WireDecode, WireEncode,
     };
     use serde::{Deserialize, Serialize};
 
@@ -785,8 +785,12 @@ mod remote_and_codec_r2 {
     struct TaggedBatchMsg(Vec<TaggedEnvelope<TagMarker>>);
 
     #[derive(Protocol, Clone, Debug, Serialize, Deserialize)]
-    #[protocol(name = "raf.test.r2.tagged_bincode", remote, codec = "bincode")]
-    enum TaggedBincodeProto {
+    #[protocol(
+        name = "raf.test.r2.tagged_wincode_serde",
+        remote,
+        codec = "wincode_serde"
+    )]
+    enum TaggedSerdeWincodeProto {
         Batch(TaggedBatchMsg),
     }
 
@@ -795,7 +799,7 @@ mod remote_and_codec_r2 {
         let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
 
         // 1. 5,000 non-ZST structs containing `PhantomData<T>` must decode cleanly
-        //    in BOTH `raf_binary` AND `BincodeCodec` (`R2-BUG-08`).
+        //    in BOTH `raf_binary` AND `SerdeWincodeCodec` (`R2-BUG-08`).
         let items: Vec<TaggedEnvelope<TagMarker>> = (0..5_000u64)
             .map(|id| TaggedEnvelope {
                 id,
@@ -817,16 +821,16 @@ mod remote_and_codec_r2 {
             assert_eq!(dec[4999].id, 4999);
         }
 
-        // BincodeCodec roundtrip
+        // SerdeWincodeCodec roundtrip
         let mut bbuf = BytesMut::new();
         {
             let mut ectx = EncodeCtx::new(&sys);
-            BincodeCodec::encode(&TaggedBatchMsg(items), &mut bbuf, &mut ectx).unwrap();
+            SerdeWincodeCodec::encode(&TaggedBatchMsg(items), &mut bbuf, &mut ectx).unwrap();
         }
         {
             let mut rd = &bbuf[..];
             let mut dctx = DecodeCtx::new(&sys);
-            let dec: TaggedBatchMsg = BincodeCodec::decode(&mut rd, &mut dctx).unwrap();
+            let dec: TaggedBatchMsg = SerdeWincodeCodec::decode(&mut rd, &mut dctx).unwrap();
             assert_eq!(dec.0.len(), 5_000);
             assert_eq!(dec.0[4999].id, 4999);
         }
@@ -848,13 +852,13 @@ mod remote_and_codec_r2 {
             let err = Vec::<[[EmptyBraced; 32]; 32]>::wire_decode(&mut rd, &mut dctx).unwrap_err();
             assert_eq!(err.code, ErrorCode::CollectionTooLarge);
         }
-        //    (c) `Vec<[[EmptyBraced; 32]; 32]>` in BincodeCodec (len=10)
+        //    (c) `Vec<[[EmptyBraced; 32]; 32]>` in SerdeWincodeCodec (len=10)
         {
             let mut forged = BytesMut::new();
             wire_buf::put_u64_le(&mut forged, 10);
             let mut rd = &forged[..];
             let mut dctx = DecodeCtx::new(&sys);
-            let err = BincodeCodec::decode::<Vec<[[EmptyBraced; 32]; 32]>>(&mut rd, &mut dctx)
+            let err = SerdeWincodeCodec::decode::<Vec<[[EmptyBraced; 32]; 32]>>(&mut rd, &mut dctx)
                 .unwrap_err();
             assert_eq!(err.code, ErrorCode::CollectionTooLarge);
         }
@@ -889,7 +893,7 @@ mod remote_and_codec_r2 {
             let mut dctx = DecodeCtx::new(&sys);
             assert_eq!(MutA::wire_decode(&mut rd, &mut dctx).unwrap(), nested);
         }
-        let tree: RouteTree<TaggedBincodeProto> =
+        let tree: RouteTree<TaggedSerdeWincodeProto> =
             RouteTree::Branch(vec![RouteTree::Empty, RouteTree::Branch(vec![])]);
         let mut tbuf = BytesMut::new();
         {
@@ -899,7 +903,8 @@ mod remote_and_codec_r2 {
         {
             let mut rd = &tbuf[..];
             let mut dctx = DecodeCtx::new(&sys);
-            let dec = RouteTree::<TaggedBincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap();
+            let dec =
+                RouteTree::<TaggedSerdeWincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap();
             assert!(matches!(dec, RouteTree::Branch(v) if v.len() == 2));
         }
 
@@ -908,7 +913,7 @@ mod remote_and_codec_r2 {
             let mut out = BytesMut::new();
             wire_buf::put_u64_le(&mut out, 0x1111_2222); // node_id
             wire_buf::put_u64_le(&mut out, 0x3333_4444); // actor_id
-            wire_buf::put_u64_le(&mut out, TaggedBincodeProto::PROTOCOL_ID.as_u64());
+            wire_buf::put_u64_le(&mut out, TaggedSerdeWincodeProto::PROTOCOL_ID.as_u64());
             wire_buf::put_u32_le(&mut out, 1); // export_gen
             if let Some(h) = host {
                 wire_buf::put_u8(&mut out, 0x80u8); // HAS_HOST | TCP
@@ -933,7 +938,8 @@ mod remote_and_codec_r2 {
             let raw = make_wire_actor_ref_v6(mapped, None);
             let mut rd = &raw[..];
             let mut dctx = DecodeCtx::new(&sys);
-            let err = ActorRef::<TaggedBincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap_err();
+            let err =
+                ActorRef::<TaggedSerdeWincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap_err();
             assert_eq!(
                 err.code,
                 ErrorCode::SerializationFailed,
@@ -945,7 +951,8 @@ mod remote_and_codec_r2 {
             let raw = make_wire_actor_ref_v6(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), Some(bad_host));
             let mut rd = &raw[..];
             let mut dctx = DecodeCtx::new(&sys);
-            let err = ActorRef::<TaggedBincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap_err();
+            let err =
+                ActorRef::<TaggedSerdeWincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap_err();
             assert_eq!(
                 err.code,
                 ErrorCode::SerializationFailed,
@@ -1725,7 +1732,7 @@ mod remote_and_codec_r2 {
         let mut raw = BytesMut::new();
         wire_buf::put_u64_le(&mut raw, 0x9999_0001);
         wire_buf::put_u64_le(&mut raw, 0x9999_0002);
-        wire_buf::put_u64_le(&mut raw, TaggedBincodeProto::PROTOCOL_ID.as_u64());
+        wire_buf::put_u64_le(&mut raw, TaggedSerdeWincodeProto::PROTOCOL_ID.as_u64());
         wire_buf::put_u32_le(&mut raw, 1);
         wire_buf::put_u8(&mut raw, 0u8);
         wire_buf::put_u8(&mut raw, 4u8);
@@ -1735,7 +1742,7 @@ mod remote_and_codec_r2 {
         let mut rd = &raw[..];
         let mut dctx = DecodeCtx::new(&sys);
         let connecting_ref =
-            ActorRef::<TaggedBincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap();
+            ActorRef::<TaggedSerdeWincodeProto>::wire_decode(&mut rd, &mut dctx).unwrap();
 
         // Send a huge payload that fails encoding (> 4 KiB max_frame_size);
         // must not leak Connecting quota slots!

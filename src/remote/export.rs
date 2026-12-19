@@ -1510,7 +1510,7 @@ mod tests {
         }
     }
 
-    // Same ProtocolId & Version, DIFFERENT CodecId (BINCODE vs RAF_BINARY)!
+    // Same ProtocolId & Version, DIFFERENT CodecId (WINCODE_SERDE vs RAF_BINARY)!
     #[derive(Clone, Debug)]
     enum CalcWrongCodec {
         Ping,
@@ -1520,7 +1520,7 @@ mod tests {
         const WIRE_NAME: &'static str = "raf.test.s22.calc";
         const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1);
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
         type BlockingMessage = Self;
         fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
             match payload {

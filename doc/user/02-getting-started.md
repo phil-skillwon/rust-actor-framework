@@ -35,7 +35,7 @@ raf = { package = "rust-actor-framework", version = "0.3", features = ["test-uti
 |---|---|---|
 | `macros` | **Yes** | `#[derive(Protocol)]`; combining it with `remote` also exports `#[derive(WireCodec)]`. |
 | `io` | No | Safe, non-blocking TCP/UDP brokers through `raf::io::{TcpServer, TcpClient, UdpEndpoint}`. |
-| `remote` | No | Distributed calls, `WireCodec`, `BincodeCodec`, asynchronous DNS, lazy third-party connections, remote spawning, multi-hop routing, and version negotiation. |
+| `remote` | No | Distributed calls, `WireCodec`, `WincodeCodec` and `SerdeWincodeCodec`, asynchronous DNS, lazy third-party connections, remote spawning, multi-hop routing, and version negotiation. |
 | `tls` | No | Implies `remote`; enables `tokio-rustls` TLS/mTLS, DNS SNI and IP SAN verification, and ALPN `"raf/1"`. |
 | `tls-native-roots` | No | Implies `tls`; enables `TlsCaBundle::from_native_roots()` for operating-system root certificates. |
 | `metrics` | No | Instrumentation through `metrics = "0.24"`; disabled instrumentation compiles away. |

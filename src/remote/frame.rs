@@ -1982,7 +1982,7 @@ mod tests {
                 export_gen: ExportGeneration::new(3),
                 protocol_id: ProtocolId::new(0x1111_2222),
                 protocol_version: ProtocolVersion::V1,
-                codec_id: CodecId::BINCODE,
+                codec_id: CodecId::WINCODE_SERDE,
                 variant_id: VariantId::new(7),
                 priority: Priority::High,
                 broadcaster: Some(ActorAddr::new(NodeId(100), ActorId(99))),

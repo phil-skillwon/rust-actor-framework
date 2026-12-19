@@ -11,7 +11,7 @@ RAF is inspired by the C++ Actor Framework and by patterns in the Rust asynchron
 - [Tokio](https://tokio.rs/)
 - [Rustls](https://github.com/rustls/rustls)
 - [Serde](https://serde.rs/)
-- [Bincode 1.x](https://github.com/bincode-org/bincode)
+- [wincode](https://docs.rs/wincode/0.6.3/wincode/)
 - [Bytes](https://docs.rs/bytes/)
 - [Metrics](https://docs.rs/metrics/)
 - [Loom](https://github.com/tokio-rs/loom)

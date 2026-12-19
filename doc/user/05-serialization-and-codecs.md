@@ -2,22 +2,41 @@
 
 [← Previous: 04. Messaging and requests](04-messaging-and-requests.md) · [Documentation index](README.md) · [Next: 06. Distributed clusters, I/O brokers, and TLS security →](06-distributed-and-tls.md)
 
-With `feature = "remote"`, RAF provides two statically integrated codec paths: the handwritten **`raf_binary`** format through `#[derive(WireCodec)]`, and **`BincodeCodec`** for compatibility with the Serde ecosystem. Both share untrusted-input validation and cross-node `ActorRef<P>` resolution.
+## 1. Selecting a remote codec
 
-## 1. Choosing `raf_binary` or `BincodeCodec`
+Enable `remote` and `macros` to generate the protocol bridge. Both peers must agree on the numeric codec ID. All three paths write into RAF frames using `EncodeCtx` and read through `DecodeCtx`.
 
-A protocol marked `remote` selects its wire format through `codec = "..."`. The resulting `CodecId` is carried in the frame metadata and checked by the receiver, preventing accidental codec mismatches.
+| Protocol setting | ID | Payload contract | Use case |
+|---|---:|---|---|
+| `codec = "raf_binary"` | 2 | `WireEncode` and `WireDecode`, usually via `#[derive(WireCodec)]` | Recommended for new protocols, shared `Bytes` and actor handles |
+| `codec = "wincode"` | 4 | `WincodePayload` with a native wincode schema and explicit validation | Reviewed, finite payloads and bulk numeric collections |
+| `codec = "wincode_serde"` (default) | 5 | `serde::Serialize` and `serde::Deserialize` | Serde message types, embedded actor handles and default spawn arguments |
 
-| Dimension | `codec = "raf_binary"` | `codec = "bincode"` |
-|---|---|---|
-| **Message derives** | `#[derive(WireCodec)]` for named, tuple, and unit structs and supported enums | `#[derive(serde::Serialize, serde::Deserialize)]` |
-| **Encoding pipeline** | Direct encoding into the connection's `&mut BytesMut`, with fixed-layout fast paths and zero-copy `Bytes` slicing | Serde/Bincode integration with RAF's context and resource limits |
-| **`ActorRef<P>` propagation** | Native `&mut EncodeCtx` / `&mut DecodeCtx` propagation without thread-local lookup | Safe RAII thread-local scope bridging to the same export and proxy resolution rules |
-| **Best suited for** | Latency-sensitive RPC, high-frequency messages, and large binary `Bytes` payloads | Existing Serde DTOs and fast application integration |
+### Upgrading from 0.3.0
 
-Enabling `remote` pulls in Bincode 1.x for the Serde bridge, even if your protocols use `raf_binary`. [RustSec RUSTSEC-2025-0141](https://rustsec.org/advisories/RUSTSEC-2025-0141.html) reports that Bincode is unmaintained. RAF retains its little-endian, fixed-width integer encoding for existing peers. Prefer `raf_binary` for new protocols and coordinate codec changes across peers.
+The original Serde codec (ID 1) and its macro selector have been removed. For Serde-derived messages, omit the selector or use `codec = "wincode_serde"`. Rebuild both endpoints and coordinate the switch, including any factories using the default `SpawnArgs` codec. Peers expecting ID 1 reject the new IDs. Changing `min_compatible_version` cannot bridge a codec mismatch. Existing `raf_binary` messages keep ID 2 and their original bytes. Check any application-defined codec IDs against the new reservations.
 
-The repository's benchmark drivers include small messages, nested values, large collections, and real TCP/TLS paths. Performance depends on the message layout and workload; use the current benchmark results rather than assuming a fixed speedup for every type.
+### Native wincode
+
+`WincodeCodec` writes the payload schema directly. RAF carries the variant ID in the frame header. Use unit variants or variants with one payload. Wrap named or multiple fields in a payload struct. For example, this protocol uses the built-in vector and scalar implementations.
+
+```rust
+use raf::prelude::*;
+
+#[derive(Protocol)]
+#[protocol(name = "example.stats", codec = "wincode", remote)]
+enum Stats {
+    #[request(reply = u64)]
+    Sum(Vec<u32>),
+    Flush,
+}
+```
+
+For a custom schema, use wincode 0.6.3 with its `derive` feature. Implement `WincodePayload` with a matching input `View` and output schema. Check the maximum nesting depth, every length prefix, cumulative element quotas and available wire bytes **before** allocation. `WincodeCodec::check_collection` handles a default-format count and fixed-width elements. The default wincode configuration also limits individual preallocations to 4 MiB. See the [tested schemas](../../benches/support/codec_cases.rs) for nested structures and a borrowed `Bytes` view that preserves RAF's frame retention limits.
+
+Native schemas require application review. Use `raf_binary` or `wincode_serde` for recursive data, collections of zero-width elements and embedded `ActorRef<P>`. The Serde bridge encodes the complete enum, checks its tag against the RAF header and manages resource limits during traversal. Its layout can differ from a native schema even for the same Rust type.
+
+See the [public comparison benchmarks](../../performance/codecs.md) for measurement commands and limitations.
 
 ### `raf_binary` with Zero-Copy `Bytes`
 
@@ -108,7 +127,7 @@ To integrate Protobuf (`prost`), MessagePack, JSON, or another application forma
 
 ## 4. Cross-Node `ActorRef<P>` Serialization
 
-With remote codec support, `ActorRef<P>` can be carried in request parameters, one-way messages, and replies just like other supported values.
+With `raf_binary` or `wincode_serde`, `ActorRef<P>` can be carried in request parameters, one-way messages, and replies just like other supported values.
 
 Encoding a local actor reference enforces these rules:
 

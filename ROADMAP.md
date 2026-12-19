@@ -78,7 +78,7 @@ Stage 1 delivered the initial end-to-end actor framework.
 - Cross-node actor references and non-blocking third-party connection
   establishment.
 - Typed remote actor factories and remote spawning with bounded recovery state.
-- Bincode interoperability and RAF's handwritten binary codec pipeline.
+- Serde interoperability and RAF's handwritten binary codec pipeline.
 - Frame validation, heartbeat handling, connection deduplication, and peer
   failure notifications.
 

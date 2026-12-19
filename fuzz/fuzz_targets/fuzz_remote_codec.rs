@@ -1,6 +1,6 @@
 #![no_main]
 
-//! Fuzz target exercising BOTH `BincodeCodec` and handwritten binary
+//! Fuzz target exercising BOTH `SerdeWincodeCodec` and handwritten binary
 //! `WireDecode` / `#[derive(WireCodec)]` / `#[protocol(codec = "raf_binary", remote)]`
 //! against arbitrary untrusted wire payloads.
 //!
@@ -16,8 +16,8 @@ use std::sync::OnceLock;
 use libfuzzer_sys::fuzz_target;
 use raf::codec::{DecodeCtx, RemoteProtocol};
 use raf::{
-    ActorAddr, ActorError, ActorSystem, ActorSystemConfig, AdvertisedEndpoint, BincodeCodec,
-    ExitReason, Protocol, RequestError, VariantId, WireCodec, WireDecode,
+    ActorAddr, ActorError, ActorSystem, ActorSystemConfig, AdvertisedEndpoint, ExitReason,
+    Protocol, RequestError, SerdeWincodeCodec, VariantId, WireCodec, WireDecode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = Vec::<()>::wire_decode(&mut s_zst, &mut ctx_zst);
         let mut s_bc_zst = data;
         let mut ctx_bc_zst = DecodeCtx::new(sys);
-        let _ = BincodeCodec::decode::<Vec<()>>(&mut s_bc_zst, &mut ctx_bc_zst);
+        let _ = SerdeWincodeCodec::decode::<Vec<()>>(&mut s_bc_zst, &mut ctx_bc_zst);
     }
 
     // 2. Derived `raf_binary` RemoteProtocol variant decoding
@@ -144,15 +144,21 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. BincodeCodec decoding with identical untrusted payload
+    // Native schemas validate lengths against both the input and the cumulative quota.
+    {
+        let _ = raf::WincodeCodec::decode::<Vec<u32>>(&mut &data[..], &mut DecodeCtx::new(sys));
+        let _ = raf::WincodeCodec::decode::<bytes::Bytes>(&mut &data[..], &mut DecodeCtx::new(sys));
+    }
+
+    // 3. SerdeWincodeCodec decoding with identical untrusted payload
     {
         let mut s = data;
         let mut ctx = DecodeCtx::new(sys);
-        let _ = BincodeCodec::decode::<FuzzPayload>(&mut s, &mut ctx);
+        let _ = SerdeWincodeCodec::decode::<FuzzPayload>(&mut s, &mut ctx);
     }
     {
         let mut s = data;
         let mut ctx = DecodeCtx::new(sys);
-        let _ = BincodeCodec::decode::<FuzzTree>(&mut s, &mut ctx);
+        let _ = SerdeWincodeCodec::decode::<FuzzTree>(&mut s, &mut ctx);
     }
 });

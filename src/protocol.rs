@@ -502,7 +502,7 @@ pub trait BroadcastPayload<P: Protocol>: Send + Sync + 'static {
 ///
 /// When the `remote` feature is enabled, default implementations of
 /// `encode_spawn_args` and `decode_spawn_args` bridge through
-/// [`crate::codec::BincodeCodec`] (respecting `EncodeCtx`/`DecodeCtx` including
+/// [`crate::codec::SerdeWincodeCodec`] (respecting `EncodeCtx`/`DecodeCtx` including
 /// cross-node `ActorRef<P>` propagation and private actor isolation) and may be
 /// overridden for custom codecs (e.g., `CodecId::RAF_BINARY`).
 ///
@@ -521,8 +521,8 @@ pub trait SpawnArgs:
     /// Lowest peer argument schema version still accepted by this factory
     /// (defaults to `Self::ARGS_PROTOCOL_VERSION` for strict exact match, `S60`).
     const ARGS_MIN_COMPATIBLE_VERSION: ProtocolVersion = Self::ARGS_PROTOCOL_VERSION;
-    /// Wire codec identifier (defaults to `CodecId::BINCODE`).
-    const ARGS_CODEC_ID: CodecId = CodecId::BINCODE;
+    /// Wire codec identifier (defaults to `CodecId::WINCODE_SERDE`).
+    const ARGS_CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
 
     /// Encodes `self` into `dst` using the active [`crate::codec::EncodeCtx`].
     fn encode_spawn_args(
@@ -530,7 +530,7 @@ pub trait SpawnArgs:
         dst: &mut bytes::BytesMut,
         ctx: &mut crate::codec::EncodeCtx<'_>,
     ) -> Result<(), crate::error::ActorError> {
-        crate::codec::BincodeCodec::encode(self, dst, ctx)
+        crate::codec::SerdeWincodeCodec::encode(self, dst, ctx)
     }
 
     /// Decodes `Self` from `src` using the active [`crate::codec::DecodeCtx`].
@@ -538,7 +538,7 @@ pub trait SpawnArgs:
         src: &mut &[u8],
         ctx: &mut crate::codec::DecodeCtx<'_>,
     ) -> Result<Self, crate::error::ActorError> {
-        crate::codec::BincodeCodec::decode(src, ctx)
+        crate::codec::SerdeWincodeCodec::decode(src, ctx)
     }
 }
 
@@ -559,8 +559,8 @@ pub trait SpawnArgs: Send + Sized + 'static {
     const ARGS_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
     /// Lowest peer argument schema version still accepted by this factory.
     const ARGS_MIN_COMPATIBLE_VERSION: ProtocolVersion = Self::ARGS_PROTOCOL_VERSION;
-    /// Wire codec identifier (defaults to `CodecId::BINCODE`).
-    const ARGS_CODEC_ID: CodecId = CodecId::BINCODE;
+    /// Wire codec identifier (defaults to `CodecId::WINCODE_SERDE`).
+    const ARGS_CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
 }
 
 impl SpawnArgs for () {
@@ -685,7 +685,7 @@ mod tests {
         const WIRE_NAME: &'static str = "raf.test.manual_proto";
         const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
 
         type BlockingMessage = ManualProtoBlocking;
 

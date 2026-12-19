@@ -1019,9 +1019,9 @@ impl HygieneProtoHandler for HygieneActor {
 
 #[cfg(feature = "remote")]
 #[tokio::test]
-async fn macro_hygiene_and_empty_raf_binary_and_bincode_dos_limits() {
+async fn macro_hygiene_and_empty_raf_binary_and_wincode_serde_dos_limits() {
     use bytes::BytesMut;
-    use raf::{BincodeCodec, DecodeCtx, EncodeCtx, RemoteProtocol, WireDecode, WireEncode};
+    use raf::{DecodeCtx, EncodeCtx, RemoteProtocol, SerdeWincodeCodec, WireDecode, WireEncode};
 
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
 
@@ -1085,15 +1085,15 @@ async fn macro_hygiene_and_empty_raf_binary_and_bincode_dos_limits() {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::ProtocolMismatch);
 
-    // 4. BincodeCodec DoS guard: 8-byte crafted `Vec<()>` claiming `u64::MAX` elements
+    // 4. SerdeWincodeCodec DoS guard: 8-byte crafted `Vec<()>` claiming `u64::MAX` elements
     //    MUST fail immediately with `CollectionTooLarge` (NOT infinite CPU loop)!
     let crafted_zst = u64::MAX.to_le_bytes();
     let mut zst_rd: &[u8] = &crafted_zst;
     let mut zst_dec = DecodeCtx::new(&sys);
-    let zst_err = BincodeCodec::decode::<Vec<()>>(&mut zst_rd, &mut zst_dec).unwrap_err();
+    let zst_err = SerdeWincodeCodec::decode::<Vec<()>>(&mut zst_rd, &mut zst_dec).unwrap_err();
     assert_eq!(zst_err.code, ErrorCode::CollectionTooLarge);
 
-    // 5. BincodeCodec DoS guard: deeply nested recursive enum (> MAX_NESTING_DEPTH = 32)
+    // 5. SerdeWincodeCodec DoS guard: deeply nested recursive enum (> MAX_NESTING_DEPTH = 32)
     //    MUST fail cleanly with `NestingTooDeep` (NOT stack overflow)!
     #[derive(serde::Serialize, serde::Deserialize, Debug)]
     enum DeepNode {
@@ -1107,13 +1107,13 @@ async fn macro_hygiene_and_empty_raf_binary_and_bincode_dos_limits() {
     let mut deep_buf = BytesMut::new();
     let mut deep_enc = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&deep, &mut deep_buf, &mut deep_enc)
+        SerdeWincodeCodec::encode(&deep, &mut deep_buf, &mut deep_enc)
             .unwrap_err()
             .code,
         ErrorCode::NestingTooDeep
     );
     assert!(deep_buf.is_empty());
-    // Craft hostile raw bincode bytes (40x variant 1 = Wrap, followed by variant 0 = Leaf)
+    // Craft hostile raw wincode_serde bytes (40x variant 1 = Wrap, followed by variant 0 = Leaf)
     // to verify the decode path ALSO rejects deeply nested input cleanly.
     let mut deep_raw = Vec::with_capacity(41 * 4);
     for _ in 0..40 {
@@ -1122,7 +1122,7 @@ async fn macro_hygiene_and_empty_raf_binary_and_bincode_dos_limits() {
     deep_raw.extend_from_slice(&0u32.to_le_bytes());
     let mut deep_rd: &[u8] = &deep_raw;
     let mut deep_dec = DecodeCtx::new(&sys);
-    let deep_err = BincodeCodec::decode::<DeepNode>(&mut deep_rd, &mut deep_dec).unwrap_err();
+    let deep_err = SerdeWincodeCodec::decode::<DeepNode>(&mut deep_rd, &mut deep_dec).unwrap_err();
     assert_eq!(deep_err.code, ErrorCode::NestingTooDeep);
 
     // 6. WireDecode ZST Vec<()> cap: 4-byte packet claiming 100_000 `()` fails with CollectionTooLarge!
@@ -1137,7 +1137,7 @@ async fn macro_hygiene_and_empty_raf_binary_and_bincode_dos_limits() {
 
 #[cfg(feature = "remote")]
 #[derive(Protocol, serde::Serialize, serde::Deserialize)]
-#[protocol(name = "raf.test.audit2.introducer", codec = "bincode", remote)]
+#[protocol(name = "raf.test.audit2.introducer", codec = "wincode_serde", remote)]
 enum IntroducerProto {
     #[request(reply = ActorRef<WorkerProto>)]
     GetWorker(GetWorkerReq),
@@ -2024,9 +2024,9 @@ async fn config_request_raw_ident_and_test_util_hardening() {
 }
 
 #[tokio::test]
-async fn codec_hostile_bincode_zst_string_size_hint_and_raf_binary_limits() {
+async fn codec_hostile_wincode_serde_zst_string_size_hint_and_raf_binary_limits() {
     use bytes::BytesMut;
-    use raf::codec::{BincodeCodec, DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+    use raf::codec::{DecodeCtx, EncodeCtx, SerdeWincodeCodec, WireDecode, WireEncode};
 
     let sys = ActorSystem::new(ActorSystemConfig {
         max_frame_size: 256,
@@ -2034,32 +2034,32 @@ async fn codec_hostile_bincode_zst_string_size_hint_and_raf_binary_limits() {
     })
     .unwrap();
 
-    // 1. BincodeCodec: 8-byte Vec<()> claiming 1_000_000_000 ZST elements -> instant CollectionTooLarge!
+    // 1. SerdeWincodeCodec: 8-byte Vec<()> claiming 1_000_000_000 ZST elements -> instant CollectionTooLarge!
     let zst_bomb = 1_000_000_000u64.to_le_bytes();
     let mut rd: &[u8] = &zst_bomb;
     let mut dec = DecodeCtx::new(&sys);
-    let err = BincodeCodec::decode::<Vec<()>>(&mut rd, &mut dec).unwrap_err();
+    let err = SerdeWincodeCodec::decode::<Vec<()>>(&mut rd, &mut dec).unwrap_err();
     assert_eq!(err.code, ErrorCode::CollectionTooLarge);
 
-    // 2. BincodeCodec: 8-byte String claiming MAX_COLLECTION_LEN + 1 bytes -> rejected!
+    // 2. SerdeWincodeCodec: 8-byte String claiming MAX_COLLECTION_LEN + 1 bytes -> rejected!
     let huge_str_hdr = ((raf::constants::MAX_COLLECTION_LEN as u64) + 1).to_le_bytes();
     let mut rd: &[u8] = &huge_str_hdr;
     let mut dec = DecodeCtx::new(&sys);
-    assert!(BincodeCodec::decode::<String>(&mut rd, &mut dec).is_err());
+    assert!(SerdeWincodeCodec::decode::<String>(&mut rd, &mut dec).is_err());
 
-    // 3. BincodeCodec: truncated 8-byte Vec<u64> claiming 1_000_000_000 elements -> no OOM, fast error!
+    // 3. SerdeWincodeCodec: truncated 8-byte Vec<u64> claiming 1_000_000_000 elements -> no OOM, fast error!
     let mut rd: &[u8] = &zst_bomb;
     let mut dec = DecodeCtx::new(&sys);
-    assert!(BincodeCodec::decode::<Vec<u64>>(&mut rd, &mut dec).is_err());
+    assert!(SerdeWincodeCodec::decode::<Vec<u64>>(&mut rd, &mut dec).is_err());
 
-    // 4. BincodeCodec: nested Vec<Vec<()>> exceeding cumulative 4_096 ZST cap -> CollectionTooLarge
+    // 4. SerdeWincodeCodec: nested Vec<Vec<()>> exceeding cumulative 4_096 ZST cap -> CollectionTooLarge
     //    on BOTH encode (`GLM-BUG-13`) and hostile raw decode!
     let nested: Vec<Vec<()>> = (0..10).map(|_| vec![(); 500]).collect(); // 5,000 total > 4,096
     let mut buf = BytesMut::new();
     let sys_big = ActorSystem::new(ActorSystemConfig::default()).unwrap();
     let mut enc_big = EncodeCtx::new(&sys_big);
     assert_eq!(
-        BincodeCodec::encode(&nested, &mut buf, &mut enc_big)
+        SerdeWincodeCodec::encode(&nested, &mut buf, &mut enc_big)
             .unwrap_err()
             .code,
         ErrorCode::CollectionTooLarge
@@ -2072,7 +2072,7 @@ async fn codec_hostile_bincode_zst_string_size_hint_and_raf_binary_limits() {
     }
     let mut rd: &[u8] = &nested_raw;
     let mut dec = DecodeCtx::new(&sys_big);
-    let err = BincodeCodec::decode::<Vec<Vec<()>>>(&mut rd, &mut dec).unwrap_err();
+    let err = SerdeWincodeCodec::decode::<Vec<Vec<()>>>(&mut rd, &mut dec).unwrap_err();
     assert_eq!(err.code, ErrorCode::CollectionTooLarge);
 
     // 5. raf_binary: Vec<[u8; 16]> roundtrips cleanly, while Vec<Box<()>> & Vec<((),)> hit ZST cap!

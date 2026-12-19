@@ -143,7 +143,7 @@ import sys
 from pathlib import Path
 
 md_files = []
-for candidate in [Path("README.md"), Path("CHANGELOG.md"), Path("CONTRIBUTING.md"), Path("ROADMAP.md"), Path("SECURITY.md"), Path("raf-macros/README.md"), Path("fuzz/README.md"), Path("performance/README.md")]:
+for candidate in [Path("README.md"), Path("CHANGELOG.md"), Path("CONTRIBUTING.md"), Path("ROADMAP.md"), Path("SECURITY.md"), Path("raf-macros/README.md"), Path("fuzz/README.md"), Path("performance/README.md"), Path("performance/codecs.md")]:
     if candidate.is_file():
         md_files.append(candidate)
 for folder in [Path("doc/user"), Path("doc/spec"), Path("crates")]:

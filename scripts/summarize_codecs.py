@@ -61,5 +61,5 @@ def summarize(first, second, allocations):
 
 if __name__ == "__main__":
     if len(sys.argv) != 4:
-        sys.exit("Usage: summarize.py run-1.csv run-2.csv allocations.csv")
+        sys.exit("Usage: summarize_codecs.py run-1.csv run-2.csv allocations.csv")
     summarize(*sys.argv[1:])

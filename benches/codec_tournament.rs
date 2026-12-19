@@ -1,4 +1,4 @@
-//! S28 Handwritten Binary `WireCodec` (`raf_binary`) vs `BincodeCodec` (`bincode`)
+//! S28 Handwritten Binary `WireCodec` (`raf_binary`) vs `SerdeWincodeCodec` (`wincode_serde`)
 //! 10% End-to-End Performance Tournament (SPEC §12.3).
 //!
 //! Benchmarks 3 canonical payload classes:
@@ -143,11 +143,16 @@ mod bench_impl {
         pub payload: Bytes,
     }
 
-    // ── Identical Protocols: Bincode vs RafBinary ────────────────────────────
+    // ── Identical Protocols: SerdeWincode vs RafBinary ────────────────────────────
 
     #[derive(Protocol, Clone, Debug, Serialize, Deserialize)]
-    #[protocol(name = "raf.bench.s28.bincode", version = 1, codec = "bincode", remote)]
-    pub enum BincodeProto {
+    #[protocol(
+        name = "raf.bench.s28.wincode_serde",
+        version = 1,
+        codec = "wincode_serde",
+        remote
+    )]
+    pub enum SerdeWincodeProto {
         #[request(reply = SmallTick)]
         EchoSmall(SmallTick),
         #[request(reply = OrderBookUpdate)]
@@ -178,11 +183,11 @@ mod bench_impl {
         EchoBulkZeroCopy(BulkZeroCopyBytes),
     }
 
-    struct BincodeEchoActor;
-    impl Actor for BincodeEchoActor {
-        type Protocol = BincodeProto;
+    struct SerdeWincodeEchoActor;
+    impl Actor for SerdeWincodeEchoActor {
+        type Protocol = SerdeWincodeProto;
     }
-    impl BincodeProtoHandler for BincodeEchoActor {
+    impl SerdeWincodeProtoHandler for SerdeWincodeEchoActor {
         fn handle_echo_small(&mut self, _ctx: &mut Context<Self>, req: SmallTick) -> SmallTick {
             req
         }
@@ -492,9 +497,9 @@ mod bench_impl {
 
         let ep = srv.block_on(async {
             let ep = srv.open(listen_cfg).await.unwrap();
-            let bc = srv.spawn_ready(BincodeEchoActor).await.unwrap();
+            let bc = srv.spawn_ready(SerdeWincodeEchoActor).await.unwrap();
             let bn = srv.spawn_ready(BinaryEchoActor).await.unwrap();
-            srv.publish_named("bincode", bc, ep).await.unwrap();
+            srv.publish_named("wincode_serde", bc, ep).await.unwrap();
             srv.publish_named("binary", bn, ep).await.unwrap();
             ep
         });
@@ -517,7 +522,7 @@ mod bench_impl {
         let results = cli.block_on(async {
             let peer_nid = cli.connect(connect_cfg).await.unwrap();
             let bc_ref = cli
-                .remote_lookup::<BincodeProto>(peer_nid, "bincode")
+                .remote_lookup::<SerdeWincodeProto>(peer_nid, "wincode_serde")
                 .await
                 .unwrap();
             let bn_ref = cli
@@ -801,7 +806,7 @@ mod bench_impl {
                 "small_32b",
                 bench_codec_micro(
                     &sys,
-                    &BincodeProto::EchoSmall(small.clone()),
+                    &SerdeWincodeProto::EchoSmall(small.clone()),
                     if is_test { 500 } else { 100_000 },
                     trials,
                 ),
@@ -816,7 +821,7 @@ mod bench_impl {
                 "nested_book",
                 bench_codec_micro(
                     &sys,
-                    &BincodeProto::EchoNested(nested.clone()),
+                    &SerdeWincodeProto::EchoNested(nested.clone()),
                     if is_test { 200 } else { 40_000 },
                     trials,
                 ),
@@ -831,7 +836,7 @@ mod bench_impl {
                 "bulk_1mb_u64",
                 bench_codec_micro(
                     &sys,
-                    &BincodeProto::EchoBulkU64(bulk_u64.clone()),
+                    &SerdeWincodeProto::EchoBulkU64(bulk_u64.clone()),
                     if is_test { 4 } else { 200 },
                     trials,
                 ),
@@ -846,7 +851,7 @@ mod bench_impl {
                 "bulk_1mb_bytes",
                 bench_codec_micro(
                     &sys,
-                    &BincodeProto::EchoBulkBytes(bulk_bytes.clone()),
+                    &SerdeWincodeProto::EchoBulkBytes(bulk_bytes.clone()),
                     if is_test { 4 } else { 200 },
                     trials,
                 ),
@@ -861,10 +866,15 @@ mod bench_impl {
 
         sys.shutdown_blocking().unwrap();
 
-        println!("=== S28 Codec Microbenchmark: Bincode vs RafBinary (WireCodec) ===");
+        println!("=== S28 Codec Microbenchmark: SerdeWincode vs RafBinary (WireCodec) ===");
         println!(
             "{:<16} | {:>16} | {:>16} | {:>10} | {:>12} | {:>14}",
-            "Payload", "Bincode (ns)", "RafBinary (ns)", "Speedup", "Wire (B/R)", "Allocs (B/R)"
+            "Payload",
+            "SerdeWincode (ns)",
+            "RafBinary (ns)",
+            "Speedup",
+            "Wire (B/R)",
+            "Allocs (B/R)"
         );
         println!("{:-<98}", "");
         for (name, bc, bn) in &micro_cases {
@@ -895,13 +905,13 @@ mod bench_impl {
         );
 
         let tcp_e2e = bench_e2e_pair(false, is_test);
-        println!("\n=== S28 End-to-End TCP Request-Response: Bincode vs RafBinary ===");
+        println!("\n=== S28 End-to-End TCP Request-Response: SerdeWincode vs RafBinary ===");
         for (name, bc, bn) in &tcp_e2e {
             let gain = (bn.ops_per_sec - bc.ops_per_sec) / bc.ops_per_sec * 100.0;
             let (lhs, rhs) = if *name == "bulk_1mb_zc" {
                 ("Vec<u8>", "Bytes(ZC)")
             } else {
-                ("Bincode", "RafBinary")
+                ("SerdeWincode", "RafBinary")
             };
             println!(
                 "{:<16} | {:<7}: {:>8.0} op/s (p99 {:>7.1}us, {:>5.1} alloc/op) | {:<9}: {:>8.0} op/s (p99 {:>7.1}us, {:>5.1} alloc/op) | {:>+6.1}%",
@@ -921,13 +931,13 @@ mod bench_impl {
         #[cfg(feature = "tls")]
         let tls_e2e = {
             let res = bench_e2e_pair(true, is_test);
-            println!("\n=== S28 End-to-End mTLS Request-Response: Bincode vs RafBinary ===");
+            println!("\n=== S28 End-to-End mTLS Request-Response: SerdeWincode vs RafBinary ===");
             for (name, bc, bn) in &res {
                 let gain = (bn.ops_per_sec - bc.ops_per_sec) / bc.ops_per_sec * 100.0;
                 let (lhs, rhs) = if *name == "bulk_1mb_zc" {
                     ("Vec<u8>", "Bytes(ZC)")
                 } else {
-                    ("Bincode", "RafBinary")
+                    ("SerdeWincode", "RafBinary")
                 };
                 println!(
                     "{:<16} | {:<7}: {:>8.0} op/s (p99 {:>7.1}us, {:>5.1} alloc/op) | {:<9}: {:>8.0} op/s (p99 {:>7.1}us, {:>5.1} alloc/op) | {:>+6.1}%",
@@ -951,13 +961,14 @@ mod bench_impl {
         if should_record {
             let out_dir = Path::new("performance/s28_results");
             fs::create_dir_all(out_dir).expect("create performance/s28_results");
-            let mut json =
-                String::from("{\n  \"tournament\": \"raf_binary_vs_bincode\",\n  \"micro\": [\n");
+            let mut json = String::from(
+                "{\n  \"tournament\": \"raf_binary_vs_wincode_serde\",\n  \"micro\": [\n",
+            );
             for (idx, (name, bc, bn)) in micro_cases.iter().enumerate() {
                 let comma = if idx + 1 < micro_cases.len() { "," } else { "" };
                 let gain = (bn.mops - bc.mops) / bc.mops * 100.0;
                 json.push_str(&format!(
-                    "    {{\"payload\": \"{name}\", \"bincode_ns\": {:.2}, \"raf_binary_ns\": {:.2}, \"speedup_pct\": {:.2}, \"bincode_wire_bytes\": {}, \"raf_binary_wire_bytes\": {}, \"bincode_allocs\": {:.2}, \"raf_binary_allocs\": {:.2}}}{comma}\n",
+                    "    {{\"payload\": \"{name}\", \"wincode_serde_ns\": {:.2}, \"raf_binary_ns\": {:.2}, \"speedup_pct\": {:.2}, \"wincode_serde_wire_bytes\": {}, \"raf_binary_wire_bytes\": {}, \"wincode_serde_allocs\": {:.2}, \"raf_binary_allocs\": {:.2}}}{comma}\n",
                     bc.ns_per_op, bn.ns_per_op, gain, bc.wire_bytes, bn.wire_bytes, bc.allocs_per_op, bn.allocs_per_op
                 ));
             }
@@ -966,7 +977,7 @@ mod bench_impl {
                 let comma = if idx + 1 < tcp_e2e.len() { "," } else { "" };
                 let gain = (bn.ops_per_sec - bc.ops_per_sec) / bc.ops_per_sec * 100.0;
                 json.push_str(&format!(
-                    "    {{\"payload\": \"{name}\", \"bincode_ops\": {:.2}, \"bincode_p50_us\": {:.2}, \"bincode_p99_us\": {:.2}, \"bincode_allocs\": {:.2}, \"raf_binary_ops\": {:.2}, \"raf_binary_p50_us\": {:.2}, \"raf_binary_p99_us\": {:.2}, \"raf_binary_allocs\": {:.2}, \"gain_pct\": {:.2}}}{comma}\n",
+                    "    {{\"payload\": \"{name}\", \"wincode_serde_ops\": {:.2}, \"wincode_serde_p50_us\": {:.2}, \"wincode_serde_p99_us\": {:.2}, \"wincode_serde_allocs\": {:.2}, \"raf_binary_ops\": {:.2}, \"raf_binary_p50_us\": {:.2}, \"raf_binary_p99_us\": {:.2}, \"raf_binary_allocs\": {:.2}, \"gain_pct\": {:.2}}}{comma}\n",
                     bc.ops_per_sec, bc.p50_us, bc.p99_us, bc.allocs_per_op, bn.ops_per_sec, bn.p50_us, bn.p99_us, bn.allocs_per_op, gain
                 ));
             }
@@ -975,7 +986,7 @@ mod bench_impl {
                 let comma = if idx + 1 < tls_e2e.len() { "," } else { "" };
                 let gain = (bn.ops_per_sec - bc.ops_per_sec) / bc.ops_per_sec * 100.0;
                 json.push_str(&format!(
-                    "    {{\"payload\": \"{name}\", \"bincode_ops\": {:.2}, \"bincode_p50_us\": {:.2}, \"bincode_p99_us\": {:.2}, \"bincode_allocs\": {:.2}, \"raf_binary_ops\": {:.2}, \"raf_binary_p50_us\": {:.2}, \"raf_binary_p99_us\": {:.2}, \"raf_binary_allocs\": {:.2}, \"gain_pct\": {:.2}}}{comma}\n",
+                    "    {{\"payload\": \"{name}\", \"wincode_serde_ops\": {:.2}, \"wincode_serde_p50_us\": {:.2}, \"wincode_serde_p99_us\": {:.2}, \"wincode_serde_allocs\": {:.2}, \"raf_binary_ops\": {:.2}, \"raf_binary_p50_us\": {:.2}, \"raf_binary_p99_us\": {:.2}, \"raf_binary_allocs\": {:.2}, \"gain_pct\": {:.2}}}{comma}\n",
                     bc.ops_per_sec, bc.p50_us, bc.p99_us, bc.allocs_per_op, bn.ops_per_sec, bn.p50_us, bn.p99_us, bn.allocs_per_op, gain
                 ));
             }

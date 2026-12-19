@@ -11,7 +11,9 @@ The initial public GitHub and crates.io release is `0.3.0`.
 
 ### Changed
 - TLS now reads PEM certificate chains and private keys directly with `rustls-pki-types`. Inputs with multiple private keys are still rejected.
-- Removed the unused Criterion development dependency and its transitive CLI parser. The `remote` feature retains the Bincode 1.x wire format and Serde adapter. The dependency audit exempts only the [Bincode maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2025-0141.html).
+- Removed unused Criterion and its transitive CLI parser.
+- **Breaking change.** Retired the original Serde wire codec (ID 1) and its maintenance advisory exception. The default Serde path and spawn arguments now use `wincode_serde` (ID 5). Upgrade both peers together. Native `wincode` uses ID 4. See the [migration guide](doc/user/05-serialization-and-codecs.md).
+- Optimized `raf_binary` integer-vector encoding while preserving its wire format. Added separate vector, codec timing and allocation benchmarks.
 
 ## [0.3.0] - 2026-12-17
 
@@ -55,4 +57,4 @@ The initial public GitHub and crates.io release is `0.3.0`.
 - **Merged `ActorControlBlock` & Lock-Free Mailboxes**: Single-allocation intrusive control block with cache-line-padded `RefCountCore`, 4-channel priority mailbox (`Control`, `Response`, `High`, `Normal`), and static-dispatch backends (`StrictFifo`, `BoundedRing`, `UnorderedSharded`).
 - **Execution Models & External Endpoints**: 64-batch zero-Future synchronous handlers, native AFIT async handlers with 3-way `.await` multiplexing, dedicated OS-thread `BlockingActor`, sharded `AsyncClient`, zero-thread `ScopedActor`, and `sync_request`.
 - **Zero-`oneshot` Request Engine & Local Multicast**: 64-bit generational `SlotGen64` (`PendingTable`), non-escaping `RequestFuture<'c, R>`, `ResponsePromise<R>` (`deliver`, `fail`, cross-protocol `delegate`), zero-`Clone` `#[broadcast]`, `Multicaster<P>`, `BroadcastActor<P>`, and node-local `NameTable`.
-- **BASP-Inspired Remoting & TLS**: Direct TCP and `tokio-rustls` TLS transport, handwritten binary `#[derive(WireCodec)]` (`raf_binary`) and `BincodeCodec`, private-by-default `ExportTable` (`publish` / `publish_named`), `remote_actor` / `remote_lookup`, non-blocking third-node lazy direct connect, A+ `remote_spawn` with idempotency tombstones, and deterministic `TestSystem` / `MockClock` / `Probe<P>`.
+- **BASP-Inspired Remoting & TLS**: Direct TCP and `tokio-rustls` TLS transport, handwritten binary `#[derive(WireCodec)]` (`raf_binary`) and the original Serde adapter, private-by-default `ExportTable` (`publish` / `publish_named`), `remote_actor` / `remote_lookup`, non-blocking third-node lazy direct connect, A+ `remote_spawn` with idempotency tombstones, and deterministic `TestSystem` / `MockClock` / `Probe<P>`.

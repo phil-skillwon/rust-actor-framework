@@ -354,8 +354,11 @@ impl fmt::Display for VariantId {
 pub struct CodecId(pub u16);
 
 impl CodecId {
-    /// Default bridge codec backed by `serde` + `bincode`.
-    pub const BINCODE: Self = Self(1);
+    // ID 1 belongs to the retired v0.3 Serde format. Never reuse it.
+    /// Native wincode schema with the variant ID in the RAF header.
+    pub const WINCODE: Self = Self(4);
+    /// Default Serde bridge using wincode primitives.
+    pub const WINCODE_SERDE: Self = Self(5);
     /// First-class handwritten zero-overhead binary wire codec.
     pub const RAF_BINARY: Self = Self(2);
     /// Reserved ID for user-defined or example UTF-8 JSON `RemoteCodec`s.
@@ -377,7 +380,8 @@ impl CodecId {
 impl fmt::Display for CodecId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::BINCODE => f.write_str("bincode(1)"),
+            Self::WINCODE => f.write_str("wincode(4)"),
+            Self::WINCODE_SERDE => f.write_str("wincode_serde(5)"),
             Self::RAF_BINARY => f.write_str("raf_binary(2)"),
             Self(other) => write!(f, "codec({other})"),
         }
@@ -613,9 +617,9 @@ mod tests {
 
     #[test]
     fn codec_generation_timeout_and_display_formatting() {
-        assert_eq!(CodecId::BINCODE, CodecId(1));
+        assert_eq!(CodecId::WINCODE_SERDE, CodecId(5));
         assert_eq!(CodecId::RAF_BINARY, CodecId(2));
-        assert_eq!(CodecId::BINCODE.to_string(), "bincode(1)");
+        assert_eq!(CodecId::WINCODE_SERDE.to_string(), "wincode_serde(5)");
         assert_eq!(CodecId::RAF_BINARY.to_string(), "raf_binary(2)");
         assert_eq!(CodecId::new(99).to_string(), "codec(99)");
 

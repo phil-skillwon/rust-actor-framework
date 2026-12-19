@@ -9,7 +9,7 @@ use raf::id::ExportGeneration;
 use raf::prelude::*;
 
 #[tokio::test]
-async fn bincode_preserves_fixed_width_wire_bytes_and_borrowed_str_visits() {
+async fn wincode_serde_preserves_fixed_width_wire_bytes_and_borrowed_str_visits() {
     // An owned result may still rely on borrowing input during deserialization.
     #[derive(Debug, PartialEq)]
     struct TextLen(usize);
@@ -23,7 +23,7 @@ async fn bincode_preserves_fixed_width_wire_bytes_and_borrowed_str_visits() {
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
     let value: Result<(), (u16, &str)> = Err((0x1234, "RAF"));
     let mut dst = BytesMut::new();
-    BincodeCodec::encode(&value, &mut dst, &mut EncodeCtx::new(&sys)).unwrap();
+    SerdeWincodeCodec::encode(&value, &mut dst, &mut EncodeCtx::new(&sys)).unwrap();
     // v0.3.0: u32 discriminant, u16 value, u64 string length, UTF-8 payload.
     let expected = b"\x01\0\0\0\x34\x12\x03\0\0\0\0\0\0\0RAF";
     assert_eq!(dst.as_ref(), expected);
@@ -31,7 +31,7 @@ async fn bincode_preserves_fixed_width_wire_bytes_and_borrowed_str_visits() {
     dst.extend_from_slice(b"tail");
     let mut src = dst.as_ref();
     let decoded: Result<(), (u16, TextLen)> =
-        BincodeCodec::decode(&mut src, &mut DecodeCtx::new(&sys)).unwrap();
+        SerdeWincodeCodec::decode(&mut src, &mut DecodeCtx::new(&sys)).unwrap();
     assert_eq!(decoded, Err((0x1234, TextLen(3))));
     assert_eq!(src, b"tail");
     sys.shutdown().await.unwrap();
@@ -222,4 +222,111 @@ fn wire_codec_rejects_malformed_inputs_without_panicking() {
     let mut empty_src: &[u8] = &[];
     let mut empty_ctx = DecodeCtx::new(&sys);
     assert!(u64::wire_decode(&mut empty_src, &mut empty_ctx).is_err());
+}
+
+#[derive(Debug, PartialEq, Protocol)]
+#[protocol(name = "test.wincode.native", remote, codec = "wincode")]
+enum Native {
+    #[request(reply = u64)]
+    Sum(Vec<u32>),
+    #[broadcast]
+    Data(Bytes),
+    Note(String),
+    Flush,
+}
+
+#[tokio::test]
+async fn native_wincode_uses_header_tags_and_rejects_inconsistent_lengths() {
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    assert_eq!(Native::CODEC_ID, CodecId::new(4));
+    assert_ne!(Native::CODEC_ID, CodecId::WINCODE_SERDE);
+    assert_ne!(Native::CODEC_ID, CodecId::new(1));
+    for message in [
+        Native::Sum((0..1024).collect()),
+        Native::Data(Bytes::from_static(b"blob")),
+        Native::Note("hello".to_owned()),
+        Native::Flush,
+    ] {
+        let mut body = BytesMut::new();
+        let tag = Native::encode_variant(&message, &mut body, &mut EncodeCtx::new(&sys)).unwrap();
+        assert_eq!(tag, message.variant_id());
+        let expected = match &message {
+            Native::Sum(v) => wincode::serialize(v).unwrap(),
+            Native::Data(v) => wincode::serialize(v).unwrap(),
+            Native::Note(v) => wincode::serialize(v).unwrap(),
+            Native::Flush => Vec::new(),
+        };
+        assert_eq!(&body[..], expected);
+        let mut src = &body[..];
+        let decoded = Native::decode_variant(tag, &mut src, &mut DecodeCtx::new(&sys)).unwrap();
+        assert_eq!(decoded, message);
+        assert!(src.is_empty());
+        body.extend_from_slice(&[0]);
+        assert!(Native::decode_variant(tag, &mut &body[..], &mut DecodeCtx::new(&sys)).is_err());
+    }
+    let mut reply = BytesMut::new();
+    Native::encode_reply_for_variant(
+        Native::Sum(vec![]).variant_id(),
+        &42u64,
+        &mut reply,
+        &mut EncodeCtx::new(&sys),
+    )
+    .unwrap();
+    assert_eq!(reply.as_ref(), &42u64.to_le_bytes());
+    let mut src = &reply[..];
+    assert_eq!(
+        <Vec<u32> as RemoteRequestMessage<Native>>::decode_reply(
+            &mut src,
+            &mut DecodeCtx::new(&sys)
+        )
+        .unwrap(),
+        42
+    );
+    assert!(src.is_empty());
+    sys.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn serde_bridge_matches_wincode_schemas_in_both_directions() {
+    #[derive(
+        Debug,
+        PartialEq,
+        serde::Serialize,
+        serde::Deserialize,
+        wincode::SchemaWrite,
+        wincode::SchemaRead,
+    )]
+    enum Message {
+        Empty,
+        Tuple(i128, u128, char),
+        Named {
+            values: Vec<u32>,
+            labels: BTreeMap<String, Option<i64>>,
+        },
+    }
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    for value in [
+        Message::Empty,
+        Message::Tuple(i128::MIN, u128::MAX, 'Ω'),
+        Message::Named {
+            values: (0..1024).collect(),
+            labels: BTreeMap::from([("one".into(), Some(-1)), ("two".into(), None)]),
+        },
+    ] {
+        let raw = wincode::serialize(&value).unwrap();
+        let mut encoded = BytesMut::new();
+        SerdeWincodeCodec::encode(&value, &mut encoded, &mut EncodeCtx::new(&sys)).unwrap();
+        assert_eq!(encoded.as_ref(), raw);
+        assert_eq!(
+            wincode::deserialize_exact::<Message>(&encoded).unwrap(),
+            value
+        );
+        let mut input = &raw[..];
+        assert_eq!(
+            SerdeWincodeCodec::decode::<Message>(&mut input, &mut DecodeCtx::new(&sys)).unwrap(),
+            value
+        );
+        assert!(input.is_empty());
+    }
+    sys.shutdown().await.unwrap();
 }

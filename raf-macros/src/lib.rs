@@ -3,7 +3,7 @@
 //! Procedural macros for `rust-actor-framework` (`raf`).
 //!
 //! Provides `#[derive(Protocol)]` and its helper attributes:
-//! - `#[protocol(name = "...", version = 1, codec = "bincode", async, max_inline_size = 256)]`
+//! - `#[protocol(name = "...", version = 1, codec = "wincode_serde", async, max_inline_size = 256)]`
 //! - `#[request(reply = R, deferred, async)]`
 //! - `#[broadcast]`
 //! - `#[variant(id = N, async)]`
@@ -64,9 +64,9 @@ mod tests {
     }
 
     #[test]
-    fn expand_protocol_covers_sync_async_remote_bincode_and_raf_binary() {
+    fn expand_protocol_covers_sync_async_remote_wincode_serde_and_raf_binary() {
         let sync_remote = parse_input(quote! {
-            #[protocol(name = "demo.sync.remote", version = 2, codec = "bincode", remote, max_inline_size = 512)]
+            #[protocol(name = "demo.sync.remote", version = 2, codec = "wincode_serde", remote, max_inline_size = 512)]
             pub enum SyncRemoteProto {
                 Ping(PingMsg),
                 #[variant(id = 7)]

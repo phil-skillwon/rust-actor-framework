@@ -1,7 +1,6 @@
-#![forbid(unsafe_code)]
 //! Paired codec timings. Redirect stdout to capture one CSV row per measurement.
 
-#[path = "../support/mod.rs"]
+#[path = "codec_cases.rs"]
 mod support;
 
 use std::fmt::Debug;
@@ -12,21 +11,7 @@ use bytes::{Bytes, BytesMut};
 use raf::prelude::*;
 use support::*;
 
-#[cfg(feature = "alloc-stats")]
-#[global_allocator]
-static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
-
-fn allocations() -> usize {
-    #[cfg(feature = "alloc-stats")]
-    {
-        let stats = ALLOCATOR.stats();
-        stats.allocations + stats.reallocations
-    }
-    #[cfg(not(feature = "alloc-stats"))]
-    {
-        0
-    }
-}
+use super::{INSTRUMENTED, allocations};
 
 struct Run {
     case: &'static str,
@@ -44,7 +29,7 @@ impl Run {
             }
             samples[(samples.len() * p).div_ceil(100) - 1].to_string()
         };
-        let allocs = if cfg!(feature = "alloc-stats") {
+        let allocs = if INSTRUMENTED {
             format!("{:.4}", count as f64 / n as f64)
         } else {
             String::new()
@@ -190,11 +175,7 @@ impl Mode<'_> {
         } else {
             rpc
         };
-        let trials = if smoke || cfg!(feature = "alloc-stats") {
-            2
-        } else {
-            6
-        };
+        let trials = if smoke || INSTRUMENTED { 2 } else { 6 };
         for trial in 1..=trials {
             let binary = || self.run(case, trial, "raf_binary", &value, n, |p| &p.binary);
             let candidate = || self.run(case, trial, "wincode", &value, n, |p| &p.candidate);
@@ -271,7 +252,7 @@ impl Mode<'_> {
     }
 }
 
-fn main() {
+pub fn run() {
     let smoke = std::env::args().any(|arg| arg == "--test");
     println!(
         "case,phase,codec,trial,iterations,body_bytes,ns_per_op,ops_per_sec,p50_ns,p99_ns,allocs_per_op"

@@ -3113,7 +3113,7 @@ mod tests {
         const WIRE_NAME: &'static str = "raf.test.s50.io_tcp";
         const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
         type BlockingMessage = Self;
         fn into_blocking_message(
             payload: Payload<Self>,

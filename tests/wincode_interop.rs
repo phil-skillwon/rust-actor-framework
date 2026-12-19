@@ -1,13 +1,13 @@
+#![cfg(all(feature = "macros", feature = "tls"))]
 #![forbid(unsafe_code)]
 
-#[path = "../support/mod.rs"]
+#[path = "../benches/support/codec_cases.rs"]
 mod support;
 
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use raf::prelude::*;
-use raf_wincode::WincodeCodec;
 use support::*;
 
 fn system() -> ActorSystem {
@@ -20,8 +20,9 @@ fn system() -> ActorSystem {
 
 #[test]
 fn both_protocols_echo_over_tcp_and_mutual_tls() {
+    assert_eq!(Candidate::CODEC_ID, CodecId::WINCODE);
     assert_ne!(Binary::CODEC_ID, Candidate::CODEC_ID);
-    assert_ne!(Candidate::CODEC_ID, CodecId::BINCODE);
+    assert_ne!(Candidate::CODEC_ID, CodecId::WINCODE_SERDE);
     assert_ne!(Candidate::CODEC_ID, CodecId::JSON);
     for mtls in [false, true] {
         let pair = Pair::open(mtls);

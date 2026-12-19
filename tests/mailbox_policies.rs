@@ -420,7 +420,7 @@ mod remote_ring_tests {
     pub struct GetHistory;
 
     #[derive(Protocol, Serialize, Deserialize)]
-    #[protocol(name = "test.remote_ring_fifo_proto", remote, codec = "bincode")]
+    #[protocol(name = "test.remote_ring_fifo_proto", remote, codec = "wincode_serde")]
     pub enum RemoteRingProto {
         Seq(SeqMsg),
         #[request(reply = Vec<u32>)]

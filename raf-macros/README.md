@@ -19,7 +19,7 @@ Generates statically dispatched implementations for a protocol enum without per-
   - `async`: makes every handler an `async fn` and selects `DispatchMode::AllAsync`.
   - `mailbox = "strict_fifo" | "bounded_ring(4_096)" | "unordered_sharded"`: selects the protocol's default mailbox policy.
   - `max_inline_size = 256`: adds a compile-time protocol enum size guard.
-  - `remote` + `codec = "raf_binary" | "bincode"`: generates `RemoteProtocol` and `RemoteRequestMessage` integration for distributed messaging.
+  - `remote` + `codec = "raf_binary" | "wincode" | "wincode_serde"`: generates `RemoteProtocol` and `RemoteRequestMessage` integration for distributed messaging. `wincode_serde` is the default. Native `wincode` variants are unit variants or wrap one `WincodePayload`. See the [codec guide](../doc/user/05-serialization-and-codecs.md).
 - Supports variant-level attributes:
   - `#[request(reply = R)]`, `#[request(reply = R, deferred)]`, and `#[request(reply = R, async)]`: declare typed request-response variants with immediate replies or an injected `ResponsePromise<R>` for deferred completion.
   - `#[variant(id = N, async)]`: fixes a stable `VariantId` or selects asynchronous dispatch for one variant in `DispatchMode::Mixed`.

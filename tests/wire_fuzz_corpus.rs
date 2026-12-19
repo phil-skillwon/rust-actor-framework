@@ -8,7 +8,7 @@
 //! - `FrameDecoder` (bulk + 1-byte streaming half-frames + sticky multi-frames)
 //! - `WireFrame::decode_raw` (all 17 active `FrameKind`s)
 //! - Handwritten `WireDecode` / `#[derive(WireCodec)]` / `raf_binary`
-//! - `BincodeCodec`
+//! - `SerdeWincodeCodec`
 //!
 //! Proves zero panics, zero stack overflows (`MAX_NESTING_DEPTH = 32`), and
 //! zero upfront OOM pre-allocation (`MAX_COLLECTION_LEN = 1,000,000` + frame caps).
@@ -27,8 +27,8 @@ use raf::remote::frame::{
     FRAME_HEADER_LEN, FRAME_MAGIC_HIGH, FrameDecoder, FrameHeader, FrameKind, WireFrame,
 };
 use raf::{
-    ActorError, ActorSystem, ActorSystemConfig, BincodeCodec, ErrorCode, ExitReason, RequestError,
-    WireDecode,
+    ActorError, ActorSystem, ActorSystemConfig, ErrorCode, ExitReason, RequestError,
+    SerdeWincodeCodec, WireDecode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -198,16 +198,16 @@ fn exercise_codec_input(sys: &ActorSystem, data: &[u8]) {
         }
     }
 
-    // BincodeCodec hardened decode
+    // SerdeWincodeCodec hardened decode
     {
         let mut s = data;
         let mut ctx = DecodeCtx::new(sys);
-        let _ = BincodeCodec::decode::<CorpusPayload>(&mut s, &mut ctx);
+        let _ = SerdeWincodeCodec::decode::<CorpusPayload>(&mut s, &mut ctx);
     }
     {
         let mut s = data;
         let mut ctx = DecodeCtx::new(sys);
-        let _ = BincodeCodec::decode::<CorpusTree>(&mut s, &mut ctx);
+        let _ = SerdeWincodeCodec::decode::<CorpusTree>(&mut s, &mut ctx);
     }
 }
 
@@ -453,7 +453,7 @@ fn hostile_codec_depth_collection_utf8_and_prng_fuzz_corpus() {
         );
     }
 
-    // 5. Recursive nesting bomb (> MAX_NESTING_DEPTH = 32) on BOTH WireDecode & BincodeCodec!
+    // 5. Recursive nesting bomb (> MAX_NESTING_DEPTH = 32) on BOTH WireDecode & SerdeWincodeCodec!
     #[cfg(feature = "macros")]
     {
         // Tag 2 = CorpusTree::Branch { tag: u32, left: Box<CorpusTree>, right: Option<...> }

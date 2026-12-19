@@ -32,7 +32,7 @@ Welcome to the official RAF technical manual. This directory contains thirteen s
 | **02** | [`02-getting-started.md`](02-getting-started.md) | Cargo dependencies, feature selection, Owned/Attached actor systems, `ActorSystemConfig`, `serde-config`, and actor construction |
 | **03** | [`03-actors-and-lifecycle.md`](03-actors-and-lifecycle.md) | Sync/async/mixed event actors, two-phase spawning, `BlockingActor`, `AsyncClient`, `ScopedActor`, `ActorCompanion`, links, monitors, `Stash`, and idle timeouts |
 | **04** | [`04-messaging-and-requests.md`](04-messaging-and-requests.md) | Five mail builders, request futures, response promises and delegation, fan-out, recipients, broadcast, backpressure, and stream consumption |
-| **05** | [`05-serialization-and-codecs.md`](05-serialization-and-codecs.md) | `WireCodec`, `BincodeCodec`, codec security budgets, remote `ActorRef` values, and protocol identities |
+| **05** | [`05-serialization-and-codecs.md`](05-serialization-and-codecs.md) | `WireCodec`, `WincodeCodec` and `SerdeWincodeCodec`, codec security budgets, remote `ActorRef` values, and protocol identities |
 | **06** | [`06-distributed-and-tls.md`](06-distributed-and-tls.md) | TCP/UDP brokers, distributed frames, export isolation, lazy connections, remote spawning, DNS/SNI/ALPN/mTLS, multi-hop routing, and rolling upgrades |
 | **07** | [`07-ecosystem-crates.md`](07-ecosystem-crates.md) | Integration guidance for all five official companion crates and external HTTP/WebSocket applications |
 | **08** | [`08-observability-and-testing.md`](08-observability-and-testing.md) | Metrics, runtime snapshots, deterministic testing, Miri, Loom, fuzzing, and soak tests |

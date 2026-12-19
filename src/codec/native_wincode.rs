@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
-//! Experimental, schema-specific wincode adapter for RAF manual protocols.
+//! Native, schema-specific wincode adapter for typed RAF protocols.
 //!
 //! A payload is a complete request or reply body. Its variant ID lives in the
 //! RAF header. No other codec or wire version is implicitly accepted.
 
-use bytes::BytesMut;
-use raf::{ActorError, DecodeCtx, EncodeCtx, ErrorCode};
+use crate::{ActorError, DecodeCtx, EncodeCtx, ErrorCode};
+use bytes::{Bytes, BytesMut};
 use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig, io};
 
 /// Validation for one reviewed, finite wincode schema.
@@ -13,8 +13,8 @@ use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig, io};
 /// Implementations must charge every variable length to the supplied RAF context
 /// and check the available bytes before allowing wincode to allocate. The
 /// maximum depth must include all containers and their nested fields. Recursive
-/// types, actor handles, and containers of zero-width elements are outside the
-/// experiment. A wincode derive alone cannot establish these properties.
+/// types, actor handles, and containers of zero-width elements are outside this
+/// schema profile. A wincode derive alone cannot establish these properties.
 pub trait WincodePayload: SchemaWrite<DefaultConfig, Src = Self> + Sized {
     /// Inbound schema. Its layout must match the outbound schema exactly.
     type View<'de>: SchemaRead<'de, DefaultConfig, Dst = Self::View<'de>>;
@@ -32,10 +32,96 @@ pub trait WincodePayload: SchemaWrite<DefaultConfig, Src = Self> + Sized {
     fn check_decode(body: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError>;
 }
 
-/// Direct frame adapter for an explicitly selected manual protocol.
+macro_rules! scalar_payload {
+    ($($ty:ty),+) => {$(
+        impl WincodePayload for $ty {
+            type View<'de> = Self;
+            const DEPTH: u8 = 0;
+            fn from_view(view: Self, _: &DecodeCtx<'_>) -> Self { view }
+            fn check_encode(&self, _: &mut EncodeCtx<'_>) -> Result<(), ActorError> { Ok(()) }
+            fn check_decode(_: &[u8], _: &mut DecodeCtx<'_>) -> Result<(), ActorError> { Ok(()) }
+        }
+    )+};
+}
+
+scalar_payload!(
+    (),
+    bool,
+    char,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    f32,
+    f64
+);
+
+macro_rules! collection_payload {
+    ($($ty:ty => $width:expr),+) => {$(
+        impl WincodePayload for $ty {
+            type View<'de> = Self;
+            const DEPTH: u8 = 1;
+            fn from_view(view: Self, _: &DecodeCtx<'_>) -> Self { view }
+            fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+                ctx.consume_collection_elements(self.len())
+            }
+            fn check_decode(mut body: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+                WincodeCodec::check_collection(&mut body, $width, ctx)
+            }
+        }
+    )+};
+}
+
+collection_payload!(
+    String => 1, Vec<u8> => 1, Vec<u16> => 2, Vec<u32> => 4, Vec<u64> => 8, Vec<u128> => 16,
+    Vec<i8> => 1, Vec<i16> => 2, Vec<i32> => 4, Vec<i64> => 8, Vec<i128> => 16,
+    Vec<f32> => 4, Vec<f64> => 8
+);
+
+impl WincodePayload for Bytes {
+    type View<'de> = &'de [u8];
+    const DEPTH: u8 = 1;
+    fn from_view(view: &[u8], ctx: &DecodeCtx<'_>) -> Self {
+        ctx.slice_or_copy(view)
+    }
+    fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+        ctx.consume_collection_elements(self.len())
+    }
+    fn check_decode(mut body: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+        WincodeCodec::check_collection(&mut body, 1, ctx)
+    }
+}
+
+/// Direct frame adapter for a native `codec = "wincode"` protocol.
 pub struct WincodeCodec;
 
 impl WincodeCodec {
+    /// Validate and skip a default-format length-prefixed collection of fixed-width
+    /// elements during schema preflight. Width is the wire width, excluding padding.
+    #[inline]
+    pub fn check_collection(
+        src: &mut &[u8],
+        width: usize,
+        ctx: &mut DecodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        let mut rest = *src;
+        let count = usize::try_from(super::wire_buf::get_u64_le(&mut rest)?)
+            .map_err(|_| ActorError::new(ErrorCode::CollectionTooLarge))?;
+        ctx.check_collection_len(count, rest.len(), width)?;
+        let bytes = count
+            .checked_mul(width)
+            .ok_or_else(|| ActorError::new(ErrorCode::CollectionTooLarge))?;
+        super::wire_buf::take_slice(&mut rest, bytes)?;
+        *src = rest;
+        Ok(())
+    }
+
     /// Append one body and roll back partial output on error or unwind.
     #[inline]
     pub fn encode<T: WincodePayload>(

@@ -161,10 +161,10 @@ RAF uses explicit codec contexts and direct buffer encoding:
 
 - `EncodeCtx` writes into the connection's `BytesMut`, preserving frame-header reservation and in-place length backpatching.
 - `DecodeCtx` reads from a bounded frame slice and enforces byte, depth, collection, zero-sized-work, and actor-reference limits.
-- `WireEncode` / `WireDecode` support handwritten `raf_binary` codecs without a Serde visitor layer.
+- `WireEncode` / `WireDecode` support handwritten `raf_binary` codecs (ID 1) without a Serde visitor layer.
 - `#[derive(WireCodec)]` generates typed codec implementations for application structs and enums.
-- `WincodeCodec` (ID 4) encodes the selected variant body using a checked native schema. `WincodePayload` implementations supply a depth bound and validate dynamic fields before allocation.
-- `SerdeWincodeCodec` (ID 5) is the default for Serde protocols and spawn arguments. It replaces the retired ID 1. `raf_binary` retains ID 2. Changing codec IDs requires a coordinated upgrade.
+- `WincodeCodec` (ID 2) encodes the selected variant body using a checked native schema. `WincodePayload` implementations supply a depth bound and validate dynamic fields before allocation.
+- `SerdeWincodeCodec` (ID 3) is the default for Serde protocols and spawn arguments. Changing codec IDs across peers requires a coordinated upgrade.
 - `SerdeWincodeCodec` integrates Serde through an RAII scope so embedded actor references reuse the same export and proxy resolution.
 - Bare serialization outside a valid RAF codec context and serialization of an unexported local actor fail explicitly.
 - Decoding a local actor that has already terminated or been unpublished produces a stopped/invalid handle where specified, rather than discarding an otherwise valid outer business message.

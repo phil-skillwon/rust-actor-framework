@@ -23,7 +23,7 @@ python3 scripts/summarize_codecs.py "$output/run-1.csv" "$output/run-2.csv" "$ou
 
 ## What is measured
 
-Both protocols have the same variant IDs, handler bodies and typed replies. The codec IDs are 2 for `raf_binary` and 4 for `wincode`. Each payload gets its own preflight checks and a round-trip equality check before measurement.
+Both protocols have the same variant IDs, handler bodies and typed replies. The codec IDs are 1 for `raf_binary` and 2 for `wincode`. Each payload gets its own preflight checks and a round-trip equality check before measurement.
 
 | Case | Contents |
 |---|---|

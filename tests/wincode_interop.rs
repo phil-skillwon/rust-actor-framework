@@ -23,7 +23,6 @@ fn both_protocols_echo_over_tcp_and_mutual_tls() {
     assert_eq!(Candidate::CODEC_ID, CodecId::WINCODE);
     assert_ne!(Binary::CODEC_ID, Candidate::CODEC_ID);
     assert_ne!(Candidate::CODEC_ID, CodecId::WINCODE_SERDE);
-    assert_ne!(Candidate::CODEC_ID, CodecId::JSON);
     for mtls in [false, true] {
         let pair = Pair::open(mtls);
         pair.client.block_on(async {

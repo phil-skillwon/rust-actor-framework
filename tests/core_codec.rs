@@ -238,9 +238,10 @@ enum Native {
 #[tokio::test]
 async fn native_wincode_uses_header_tags_and_rejects_inconsistent_lengths() {
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
-    assert_eq!(Native::CODEC_ID, CodecId::new(4));
+    assert_eq!(Native::CODEC_ID, CodecId::WINCODE);
+    assert_eq!(Native::CODEC_ID, CodecId::new(2));
+    assert_ne!(Native::CODEC_ID, CodecId::RAF_BINARY);
     assert_ne!(Native::CODEC_ID, CodecId::WINCODE_SERDE);
-    assert_ne!(Native::CODEC_ID, CodecId::new(1));
     for message in [
         Native::Sum((0..1024).collect()),
         Native::Data(Bytes::from_static(b"blob")),

@@ -354,15 +354,12 @@ impl fmt::Display for VariantId {
 pub struct CodecId(pub u16);
 
 impl CodecId {
-    // ID 1 belongs to the retired v0.3 Serde format. Never reuse it.
-    /// Native wincode schema with the variant ID in the RAF header.
-    pub const WINCODE: Self = Self(4);
-    /// Default Serde bridge using wincode primitives.
-    pub const WINCODE_SERDE: Self = Self(5);
     /// First-class handwritten zero-overhead binary wire codec.
-    pub const RAF_BINARY: Self = Self(2);
-    /// Reserved ID for user-defined or example UTF-8 JSON `RemoteCodec`s.
-    pub const JSON: Self = Self(3);
+    pub const RAF_BINARY: Self = Self(1);
+    /// Native wincode schema with the variant ID in the RAF header.
+    pub const WINCODE: Self = Self(2);
+    /// Default Serde bridge using wincode primitives.
+    pub const WINCODE_SERDE: Self = Self(3);
 
     /// Constructs a custom `CodecId` from a raw `u16`.
     #[inline]
@@ -380,9 +377,9 @@ impl CodecId {
 impl fmt::Display for CodecId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::WINCODE => f.write_str("wincode(4)"),
-            Self::WINCODE_SERDE => f.write_str("wincode_serde(5)"),
-            Self::RAF_BINARY => f.write_str("raf_binary(2)"),
+            Self::RAF_BINARY => f.write_str("raf_binary(1)"),
+            Self::WINCODE => f.write_str("wincode(2)"),
+            Self::WINCODE_SERDE => f.write_str("wincode_serde(3)"),
             Self(other) => write!(f, "codec({other})"),
         }
     }
@@ -617,10 +614,12 @@ mod tests {
 
     #[test]
     fn codec_generation_timeout_and_display_formatting() {
-        assert_eq!(CodecId::WINCODE_SERDE, CodecId(5));
-        assert_eq!(CodecId::RAF_BINARY, CodecId(2));
-        assert_eq!(CodecId::WINCODE_SERDE.to_string(), "wincode_serde(5)");
-        assert_eq!(CodecId::RAF_BINARY.to_string(), "raf_binary(2)");
+        assert_eq!(CodecId::RAF_BINARY, CodecId(1));
+        assert_eq!(CodecId::WINCODE, CodecId(2));
+        assert_eq!(CodecId::WINCODE_SERDE, CodecId(3));
+        assert_eq!(CodecId::RAF_BINARY.to_string(), "raf_binary(1)");
+        assert_eq!(CodecId::WINCODE.to_string(), "wincode(2)");
+        assert_eq!(CodecId::WINCODE_SERDE.to_string(), "wincode_serde(3)");
         assert_eq!(CodecId::new(99).to_string(), "codec(99)");
 
         let g0 = ExportGeneration::INITIAL;

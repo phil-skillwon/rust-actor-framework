@@ -9,15 +9,16 @@ The initial public GitHub and crates.io release is `0.3.0`.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
 ### Changed
 - TLS now reads PEM certificate chains and private keys directly with `rustls-pki-types`. Inputs with multiple private keys are still rejected.
 - Removed unused Criterion and its transitive CLI parser.
-- **Breaking change.** Retired the original Serde wire codec (ID 1) and its maintenance advisory exception. The default Serde path and spawn arguments now use `wincode_serde` (ID 5). Upgrade both peers together. Native `wincode` uses ID 4. See the [migration guide](doc/user/05-serialization-and-codecs.md).
-- Optimized `raf_binary` integer-vector encoding while preserving its wire format. Added separate vector, codec timing and allocation benchmarks.
-- Optimized `raf_binary` framing and decoding while preserving codec ID 2 and its wire format.
+- **Breaking wire change.** Retired the unmaintained `bincode` Serde backend (and its advisory exception) and removed the unused `CodecId::JSON` constant; replaced the Serde path with `wincode` and `wincode_serde`, and renumbered built-in `CodecId` constants sequentially without gaps (`RAF_BINARY = 1`, `WINCODE = 2`, `WINCODE_SERDE = 3`; ID `0` remains unallocated). Upgrade all communicating peers together, including `raf_binary` nodes and factories using the default `SpawnArgs` codec. See the [migration guide](doc/user/05-serialization-and-codecs.md).
+- Optimized `raf_binary` integer-vector encoding, framing, and decoding while keeping its binary payload wire layout unchanged. Added separate vector, codec timing, allocation, and `--inflight N` concurrent benchmarks.
   - Use bounded frame size estimates and avoid recomputing them during unicast encoding. Eligible 8–16 KiB numeric slices support 32-byte relative alignment.
   - Allow direct unicast frames to share a trailing `Bytes` payload of at least 16 KiB. Each frame owns its segment across nested and scoped-thread encoding. Invalid writes after a detached payload return a serialization error.
-  - Write contiguous string and byte prefixes together with their payloads. Fixed-layout vectors support unwind-safe initialization, and UTF-8 errors preserve the original byte offset.
+  - Write contiguous string and byte prefixes together with their payloads. Fixed-layout vectors support unwind-safe initialization, little-endian primitive arrays decode in one bulk copy, and UTF-8 validation skips validated ASCII chunks while preserving field-relative error offsets.
   - Support empty tuple and named variants in generated frame plans.
 - Removed two bookkeeping allocations from the `wincode_serde` scope per encode or decode.
 

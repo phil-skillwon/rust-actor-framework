@@ -8,13 +8,15 @@ Enable `remote` and `macros` to generate the protocol bridge. Both peers must ag
 
 | Protocol setting | ID | Payload contract | Use case |
 |---|---:|---|---|
-| `codec = "raf_binary"` | 2 | `WireEncode` and `WireDecode`, usually via `#[derive(WireCodec)]` | Recommended for new protocols, shared `Bytes` and actor handles |
-| `codec = "wincode"` | 4 | `WincodePayload` with a native wincode schema and explicit validation | Reviewed, finite payloads and bulk numeric collections |
-| `codec = "wincode_serde"` (default) | 5 | `serde::Serialize` and `serde::Deserialize` | Serde message types, embedded actor handles and default spawn arguments |
+| `codec = "raf_binary"` | 1 | `WireEncode` and `WireDecode`, usually via `#[derive(WireCodec)]` | Recommended for new protocols, shared `Bytes` and actor handles |
+| `codec = "wincode"` | 2 | `WincodePayload` with a native wincode schema and explicit validation | Reviewed, finite payloads and bulk numeric collections |
+| `codec = "wincode_serde"` (default) | 3 | `serde::Serialize` and `serde::Deserialize` | Serde message types, embedded actor handles and default spawn arguments |
+
+ID 0 remains unallocated; custom user-defined codecs can pick IDs outside the built-in `1..=3` range via `CodecId::new(...)`.
 
 ### Upgrading from 0.3.0
 
-The original Serde codec (ID 1) and its macro selector have been removed. For Serde-derived messages, omit the selector or use `codec = "wincode_serde"`. Rebuild both endpoints and coordinate the switch, including any factories using the default `SpawnArgs` codec. Peers expecting ID 1 reject the new IDs. Changing `min_compatible_version` cannot bridge a codec mismatch. Existing `raf_binary` messages keep ID 2 and their original bytes. Check any application-defined codec IDs against the new reservations.
+The original Serde codec, its macro selector, and the unused `CodecId::JSON` constant have been removed, and built-in codec IDs have been renumbered sequentially (`raf_binary = 1`, `wincode = 2`, `wincode_serde = 3`). For Serde-derived messages, omit the selector or use `codec = "wincode_serde"`. Rebuild and upgrade both endpoints together, including `raf_binary` peers and factories using the default `SpawnArgs` codec, because `0.3.0` peers used different numeric IDs (`1` for legacy Serde, `2` for `raf_binary`, `3` for `JSON`). Changing `min_compatible_version` cannot bridge a codec ID mismatch. Check any application-defined custom codec IDs against the built-in `1..=3` range.
 
 ### Native wincode
 
@@ -75,7 +77,7 @@ pub enum IngestProto {
 
 #### `raf_binary` Framing and Fast-Path Characteristics
 
-`raf_binary` keeps codec ID 2 and the same wire layout for contiguous and segmented frames.
+`raf_binary` uses codec ID 1 and keeps the same binary body wire layout for contiguous and segmented frames.
 
 - **Capacity planning.** Derived protocols estimate the contiguous bytes needed for each outgoing frame. Variable-width collections can use sampled estimates. A short estimate allows the buffer to grow, and an oversized estimate falls back to a small initial allocation. The encoder checks actual frame and collection limits independently.
 - **Relative alignment.** For eligible bulk numeric copies of 8–16 KiB with a known offset, the proxy can adjust the frame start so the source and destination addresses have the same remainder modulo 32. The adjustment adds no padding to the wire. Its benefit varies with the allocator and workload.

@@ -10,7 +10,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.100%2B-blue.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#safety-toolchain--license)
 
-**`rust-actor-framework` (`raf` `v0.3.0`)** is a statically typed actor framework inspired by the [C++ Actor Framework (CAF)](https://github.com/actor-framework/actor-framework), designed for low-latency and high-concurrency applications.
+**`rust-actor-framework` (`raf` `v0.3.1`)** is a statically typed actor framework inspired by the [C++ Actor Framework (CAF)](https://github.com/actor-framework/actor-framework), designed for low-latency and high-concurrency applications.
 
 RAF uses compile-time, strongly typed protocol macros to avoid per-message `Box<dyn Any>` boxing and per-request `oneshot` channels. It provides local concurrency, non-blocking TCP/UDP I/O brokers, BASP-inspired distributed communication with TLS/mTLS, multi-hop relay routing, rolling protocol upgrades, observability, and deterministic testing.
 
@@ -20,7 +20,7 @@ RAF uses compile-time, strongly typed protocol macros to avoid per-message `Box<
 - **Request-response without per-request `oneshot` channels (`SlotGen64`)**: Uses 64-bit generational slot IDs, bounded pending-request quotas, non-escaping `RequestFuture<'c, R>`, cross-protocol forwarding through `ResponsePromise::delegate`, and coordinated fan-out with `select_all` / `select_any` across `Context`, `AsyncClient`, `BlockingCtx`, and `ScopedActor`.
 - **Merged `ActorControlBlock` allocation and statically dispatched mailboxes**: Cache-line-separated reference counts, four priority lanes (`Control > Response > High > Normal`), and three mailbox policies: `StrictFifo`, `BoundedRing`, and `UnorderedSharded`. `Recipient<M>` and `RequestRecipient<Req, Reply>` provide allocation-free protocol narrowing, while `spawn_ready_with` supports two-phase asynchronous initialization.
 - **Sharded timing wheels, explicit state machines, and bounded streams**: Includes `ShardedWheelClock`, `Stash<P>` with Rust `enum` state machines, generation-based `set_idle_timeout`, `ActorCompanion<P>` for Tokio `LocalSet` and GUI loops, and demand-driven stream consumption through `Context::consume_stream`.
-- **Distributed communication and rolling upgrades (`remote` / `tls`)**: Provides `#[derive(WireCodec)]` with in-place `BytesMut` encoding, zero-copy `Bytes` slicing, vectored writes, and `BincodeCodec` interoperability. The distributed stack includes private-by-default exports, asynchronous DNS with RFC 8305 Happy Eyeballs, DNS SNI and IP SAN verification, TLS/mTLS with ALPN `"raf/1"`, non-blocking third-party connections, typed remote spawning, opt-in multi-hop routing, and `min_compatible_version` negotiation.
+- **Distributed communication and rolling upgrades (`remote` / `tls`)**: Provides `#[derive(WireCodec)]` with in-place `BytesMut` encoding, zero-copy `Bytes` slicing, vectored writes, and native or Serde-based wincode integration. The distributed stack includes private-by-default exports, asynchronous DNS with RFC 8305 Happy Eyeballs, DNS SNI and IP SAN verification, TLS/mTLS with ALPN `"raf/1"`, non-blocking third-party connections, typed remote spawning, opt-in multi-hop routing, and `min_compatible_version` negotiation.
 - **Controlled memory-safety policy**: The root crate uses `#![deny(unsafe_code)]` with an audited allowlist for selected hot paths. `raf-macros` and all five companion crates use `#![forbid(unsafe_code)]`. The safety workflow includes `scripts/check_unsafe_whitelist.sh`, Loom models, Miri with Stacked and Tree Borrows, fuzzing, and regression tests.
 
 ## Quick Start
@@ -90,24 +90,24 @@ fn main() {
 |---|---|---|
 | `macros` | **Yes** | Enables `#[derive(Protocol)]` from `raf-macros`; combining it with `remote` also exports `#[derive(WireCodec)]`. |
 | `io` | No | Safe, non-blocking TCP/UDP brokers through `raf::io::{TcpServer, TcpClient, UdpEndpoint}`, `ReadPolicy`, and `ReadControlHandle`. |
-| `remote` | No | BASP-inspired distributed messaging, asynchronous DNS and Happy Eyeballs, `WireCodec`, `BincodeCodec`, `ExportTable`, lazy third-party connections, typed remote spawning, opt-in multi-hop routing, and protocol-version negotiation. |
+| `remote` | No | BASP-inspired distributed messaging, asynchronous DNS and Happy Eyeballs, `WireCodec`, `WincodeCodec` and `SerdeWincodeCodec`, `ExportTable`, lazy third-party connections, typed remote spawning, opt-in multi-hop routing, and protocol-version negotiation. |
 | `tls` | No | Implies `remote`; enables TLS/mTLS through `tokio-rustls`, DNS SNI and IP SAN verification, ALPN `"raf/1"`, and `from_rustls` customization. |
 | `tls-native-roots` | No | Implies `tls`; enables `TlsCaBundle::from_native_roots()` for loading operating-system root certificates. |
 | `metrics` | No | Enables instrumentation through `metrics = "0.24"`; disabled instrumentation compiles away. |
 | `serde-config` | No | Derives `serde::{Serialize, Deserialize}` for `ActorSystemConfig` and `BlockingOptions`. |
 | `test-util` | No | Enables `TestSystem`, `MockClock`, `Probe<P>`, and the single-step `TestActorHarness<A>`. |
 
-### Workspace & Official Companion Crates (`v0.3.0`)
+### Workspace & Official Companion Crates (`v0.3.1`)
 
 | Crate | Version | Safety Policy | Purpose |
 |---|---:|---|---|
-| `rust-actor-framework` (`raf`) | `0.3.0` | `#![deny(unsafe_code)]` with an audited allowlist | Actor microkernel, lock-free queues, and optional `io`, `remote`/`tls`, `metrics`, and `test-util` capabilities. |
-| [`raf-macros`](raf-macros/README.md) | `0.3.0` | `#![forbid(unsafe_code)]` | Compile-time `#[derive(Protocol)]` and `#[derive(WireCodec)]` procedural macros. |
-| [`raf-metrics-prometheus`](crates/raf-metrics-prometheus/README.md) | `0.3.0` | `#![forbid(unsafe_code)]` | Lightweight Prometheus `GET /metrics` export and Linux `/proc/self` process metrics without Axum or Hyper. |
-| [`raf-patterns`](crates/raf-patterns/README.md) | `0.3.0` | `#![forbid(unsafe_code)]` | Worker routing through `RoundRobinPool`, `RandomPool`, `ConsistentHashPool`, `ScatterGatherPool`, and backpressured `WorkPullingCoordinator`. |
-| [`raf-supervise`](crates/raf-supervise/README.md) | `0.3.0` | `#![forbid(unsafe_code)]` | OTP-style supervision trees (`OneForOne`, `OneForAll`, `RestForOne`), exponential-backoff `RestartPolicy`, and `await_all_actors_done`. |
-| [`raf-flow`](crates/raf-flow/README.md) | `0.3.0` | `#![forbid(unsafe_code)]` | Demand-driven backpressure pipelines through `SpscRing`, `futures-core::Stream`, and `Flow<T>::consume_on`. |
-| [`raf-console`](crates/raf-console/README.md) | `0.3.0` | `#![forbid(unsafe_code)]` | Lightweight runtime inspection through `ActorSystem::snapshot()` and `/metrics`, without a heavy TUI stack. |
+| `rust-actor-framework` (`raf`) | `0.3.1` | `#![deny(unsafe_code)]` with an audited allowlist | Actor microkernel, lock-free queues, and optional `io`, `remote`/`tls`, `metrics`, and `test-util` capabilities. |
+| [`raf-macros`](raf-macros/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Compile-time `#[derive(Protocol)]` and `#[derive(WireCodec)]` procedural macros. |
+| [`raf-metrics-prometheus`](crates/raf-metrics-prometheus/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Lightweight Prometheus `GET /metrics` export and Linux `/proc/self` process metrics without Axum or Hyper. |
+| [`raf-patterns`](crates/raf-patterns/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Worker routing through `RoundRobinPool`, `RandomPool`, `ConsistentHashPool`, `ScatterGatherPool`, and backpressured `WorkPullingCoordinator`. |
+| [`raf-supervise`](crates/raf-supervise/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | OTP-style supervision trees (`OneForOne`, `OneForAll`, `RestForOne`), exponential-backoff `RestartPolicy`, and `await_all_actors_done`. |
+| [`raf-flow`](crates/raf-flow/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Demand-driven backpressure pipelines through `SpscRing`, `futures-core::Stream`, and `Flow<T>::consume_on`. |
+| [`raf-console`](crates/raf-console/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Lightweight runtime inspection through `ActorSystem::snapshot()` and `/metrics`, without a heavy TUI stack. |
 
 See [ROADMAP.md](ROADMAP.md) for planned QUIC transport, distributed streams, discovery, and multi-language bindings. Application-layer HTTP/SSE, WebSocket, and custom JSON codec integrations are demonstrated as examples rather than built into the core.
 

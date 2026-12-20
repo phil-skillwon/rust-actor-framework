@@ -1,12 +1,13 @@
 # RAF Fuzzing Targets (`cargo-fuzz` / libFuzzer)
 
 This standalone workspace houses libFuzzer targets for untrusted network wire
-inputs (SPEC §12.2, `engineering/05-testing-strategy.md` §3.5):
+inputs as part of [codec validation](../doc/spec/06-engineering/SPEC.md).
 
+- `fuzz_io_read_policy` exercises broker read policies and frame boundaries.
 - `fuzz_frame_header`: Exercises `FrameHeader::decode_and_validate`, streaming
   `FrameDecoder` (both bulk and fragmented chunk feeds), and
   `WireFrame::decode_raw` across all 17 active `FrameKind` opcodes.
-- `fuzz_remote_codec`: Exercises both `BincodeCodec` and handwritten binary
+- `fuzz_remote_codec`: Exercises `WincodeCodec`, `SerdeWincodeCodec` and handwritten binary
   `WireDecode` / `#[derive(WireCodec)]` / `#[protocol(codec = "raf_binary", remote)]`
   against arbitrary hostile payloads (forged lengths, deep recursion, invalid
   UTF-8, invalid discriminants, truncated `WireActorRef` headers).

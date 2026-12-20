@@ -13,7 +13,10 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 
 use crate::actor::{ActorRef, Down, Exit, NodeDown};
-use crate::codec::{DecodeCtx, EncodeCtx, wire_buf};
+use crate::codec::{
+    ALIGN_BULK_MAX_BYTES, ALIGN_BULK_MIN_BYTES, DecodeCtx, EncodeCtx,
+    UNICAST_SEGMENTED_BYTES_THRESHOLD, WireEncodePlan, wire_buf,
+};
 use crate::error::{ActorError, ErrorCode, ExitReason, PanicError, RequestError, SendError};
 use crate::id::{
     ActorAddr, ActorId, ApplicationId, CodecId, ExportGeneration, InstanceNonce, MonitorId, NodeId,
@@ -51,8 +54,14 @@ fn slice_size_hint<T: WireEncode>(slice: &[T]) -> usize {
     }
     const SAMPLES: usize = 32;
     let mut sum = 0usize;
+    // Compute floor(i * span / intervals) without overflowing usize or
+    // paying for a wide division for every sampled element.
+    let span = slice.len() - 1;
+    let intervals = SAMPLES - 1;
+    let step = span / intervals;
+    let remainder = span % intervals;
     for i in 0..SAMPLES {
-        let index = (i as u128 * (slice.len() - 1) as u128 / (SAMPLES - 1) as u128) as usize;
+        let index = i * step + i * remainder / intervals;
         sum = sum.saturating_add(slice[index].wire_size_hint());
     }
     sum.saturating_mul(slice.len()).div_ceil(SAMPLES)
@@ -83,6 +92,24 @@ pub trait WireEncode: Send + 'static {
     #[doc(hidden)]
     const ENCODE_ZST_WORK_UNITS: usize = 0;
 
+    /// `true` for fixed-width numeric primitives encoded via single-`memcpy`
+    /// little-endian bulk transfer (`u8..=f64`).
+    #[doc(hidden)]
+    const IS_BULK_LE_PRIMITIVE: bool = false;
+
+    /// `true` when this type may end with a trailing [`Bytes`] field eligible
+    /// for zero-copy segmented unicast framing (`>= 16 KiB`).
+    ///
+    /// Compile-time constant so types without trailing `Bytes` pay zero
+    /// runtime instructions on the segmented check.
+    #[doc(hidden)]
+    const MAY_DETACH_TAIL: bool = false;
+
+    /// `true` when this type may contain a fixed-offset bulk little-endian
+    /// primitive slice eligible for `8 KiB..=16 KiB` relative frame alignment.
+    #[doc(hidden)]
+    const MAY_HAVE_BULK_ALIGN: bool = false;
+
     /// Conservative encoded byte-size hint allowing single upfront `dst.reserve`
     /// without intermediate reallocations.
     #[inline]
@@ -90,8 +117,59 @@ pub trait WireEncode: Send + 'static {
         Self::FIXED_WIRE_SIZE.unwrap_or(0)
     }
 
+    /// Returns the byte length of any trailing [`Bytes`] field that will be
+    /// detached into `OutboundFrame::Segmented` when segmented encoding is active.
+    #[doc(hidden)]
+    #[inline]
+    fn wire_detached_tail_len(&self) -> usize {
+        0
+    }
+
+    /// Returns `(body_offset, src_ptr_mod_32)` when this value contains a bulk
+    /// little-endian slice in the `8 KiB..=16 KiB` relative-alignment window.
+    #[doc(hidden)]
+    #[inline]
+    fn wire_bulk_align_hint(&self) -> Option<(usize, u8)> {
+        None
+    }
+
+    /// Computes the outbound frame pre-sizing and alignment plan for `self`.
+    #[doc(hidden)]
+    #[inline]
+    fn wire_encode_plan(&self) -> WireEncodePlan {
+        let detached = if Self::MAY_DETACH_TAIL {
+            self.wire_detached_tail_len()
+        } else {
+            0
+        };
+        let contiguous_hint = self.wire_size_hint().saturating_sub(detached);
+        let align_target = if Self::MAY_HAVE_BULK_ALIGN && detached == 0 {
+            self.wire_bulk_align_hint()
+        } else {
+            None
+        };
+        WireEncodePlan {
+            contiguous_hint: Some(contiguous_hint),
+            align_target,
+        }
+    }
+
     /// Appends the compact binary encoding of `self` to `dst`.
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError>;
+
+    /// Tail-position encoder invoked for the final field of a frame payload.
+    ///
+    /// Identical to [`Self::wire_encode`] unless `Self::MAY_DETACH_TAIL` is
+    /// `true` and `ctx.can_detach_tail()` is enabled by a segmented frame builder.
+    #[doc(hidden)]
+    #[inline]
+    fn wire_encode_tail(
+        &self,
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        self.wire_encode(dst, ctx)
+    }
 
     /// Fast-path direct encoder into a pre-reserved [`wire_buf::FixedBufWriter`].
     ///
@@ -138,7 +216,7 @@ pub trait WireEncode: Send + 'static {
             });
             return Ok(());
         }
-        ctx.reserve_bounded(dst, slice_size_hint(slice));
+        ctx.reserve_unplanned(dst, || slice_size_hint(slice));
         for item in slice {
             let before_len = dst.len();
             let before_zst = ctx.remaining_zst_elements();
@@ -236,6 +314,9 @@ pub trait WireDecode: Sized + Send + 'static {
                     .max(MAX_FALLIBLE_PREALLOC_BYTES);
                 len.min((byte_cap / std::mem::size_of::<Self>().max(1)).max(1))
             };
+            if init_cap == len {
+                return wire_buf::read_fixed_vec(raw, len, elem_size, Self::wire_decode_fixed);
+            }
             let mut out = Vec::with_capacity(init_cap);
             for chunk in raw.chunks_exact(elem_size) {
                 let mut reader = wire_buf::FixedBufReader::from_slice(chunk);
@@ -263,6 +344,18 @@ pub trait WireDecode: Sized + Send + 'static {
             out.push(Self::wire_decode(src, ctx)?);
         }
         Ok(out)
+    }
+
+    /// Bulk fixed-size `[Self; N]` array decoding hook specialized by
+    /// little-endian numeric primitives for single-`memcpy` array decoding.
+    #[doc(hidden)]
+    #[inline]
+    fn wire_decode_fixed_array<const N: usize>(
+        src: &mut &[u8],
+        fixed_bytes: usize,
+    ) -> Result<[Self; N], ActorError> {
+        let mut reader = wire_buf::FixedBufReader::take(src, fixed_bytes)?;
+        wire_buf::try_build_array(|_| Self::wire_decode_fixed(&mut reader))
     }
 }
 
@@ -400,6 +493,7 @@ macro_rules! impl_wire_numeric {
         $(
             impl WireEncode for $ty {
                 const FIXED_WIRE_SIZE: Option<usize> = Some(std::mem::size_of::<$ty>());
+                const IS_BULK_LE_PRIMITIVE: bool = true;
 
                 #[inline]
                 fn wire_size_hint(&self) -> usize {
@@ -482,6 +576,23 @@ macro_rules! impl_wire_numeric {
                         Ok(out)
                     }
                 }
+
+                #[inline]
+                fn wire_decode_fixed_array<const N: usize>(
+                    src: &mut &[u8],
+                    fixed_bytes: usize,
+                ) -> Result<[Self; N], ActorError> {
+                    #[cfg(target_endian = "little")]
+                    {
+                        let _ = fixed_bytes;
+                        wire_buf::get_le_array::<Self, N>(src)
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    {
+                        let mut reader = wire_buf::FixedBufReader::take(src, fixed_bytes)?;
+                        wire_buf::try_build_array(|_| Self::wire_decode_fixed(&mut reader))
+                    }
+                }
             }
         )*
     };
@@ -519,6 +630,25 @@ fn encode_len(len: usize, dst: &mut BytesMut) -> Result<(), ActorError> {
     Ok(())
 }
 
+// Reserve and commit a contiguous length prefix and payload together.
+// The collection limit bounds both the u32 conversion and the addition.
+#[inline]
+fn encode_bytes(
+    value: &[u8],
+    dst: &mut BytesMut,
+    ctx: &mut EncodeCtx<'_>,
+) -> Result<(), ActorError> {
+    const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize - 4) }
+    ctx.consume_collection_elements(value.len())?;
+    let len = 4 + value.len();
+    ctx.check_additional_budget(dst, len)?;
+    wire_buf::write_fixed_with(dst, len, |writer| {
+        writer.put_u32_le(value.len() as u32);
+        writer.put_bytes(value);
+    });
+    Ok(())
+}
+
 impl WireEncode for String {
     #[inline]
     fn wire_size_hint(&self) -> usize {
@@ -527,12 +657,26 @@ impl WireEncode for String {
 
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        ctx.consume_collection_elements(self.len())?;
-        ctx.check_and_reserve(dst, 4usize.saturating_add(self.len()))?;
-        encode_len(self.len(), dst)?;
-        wire_buf::put_bytes(dst, self.as_bytes());
-        Ok(())
+        encode_bytes(self.as_bytes(), dst, ctx)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_utf8_string_error(err: std::str::Utf8Error) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::SerializationFailed,
+        format!("invalid UTF-8 string in wire payload: {err}"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_utf8_arc_str_error(err: std::str::Utf8Error) -> ActorError {
+    ActorError::with_message(
+        ErrorCode::SerializationFailed,
+        format!("invalid UTF-8 Arc<str> in wire payload: {err}"),
+    )
 }
 
 impl WireDecode for String {
@@ -543,12 +687,9 @@ impl WireDecode for String {
         let len = wire_buf::get_u32_le(src)? as usize;
         ctx.check_collection_len(len, src.len(), 1)?;
         let raw = wire_buf::take_slice(src, len)?;
-        std::str::from_utf8(raw).map(str::to_owned).map_err(|err| {
-            ActorError::with_message(
-                ErrorCode::SerializationFailed,
-                format!("invalid UTF-8 string in wire payload: {err}"),
-            )
-        })
+        wire_buf::validate_utf8(raw)
+            .map(str::to_owned)
+            .map_err(invalid_utf8_string_error)
     }
 }
 
@@ -560,11 +701,7 @@ impl WireEncode for Arc<str> {
 
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        ctx.consume_collection_elements(self.len())?;
-        ctx.check_and_reserve(dst, 4usize.saturating_add(self.len()))?;
-        encode_len(self.len(), dst)?;
-        wire_buf::put_bytes(dst, self.as_bytes());
-        Ok(())
+        encode_bytes(self.as_bytes(), dst, ctx)
     }
 }
 
@@ -576,30 +713,58 @@ impl WireDecode for Arc<str> {
         let len = wire_buf::get_u32_le(src)? as usize;
         ctx.check_collection_len(len, src.len(), 1)?;
         let raw = wire_buf::take_slice(src, len)?;
-        std::str::from_utf8(raw)
+        wire_buf::validate_utf8(raw)
             .map(Arc::<str>::from)
-            .map_err(|err| {
-                ActorError::with_message(
-                    ErrorCode::SerializationFailed,
-                    format!("invalid UTF-8 Arc<str> in wire payload: {err}"),
-                )
-            })
+            .map_err(invalid_utf8_arc_str_error)
     }
 }
 
 impl WireEncode for Bytes {
+    const MAY_DETACH_TAIL: bool = true;
+    const MAY_HAVE_BULK_ALIGN: bool = true;
+
     #[inline]
     fn wire_size_hint(&self) -> usize {
         4 + self.len()
     }
 
     #[inline]
+    fn wire_detached_tail_len(&self) -> usize {
+        if self.len() >= UNICAST_SEGMENTED_BYTES_THRESHOLD {
+            self.len()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn wire_bulk_align_hint(&self) -> Option<(usize, u8)> {
+        let byte_len = self.len();
+        if (ALIGN_BULK_MIN_BYTES..UNICAST_SEGMENTED_BYTES_THRESHOLD).contains(&byte_len) {
+            return Some((4, (self.as_ptr().addr() & 31) as u8));
+        }
+        None
+    }
+
+    #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        ctx.consume_collection_elements(self.len())?;
-        ctx.check_and_reserve(dst, 4usize.saturating_add(self.len()))?;
-        encode_len(self.len(), dst)?;
-        wire_buf::put_bytes(dst, self.as_ref());
-        Ok(())
+        encode_bytes(self.as_ref(), dst, ctx)
+    }
+
+    #[inline]
+    fn wire_encode_tail(
+        &self,
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        if self.len() >= UNICAST_SEGMENTED_BYTES_THRESHOLD && ctx.can_detach_tail() {
+            ctx.consume_collection_elements(self.len())?;
+            ctx.check_additional_budget(dst, 4usize.saturating_add(self.len()))?;
+            const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize) }
+            wire_buf::put_u32_le(dst, self.len() as u32);
+            return ctx.set_detached_tail(self.clone(), dst.len());
+        }
+        self.wire_encode(dst, ctx)
     }
 }
 
@@ -616,9 +781,22 @@ impl WireDecode for Bytes {
 }
 
 impl<T: WireEncode> WireEncode for Vec<T> {
+    const MAY_HAVE_BULK_ALIGN: bool = cfg!(target_endian = "little") && T::IS_BULK_LE_PRIMITIVE;
+
     #[inline]
     fn wire_size_hint(&self) -> usize {
         4usize.saturating_add(slice_size_hint(self))
+    }
+
+    #[inline]
+    fn wire_bulk_align_hint(&self) -> Option<(usize, u8)> {
+        if Self::MAY_HAVE_BULK_ALIGN {
+            let byte_len = std::mem::size_of_val(self.as_slice());
+            if (ALIGN_BULK_MIN_BYTES..=ALIGN_BULK_MAX_BYTES).contains(&byte_len) {
+                return Some((4, (self.as_ptr().addr() & 31) as u8));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -626,7 +804,9 @@ impl<T: WireEncode> WireEncode for Vec<T> {
         ctx.enter_nested(|ctx| {
             ctx.consume_collection_elements(self.len())?;
             ctx.check_additional_budget(dst, 4)?;
-            encode_len(self.len(), dst)?;
+            // consume_collection_elements already checked the hard length bound.
+            const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize) }
+            wire_buf::put_u32_le(dst, self.len() as u32);
             T::wire_encode_slice(self.as_slice(), dst, ctx)
         })
     }
@@ -680,7 +860,7 @@ impl<K: WireEncode, V: WireEncode, S: BuildHasher + Send + 'static> WireEncode
         ctx.enter_nested(|ctx| {
             ctx.consume_collection_elements(self.len())?;
             ctx.check_additional_budget(dst, 4)?;
-            ctx.reserve_bounded(dst, self.wire_size_hint());
+            ctx.reserve_unplanned(dst, || self.wire_size_hint());
             encode_len(self.len(), dst)?;
             for (k, v) in self {
                 let before_len = dst.len();
@@ -777,7 +957,7 @@ impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
         ctx.enter_nested(|ctx| {
             ctx.consume_collection_elements(self.len())?;
             ctx.check_additional_budget(dst, 4)?;
-            ctx.reserve_bounded(dst, self.wire_size_hint());
+            ctx.reserve_unplanned(dst, || self.wire_size_hint());
             encode_len(self.len(), dst)?;
             for (k, v) in self {
                 let before_len = dst.len();
@@ -933,10 +1113,12 @@ impl<T: WireDecode, const N: usize> WireDecode for [T; N] {
         if let Some(fixed) = Self::FIXED_WIRE_SIZE {
             if fixed == 0 {
                 ctx.consume_zst_budget(Self::ZST_WORK_UNITS)?;
+                ctx.check_fixed_depth(Self::FIXED_WIRE_DEPTH)?;
+                let mut reader = wire_buf::FixedBufReader::take(src, 0)?;
+                return Self::wire_decode_fixed(&mut reader);
             }
             ctx.check_fixed_depth(Self::FIXED_WIRE_DEPTH)?;
-            let mut reader = wire_buf::FixedBufReader::take(src, fixed)?;
-            return Self::wire_decode_fixed(&mut reader);
+            return T::wire_decode_fixed_array::<N>(src, fixed);
         }
         ctx.enter_nested(|ctx| {
             if T::MIN_WIRE_BYTES == 0 {
@@ -973,12 +1155,39 @@ impl<T: WireDecode, const N: usize> WireDecode for [T; N] {
 }
 
 impl<T: WireEncode> WireEncode for Option<T> {
+    const MAY_DETACH_TAIL: bool = T::MAY_DETACH_TAIL;
+    const MAY_HAVE_BULK_ALIGN: bool = T::MAY_HAVE_BULK_ALIGN;
+
     #[inline]
     fn wire_size_hint(&self) -> usize {
         match self {
             None => 1,
             Some(v) => 1usize.saturating_add(v.wire_size_hint()),
         }
+    }
+
+    #[inline]
+    fn wire_detached_tail_len(&self) -> usize {
+        if Self::MAY_DETACH_TAIL {
+            match self {
+                None => 0,
+                Some(v) => v.wire_detached_tail_len(),
+            }
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn wire_bulk_align_hint(&self) -> Option<(usize, u8)> {
+        if Self::MAY_HAVE_BULK_ALIGN
+            && let Some(v) = self
+        {
+            return v
+                .wire_bulk_align_hint()
+                .map(|(off, m)| (1usize.saturating_add(off), m));
+        }
+        None
     }
 
     #[inline]
@@ -993,6 +1202,30 @@ impl<T: WireEncode> WireEncode for Option<T> {
                 Some(v) => {
                     wire_buf::put_u8(dst, 1);
                     v.wire_encode(dst, ctx)
+                }
+            }
+        })
+    }
+
+    #[inline]
+    fn wire_encode_tail(
+        &self,
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        if !Self::MAY_DETACH_TAIL {
+            return self.wire_encode(dst, ctx);
+        }
+        ctx.enter_nested(|ctx| {
+            ctx.check_additional_budget(dst, 1)?;
+            match self {
+                None => {
+                    wire_buf::put_u8(dst, 0);
+                    Ok(())
+                }
+                Some(v) => {
+                    wire_buf::put_u8(dst, 1);
+                    v.wire_encode_tail(dst, ctx)
                 }
             }
         })
@@ -1013,12 +1246,39 @@ impl<T: WireDecode> WireDecode for Option<T> {
 }
 
 impl<T: WireEncode, E: WireEncode> WireEncode for Result<T, E> {
+    const MAY_DETACH_TAIL: bool = T::MAY_DETACH_TAIL || E::MAY_DETACH_TAIL;
+    const MAY_HAVE_BULK_ALIGN: bool = T::MAY_HAVE_BULK_ALIGN || E::MAY_HAVE_BULK_ALIGN;
+
     #[inline]
     fn wire_size_hint(&self) -> usize {
         match self {
             Ok(v) => 1usize.saturating_add(v.wire_size_hint()),
             Err(e) => 1usize.saturating_add(e.wire_size_hint()),
         }
+    }
+
+    #[inline]
+    fn wire_detached_tail_len(&self) -> usize {
+        if Self::MAY_DETACH_TAIL {
+            match self {
+                Ok(v) => v.wire_detached_tail_len(),
+                Err(e) => e.wire_detached_tail_len(),
+            }
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn wire_bulk_align_hint(&self) -> Option<(usize, u8)> {
+        if Self::MAY_HAVE_BULK_ALIGN {
+            let inner = match self {
+                Ok(v) => v.wire_bulk_align_hint(),
+                Err(e) => e.wire_bulk_align_hint(),
+            };
+            return inner.map(|(off, m)| (1usize.saturating_add(off), m));
+        }
+        None
     }
 
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
@@ -1032,6 +1292,30 @@ impl<T: WireEncode, E: WireEncode> WireEncode for Result<T, E> {
                 Err(e) => {
                     wire_buf::put_u8(dst, 1);
                     e.wire_encode(dst, ctx)
+                }
+            }
+        })
+    }
+
+    #[inline]
+    fn wire_encode_tail(
+        &self,
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        if !Self::MAY_DETACH_TAIL {
+            return self.wire_encode(dst, ctx);
+        }
+        ctx.enter_nested(|ctx| {
+            ctx.check_additional_budget(dst, 1)?;
+            match self {
+                Ok(v) => {
+                    wire_buf::put_u8(dst, 0);
+                    v.wire_encode_tail(dst, ctx)
+                }
+                Err(e) => {
+                    wire_buf::put_u8(dst, 1);
+                    e.wire_encode_tail(dst, ctx)
                 }
             }
         })
@@ -1056,10 +1340,30 @@ impl<T: WireEncode> WireEncode for Box<T> {
     const FIXED_WIRE_SIZE: Option<usize> = T::FIXED_WIRE_SIZE;
     const ENCODE_FIXED_WIRE_DEPTH: u8 = wire_buf::inc_depth(T::ENCODE_FIXED_WIRE_DEPTH);
     const ENCODE_ZST_WORK_UNITS: usize = T::ENCODE_ZST_WORK_UNITS;
+    const MAY_DETACH_TAIL: bool = T::MAY_DETACH_TAIL;
+    const MAY_HAVE_BULK_ALIGN: bool = T::MAY_HAVE_BULK_ALIGN;
 
     #[inline]
     fn wire_size_hint(&self) -> usize {
         (**self).wire_size_hint()
+    }
+
+    #[inline]
+    fn wire_detached_tail_len(&self) -> usize {
+        if Self::MAY_DETACH_TAIL {
+            (**self).wire_detached_tail_len()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn wire_bulk_align_hint(&self) -> Option<(usize, u8)> {
+        if Self::MAY_HAVE_BULK_ALIGN {
+            (**self).wire_bulk_align_hint()
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1077,6 +1381,18 @@ impl<T: WireEncode> WireEncode for Box<T> {
             return Ok(());
         }
         ctx.enter_nested(|ctx| (**self).wire_encode(dst, ctx))
+    }
+
+    #[inline]
+    fn wire_encode_tail(
+        &self,
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        if !Self::MAY_DETACH_TAIL {
+            return self.wire_encode(dst, ctx);
+        }
+        ctx.enter_nested(|ctx| (**self).wire_encode_tail(dst, ctx))
     }
 
     #[inline]
@@ -1113,33 +1429,50 @@ impl<T: WireDecode> WireDecode for Box<T> {
 // ── Tuples (1..=8) ───────────────────────────────────────────────────────────
 
 macro_rules! impl_wire_tuple {
-    ($(($idx:tt, $ty:ident)),+ $(,)?) => {
-        impl<$($ty: WireEncode),+> WireEncode for ($($ty,)+) {
-            const ENCODE_MIN_WIRE_BYTES: usize = 0usize $(.saturating_add($ty::ENCODE_MIN_WIRE_BYTES))+;
+    ($(($idx:tt, $ty:ident)),* ; ($last_idx:tt, $last_ty:ident)) => {
+        impl<$($ty: WireEncode,)* $last_ty: WireEncode> WireEncode for ($($ty,)* $last_ty,) {
+            const ENCODE_MIN_WIRE_BYTES: usize = 0usize
+                $(.saturating_add($ty::ENCODE_MIN_WIRE_BYTES))*
+                .saturating_add($last_ty::ENCODE_MIN_WIRE_BYTES);
             const FIXED_WIRE_SIZE: Option<usize> = {
+                #[allow(unused_mut)]
                 let mut acc = Some(0usize);
-                $(acc = wire_buf::sum_fixed_size(acc, $ty::FIXED_WIRE_SIZE);)+
-                acc
+                $(acc = wire_buf::sum_fixed_size(acc, $ty::FIXED_WIRE_SIZE);)*
+                wire_buf::sum_fixed_size(acc, $last_ty::FIXED_WIRE_SIZE)
             };
             const ENCODE_FIXED_WIRE_DEPTH: u8 = {
                 let mut d = 0u8;
-                $(d = wire_buf::max_depth(d, $ty::ENCODE_FIXED_WIRE_DEPTH);)+
+                $(d = wire_buf::max_depth(d, $ty::ENCODE_FIXED_WIRE_DEPTH);)*
+                d = wire_buf::max_depth(d, $last_ty::ENCODE_FIXED_WIRE_DEPTH);
                 wire_buf::inc_depth(d)
             };
             const ENCODE_ZST_WORK_UNITS: usize = if matches!(Self::FIXED_WIRE_SIZE, Some(0)) {
+                #[allow(unused_mut)]
                 let mut u = 0usize;
-                $(u = u.saturating_add(if $ty::ENCODE_ZST_WORK_UNITS == 0 { 1 } else { $ty::ENCODE_ZST_WORK_UNITS });)+
-                u
+                $(u = u.saturating_add(if $ty::ENCODE_ZST_WORK_UNITS == 0 { 1 } else { $ty::ENCODE_ZST_WORK_UNITS });)*
+                u.saturating_add(if $last_ty::ENCODE_ZST_WORK_UNITS == 0 { 1 } else { $last_ty::ENCODE_ZST_WORK_UNITS })
             } else {
                 0
             };
+            const MAY_DETACH_TAIL: bool = $last_ty::MAY_DETACH_TAIL;
 
             #[inline]
             fn wire_size_hint(&self) -> usize {
                 if let Some(fixed) = Self::FIXED_WIRE_SIZE {
                     return fixed;
                 }
-                0usize $(.saturating_add(self.$idx.wire_size_hint()))+
+                0usize
+                    $(.saturating_add(self.$idx.wire_size_hint()))*
+                    .saturating_add(self.$last_idx.wire_size_hint())
+            }
+
+            #[inline]
+            fn wire_detached_tail_len(&self) -> usize {
+                if Self::MAY_DETACH_TAIL {
+                    self.$last_idx.wire_detached_tail_len()
+                } else {
+                    0
+                }
             }
 
             #[inline]
@@ -1160,33 +1493,56 @@ macro_rules! impl_wire_tuple {
                     return Ok(());
                 }
                 ctx.enter_nested(|ctx| {
-                    $(self.$idx.wire_encode(dst, ctx)?;)+
+                    $(self.$idx.wire_encode(dst, ctx)?;)*
+                    self.$last_idx.wire_encode(dst, ctx)?;
+                    Ok(())
+                })
+            }
+
+            #[inline]
+            fn wire_encode_tail(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                if !Self::MAY_DETACH_TAIL {
+                    return self.wire_encode(dst, ctx);
+                }
+                ctx.enter_nested(|ctx| {
+                    $(self.$idx.wire_encode(dst, ctx)?;)*
+                    self.$last_idx.wire_encode_tail(dst, ctx)?;
                     Ok(())
                 })
             }
 
             #[inline]
             fn wire_encode_fixed(&self, w: &mut wire_buf::FixedBufWriter<'_>) {
-                $(self.$idx.wire_encode_fixed(w);)+
+                $(self.$idx.wire_encode_fixed(w);)*
+                self.$last_idx.wire_encode_fixed(w);
             }
         }
 
-        impl<$($ty: WireDecode),+> WireDecode for ($($ty,)+) {
-            const MIN_WIRE_BYTES: usize = 0usize $(.saturating_add($ty::MIN_WIRE_BYTES))+;
+        impl<$($ty: WireDecode,)* $last_ty: WireDecode> WireDecode for ($($ty,)* $last_ty,) {
+            const MIN_WIRE_BYTES: usize = 0usize
+                $(.saturating_add($ty::MIN_WIRE_BYTES))*
+                .saturating_add($last_ty::MIN_WIRE_BYTES);
             const FIXED_WIRE_SIZE: Option<usize> = {
+                #[allow(unused_mut)]
                 let mut acc = Some(0usize);
-                $(acc = wire_buf::sum_fixed_size(acc, $ty::FIXED_WIRE_SIZE);)+
-                acc
+                $(acc = wire_buf::sum_fixed_size(acc, $ty::FIXED_WIRE_SIZE);)*
+                wire_buf::sum_fixed_size(acc, $last_ty::FIXED_WIRE_SIZE)
             };
             const FIXED_WIRE_DEPTH: u8 = {
                 let mut d = 0u8;
-                $(d = wire_buf::max_depth(d, $ty::FIXED_WIRE_DEPTH);)+
+                $(d = wire_buf::max_depth(d, $ty::FIXED_WIRE_DEPTH);)*
+                d = wire_buf::max_depth(d, $last_ty::FIXED_WIRE_DEPTH);
                 wire_buf::inc_depth(d)
             };
             const ZST_WORK_UNITS: usize = if matches!(Self::FIXED_WIRE_SIZE, Some(0)) {
+                #[allow(unused_mut)]
                 let mut u = 0usize;
-                $(u = u.saturating_add(if $ty::ZST_WORK_UNITS == 0 { 1 } else { $ty::ZST_WORK_UNITS });)+
-                u
+                $(u = u.saturating_add(if $ty::ZST_WORK_UNITS == 0 { 1 } else { $ty::ZST_WORK_UNITS });)*
+                u.saturating_add(if $last_ty::ZST_WORK_UNITS == 0 { 1 } else { $last_ty::ZST_WORK_UNITS })
             } else {
                 0
             };
@@ -1205,43 +1561,26 @@ macro_rules! impl_wire_tuple {
                     return Self::wire_decode_fixed(&mut reader);
                 }
                 ctx.enter_nested(|ctx| {
-                    Ok(($($ty::wire_decode(src, ctx)?,)+))
+                    Ok(($($ty::wire_decode(src, ctx)?,)* $last_ty::wire_decode(src, ctx)?,))
                 })
             }
 
             #[inline]
             fn wire_decode_fixed(r: &mut wire_buf::FixedBufReader<'_>) -> Result<Self, ActorError> {
-                Ok(($($ty::wire_decode_fixed(r)?,)+))
+                Ok(($($ty::wire_decode_fixed(r)?,)* $last_ty::wire_decode_fixed(r)?,))
             }
         }
     };
 }
 
-impl_wire_tuple!((0, T0));
-impl_wire_tuple!((0, T0), (1, T1));
-impl_wire_tuple!((0, T0), (1, T1), (2, T2));
-impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3));
-impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4));
-impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5));
-impl_wire_tuple!(
-    (0, T0),
-    (1, T1),
-    (2, T2),
-    (3, T3),
-    (4, T4),
-    (5, T5),
-    (6, T6)
-);
-impl_wire_tuple!(
-    (0, T0),
-    (1, T1),
-    (2, T2),
-    (3, T3),
-    (4, T4),
-    (5, T5),
-    (6, T6),
-    (7, T7)
-);
+impl_wire_tuple!(; (0, T0));
+impl_wire_tuple!((0, T0); (1, T1));
+impl_wire_tuple!((0, T0), (1, T1); (2, T2));
+impl_wire_tuple!((0, T0), (1, T1), (2, T2); (3, T3));
+impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3); (4, T4));
+impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4); (5, T5));
+impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5); (6, T6));
+impl_wire_tuple!((0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (5, T5), (6, T6); (7, T7));
 
 // ── RAF Identity, Endpoint, Error & Lifecycle Types ──────────────────────────
 

@@ -20,7 +20,7 @@ use crate::mailbox::{Envelope, MessageOrigin, Priority};
 use crate::protocol::Payload;
 use crate::remote::AdvertisedEndpoint;
 use crate::remote::connection::ConnectionHandle;
-use crate::remote::proxy::VariantReplyEncodeFn;
+use crate::remote::proxy::{VariantReplyEncodeFn, VariantReplyPlanFn};
 use crate::request::MessageId;
 use crate::request::promise::RawReplyRoute;
 use crate::runtime::ActorSystem;
@@ -65,6 +65,7 @@ pub(crate) trait ExportedTarget: Send + Sync + 'static {
     #[allow(dead_code)]
     fn clone_any_actor_ref(&self) -> Box<dyn Any + Send + Sync>;
     fn reply_encoder(&self) -> VariantReplyEncodeFn;
+    fn reply_planner(&self) -> VariantReplyPlanFn;
 
     #[inline]
     fn accepts_protocol_version(&self, incoming: ProtocolVersion) -> bool {
@@ -153,6 +154,11 @@ impl<P: RemoteProtocol> ExportedTarget for TypedExportedTarget<P> {
     #[inline]
     fn reply_encoder(&self) -> VariantReplyEncodeFn {
         P::encode_reply_for_variant
+    }
+
+    #[inline]
+    fn reply_planner(&self) -> VariantReplyPlanFn {
+        P::reply_plan_for_variant
     }
 
     fn dispatch_one_way(
@@ -1510,7 +1516,7 @@ mod tests {
         }
     }
 
-    // Same ProtocolId & Version, DIFFERENT CodecId (BINCODE vs RAF_BINARY)!
+    // Same ProtocolId & Version, DIFFERENT CodecId (WINCODE_SERDE vs RAF_BINARY)!
     #[derive(Clone, Debug)]
     enum CalcWrongCodec {
         Ping,
@@ -1520,7 +1526,7 @@ mod tests {
         const WIRE_NAME: &'static str = "raf.test.s22.calc";
         const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1);
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
         type BlockingMessage = Self;
         fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
             match payload {

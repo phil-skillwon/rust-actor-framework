@@ -17,7 +17,7 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use raf::codec::{BincodeCodec, DecodeCtx, WireDecode, WireEncode};
+use raf::codec::{DecodeCtx, SerdeWincodeCodec, WireDecode, WireEncode};
 use raf::io::{
     IoCloseReason, ReadPolicy, TcpClient, TcpConnConfig, TcpConnEvent, UdpConfig, UdpEndpoint,
     UdpEvent,
@@ -605,10 +605,10 @@ fn v02_m12_m13_scoped_mock_clock_wait_down_and_duration_max_safe() {
     sys.shutdown_blocking().unwrap();
 }
 
-// ── V02-M14 & V02-L12: Bincode custom serde error not misclassified ─────────
+// ── V02-M14 & V02-L12: SerdeWincode custom serde error not misclassified ─────────
 
 #[test]
-fn v02_l12_bincode_custom_error_string_not_misclassified_as_raf_error() {
+fn v02_l12_wincode_serde_custom_error_string_not_misclassified_as_raf_error() {
     #[derive(Debug)]
     struct EvilSerde;
     impl<'de> serde::Deserialize<'de> for EvilSerde {
@@ -625,7 +625,7 @@ fn v02_l12_bincode_custom_error_string_not_misclassified_as_raf_error() {
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
     let mut dec = DecodeCtx::new(&sys);
     let mut slice: &[u8] = &[1, 2, 3, 4];
-    let err = BincodeCodec::decode::<EvilSerde>(&mut slice, &mut dec).unwrap_err();
+    let err = SerdeWincodeCodec::decode::<EvilSerde>(&mut slice, &mut dec).unwrap_err();
     assert_eq!(
         err.code,
         ErrorCode::SerializationFailed,

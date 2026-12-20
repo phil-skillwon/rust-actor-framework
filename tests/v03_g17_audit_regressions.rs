@@ -18,9 +18,9 @@ use raf::prelude::*;
 use raf::runtime::{Clock, Scheduled};
 use raf::{
     ActorAddr, ActorError, ActorRef, ActorSystem, ActorSystemConfig, AdvertisedEndpoint,
-    ApplicationId, BincodeCodec, ConnectConfig, DecodeCtx, DeterministicIdentityGenerator, Down,
-    EncodeCtx, ErrorCode, Exit, ExitReason, FactoryOptions, ListenConfig, NodeDown, NodeId,
-    ProtocolVersion, RemoteProtocol, RemoteRequestMessage, RequestError, RequestMessage,
+    ApplicationId, ConnectConfig, DecodeCtx, DeterministicIdentityGenerator, Down, EncodeCtx,
+    ErrorCode, Exit, ExitReason, FactoryOptions, ListenConfig, NodeDown, NodeId, ProtocolVersion,
+    RemoteProtocol, RemoteRequestMessage, RequestError, RequestMessage, SerdeWincodeCodec,
     TransportKind, VariantId, WireCodec, WireDecode, WireEncode,
 };
 use serde::{Deserialize, Serialize};
@@ -1059,17 +1059,17 @@ async fn g17_bug12_manual_remote_custom_codec_end_to_end_tcp() {
     srv.shutdown().await.unwrap();
 }
 
-// ── G17-BUG-13, G17-BUG-14 & G17-BUG-23: Bincode & WireEncode limits/panic ──
+// ── G17-BUG-13, G17-BUG-14 & G17-BUG-23: SerdeWincode & WireEncode limits/panic ──
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-enum BincodeZstVariantEnum {
+enum SerdeWincodeZstVariantEnum {
     EmptyStruct { _m: PhantomData<u8> },
     EmptyTuple((), ()),
     BombStruct { arr: Vec<()> },
 }
 
 #[test]
-fn g17_bug13_bug14_bug23_bincode_and_binary_codec_limits_and_panic_restore() {
+fn g17_bug13_bug14_bug23_wincode_serde_and_binary_codec_limits_and_panic_restore() {
     let sys = ActorSystem::new(ActorSystemConfig {
         worker_threads: Some(1),
         max_frame_size: 4 * 1024 * 1024,
@@ -1078,7 +1078,7 @@ fn g17_bug13_bug14_bug23_bincode_and_binary_codec_limits_and_panic_restore() {
     .unwrap();
 
     // 1. `G17-BUG-13`: Cumulative byte/str length across two fields > 1,000,000 MUST be
-    //    rejected BEFORE `TrackedSliceReader::get_byte_buffer` / `forward_read_str` allocates/scans!
+    //    rejected BEFORE the byte or string visitor allocates/scans!
     #[allow(dead_code)]
     struct RawByteBuf(Vec<u8>);
     impl<'de> Deserialize<'de> for RawByteBuf {
@@ -1109,7 +1109,7 @@ fn g17_bug13_bug14_bug23_bincode_and_binary_codec_limits_and_panic_restore() {
     let mut rd: &[u8] = &raw_two_bytes;
     let mut dctx = DecodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::decode::<(RawByteBuf, RawByteBuf)>(&mut rd, &mut dctx)
+        SerdeWincodeCodec::decode::<(RawByteBuf, RawByteBuf)>(&mut rd, &mut dctx)
             .err()
             .expect("second field must fail CollectionTooLarge")
             .code,
@@ -1119,7 +1119,7 @@ fn g17_bug13_bug14_bug23_bincode_and_binary_codec_limits_and_panic_restore() {
     let mut rd_str: &[u8] = &raw_two_bytes;
     let mut dctx_str = DecodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::decode::<(String, String)>(&mut rd_str, &mut dctx_str)
+        SerdeWincodeCodec::decode::<(String, String)>(&mut rd_str, &mut dctx_str)
             .unwrap_err()
             .code,
         ErrorCode::CollectionTooLarge
@@ -1127,38 +1127,39 @@ fn g17_bug13_bug14_bug23_bincode_and_binary_codec_limits_and_panic_restore() {
 
     // 2. `G17-BUG-14`: 5,000 enum variants with 4B discriminant + ZST fields succeed symmetrically,
     //    while `BombStruct { arr: [(); 5_000] }` is STILL rejected with `CollectionTooLarge`!
-    let valid_5000: Vec<BincodeZstVariantEnum> = (0..5_000)
+    let valid_5000: Vec<SerdeWincodeZstVariantEnum> = (0..5_000)
         .map(|i| {
             if i % 2 == 0 {
-                BincodeZstVariantEnum::EmptyStruct { _m: PhantomData }
+                SerdeWincodeZstVariantEnum::EmptyStruct { _m: PhantomData }
             } else {
-                BincodeZstVariantEnum::EmptyTuple((), ())
+                SerdeWincodeZstVariantEnum::EmptyTuple((), ())
             }
         })
         .collect();
     let mut bbuf = BytesMut::new();
     let mut ectx = EncodeCtx::new(&sys);
-    BincodeCodec::encode(&valid_5000, &mut bbuf, &mut ectx)
+    SerdeWincodeCodec::encode(&valid_5000, &mut bbuf, &mut ectx)
         .expect("G17-BUG-14: 4B-discriminant enum variants with ZST fields must encode");
     let mut brd: &[u8] = &bbuf;
     let mut bdctx = DecodeCtx::new(&sys);
-    let decoded = BincodeCodec::decode::<Vec<BincodeZstVariantEnum>>(&mut brd, &mut bdctx)
-        .expect("G17-BUG-14: 4B-discriminant enum variants with ZST fields must decode");
+    let decoded =
+        SerdeWincodeCodec::decode::<Vec<SerdeWincodeZstVariantEnum>>(&mut brd, &mut bdctx)
+            .expect("G17-BUG-14: 4B-discriminant enum variants with ZST fields must decode");
     assert_eq!(decoded.len(), 5_000);
 
-    let bomb = BincodeZstVariantEnum::BombStruct {
+    let bomb = SerdeWincodeZstVariantEnum::BombStruct {
         arr: vec![(); 5_000],
     };
     bbuf.clear();
     let mut ectx_bomb = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&bomb, &mut bbuf, &mut ectx_bomb)
+        SerdeWincodeCodec::encode(&bomb, &mut bbuf, &mut ectx_bomb)
             .unwrap_err()
             .code,
         ErrorCode::CollectionTooLarge
     );
 
-    // 3. `G17-BUG-23`: Panicking `Deserialize` MUST still restore `DecodeCtx::bincode_size_hint_cap`,
+    // 3. `G17-BUG-23`: Panicking `Deserialize` MUST still restore `the decoder scope`,
     //    and `Vec::wire_encode` / `encode_actor_ref` MUST reject tight budget BEFORE writing bytes!
     struct PanicDe;
     impl<'de> Deserialize<'de> for PanicDe {
@@ -1169,16 +1170,16 @@ fn g17_bug13_bug14_bug23_bincode_and_binary_codec_limits_and_panic_restore() {
     let mut pctx = DecodeCtx::new(&sys);
     let mut tiny_in: &[u8] = &[1u8, 2, 3, 4];
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = BincodeCodec::decode::<PanicDe>(&mut tiny_in, &mut pctx);
+        let _ = SerdeWincodeCodec::decode::<PanicDe>(&mut tiny_in, &mut pctx);
     }));
     assert!(caught.is_err());
     // Subsequent decode on the SAME `DecodeCtx` must still work cleanly with restored hint cap!
     let mut ok_buf = BytesMut::new();
     let mut ok_enc = EncodeCtx::new(&sys);
     let big_vec: Vec<u32> = (0..100).collect();
-    BincodeCodec::encode(&big_vec, &mut ok_buf, &mut ok_enc).unwrap();
+    SerdeWincodeCodec::encode(&big_vec, &mut ok_buf, &mut ok_enc).unwrap();
     let mut ok_rd: &[u8] = &ok_buf;
-    let decoded_after_panic: Vec<u32> = BincodeCodec::decode(&mut ok_rd, &mut pctx).unwrap();
+    let decoded_after_panic: Vec<u32> = SerdeWincodeCodec::decode(&mut ok_rd, &mut pctx).unwrap();
     assert_eq!(decoded_after_panic, big_vec);
 
     let tiny_sys = ActorSystem::new(ActorSystemConfig {
@@ -2122,7 +2123,7 @@ async fn r08_purely_routed_spawn_cancel_works_without_direct_link() {
 }
 
 #[tokio::test]
-async fn r10_bincode_zst_order_symmetric_across_zero_one_and_full_remaining_budget() {
+async fn r10_wincode_serde_zst_order_symmetric_across_zero_one_and_full_remaining_budget() {
     use std::marker::PhantomData;
 
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
@@ -2132,16 +2133,16 @@ async fn r10_bincode_zst_order_symmetric_across_zero_one_and_full_remaining_budg
         item: &T,
         bytes: &[u8],
     ) -> (bool, bool) {
-        let enc = BincodeCodec::encode(item, &mut BytesMut::new(), &mut EncodeCtx::new(sys));
-        let dec = BincodeCodec::decode::<T>(&mut &bytes[..], &mut DecodeCtx::new(sys));
+        let enc = SerdeWincodeCodec::encode(item, &mut BytesMut::new(), &mut EncodeCtx::new(sys));
+        let dec = SerdeWincodeCodec::decode::<T>(&mut &bytes[..], &mut DecodeCtx::new(sys));
         (enc.is_ok(), dec.is_ok())
     }
 
     for prefix_zsts in [0usize, 4095, 4096] {
         let a = (vec![(); prefix_zsts], (PhantomData::<u8>, 1u64));
         let b = (vec![(); prefix_zsts], (1u64, PhantomData::<u8>));
-        let bytes = bincode::serialize(&a).unwrap();
-        assert_eq!(bytes, bincode::serialize(&b).unwrap());
+        let bytes = wincode::serialize(&a).unwrap();
+        assert_eq!(bytes, wincode::serialize(&b).unwrap());
         let res_a = round(&sys, &a, &bytes);
         let res_b = round(&sys, &b, &bytes);
         assert_eq!(
@@ -2151,15 +2152,15 @@ async fn r10_bincode_zst_order_symmetric_across_zero_one_and_full_remaining_budg
         );
         assert_eq!(
             res_a, res_b,
-            "R10: Bincode ZST field order must be symmetric at prefix_zsts={prefix_zsts}"
+            "R10: SerdeWincode ZST field order must be symmetric at prefix_zsts={prefix_zsts}"
         );
     }
 
     // Pure-ZST fixed array `[(); 1]` after exhausting all 4,096 ZST units MUST still fail!
     let pure_zst_over = (vec![(); 4096], [(); 1]);
-    let over_bytes = bincode::serialize(&pure_zst_over).unwrap();
+    let over_bytes = wincode::serialize(&pure_zst_over).unwrap();
     assert_eq!(
-        BincodeCodec::encode(
+        SerdeWincodeCodec::encode(
             &pure_zst_over,
             &mut BytesMut::new(),
             &mut EncodeCtx::new(&sys)
@@ -2169,9 +2170,12 @@ async fn r10_bincode_zst_order_symmetric_across_zero_one_and_full_remaining_budg
         ErrorCode::CollectionTooLarge
     );
     assert_eq!(
-        BincodeCodec::decode::<(Vec<()>, [(); 1])>(&mut &over_bytes[..], &mut DecodeCtx::new(&sys))
-            .unwrap_err()
-            .code,
+        SerdeWincodeCodec::decode::<(Vec<()>, [(); 1])>(
+            &mut &over_bytes[..],
+            &mut DecodeCtx::new(&sys)
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::CollectionTooLarge
     );
 

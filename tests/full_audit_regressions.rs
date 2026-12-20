@@ -253,7 +253,7 @@ mod remote_regressions {
 
     use bytes::BytesMut;
     use raf::ErrorCode;
-    use raf::codec::{BincodeCodec, DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+    use raf::codec::{DecodeCtx, EncodeCtx, SerdeWincodeCodec, WireDecode, WireEncode};
     use raf::config::{ConnectConfig, FactoryOptions, ListenConfig};
     use raf::id::DeterministicIdentityGenerator;
     use raf::protocol::stable_protocol_id;
@@ -429,13 +429,13 @@ mod remote_regressions {
         srv.shutdown().await.unwrap();
     }
 
-    /// H6 + ProtocolMismatch: `BincodeCodec::decode` MUST reject zero-sized
+    /// H6 + ProtocolMismatch: `SerdeWincodeCodec::decode` MUST reject zero-sized
     /// struct/array CPU DoS vectors (`Vec<EmptyBraced>`, `Vec<EmptyUnit>`,
     /// nested `Vec<[EmptyBraced; 1024]>`) with `ErrorCode::CollectionTooLarge`
     /// in milliseconds AND preserve `ErrorCode::ProtocolMismatch` when decoding
     /// an `ActorRef<P>` of the wrong protocol.
     #[tokio::test]
-    async fn h6_bincode_rejects_zst_dos_payloads_and_preserves_protocol_mismatch() {
+    async fn h6_wincode_serde_rejects_zst_dos_payloads_and_preserves_protocol_mismatch() {
         #[derive(Clone, Debug, Serialize, Deserialize)]
         struct EmptyBraced {}
 
@@ -445,7 +445,7 @@ mod remote_regressions {
         #[derive(Clone, Debug, Serialize, Deserialize)]
         struct MsgA(u32);
         #[derive(Protocol, Clone, Debug, Serialize, Deserialize)]
-        #[protocol(name = "raf.full_audit.bincode_proto_a", remote)]
+        #[protocol(name = "raf.full_audit.wincode_serde_proto_a", remote)]
         enum ProtoA {
             Ping(MsgA),
         }
@@ -460,27 +460,27 @@ mod remote_regressions {
         #[derive(Clone, Debug, Serialize, Deserialize)]
         struct MsgB(u32);
         #[derive(Protocol, Clone, Debug, Serialize, Deserialize)]
-        #[protocol(name = "raf.full_audit.bincode_proto_b", remote)]
+        #[protocol(name = "raf.full_audit.wincode_serde_proto_b", remote)]
         enum ProtoB {
             Ping(MsgB),
         }
 
         let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
 
-        // 1. Forged 8-byte bincode payload declaring Vec length = 1_000_000 of ZSTs!
+        // 1. Forged 8-byte wincode_serde payload declaring Vec length = 1_000_000 of ZSTs!
         let forged_vec_len = 1_000_000u64.to_le_bytes();
         let t0 = Instant::now();
         {
             let mut dec = DecodeCtx::new(&sys);
             let mut slice = &forged_vec_len[..];
-            let err = BincodeCodec::decode::<Vec<EmptyBraced>>(&mut slice, &mut dec)
+            let err = SerdeWincodeCodec::decode::<Vec<EmptyBraced>>(&mut slice, &mut dec)
                 .expect_err("H6: Vec<EmptyBraced> ZST DoS must fail");
             assert_eq!(err.code, ErrorCode::CollectionTooLarge);
         }
         {
             let mut dec = DecodeCtx::new(&sys);
             let mut slice = &forged_vec_len[..];
-            let err = BincodeCodec::decode::<Vec<EmptyUnit>>(&mut slice, &mut dec)
+            let err = SerdeWincodeCodec::decode::<Vec<EmptyUnit>>(&mut slice, &mut dec)
                 .expect_err("H6: Vec<EmptyUnit> ZST DoS must fail");
             assert_eq!(err.code, ErrorCode::CollectionTooLarge);
         }
@@ -489,8 +489,9 @@ mod remote_regressions {
             let forged_nested = 16u64.to_le_bytes();
             let mut dec = DecodeCtx::new(&sys);
             let mut slice = &forged_nested[..];
-            let err = BincodeCodec::decode::<Vec<[[EmptyBraced; 32]; 32]>>(&mut slice, &mut dec)
-                .expect_err("H6: Vec<[[EmptyBraced; 32]; 32]> ZST DoS must fail");
+            let err =
+                SerdeWincodeCodec::decode::<Vec<[[EmptyBraced; 32]; 32]>>(&mut slice, &mut dec)
+                    .expect_err("H6: Vec<[[EmptyBraced; 32]; 32]> ZST DoS must fail");
             assert_eq!(err.code, ErrorCode::CollectionTooLarge);
         }
         assert!(
@@ -510,17 +511,17 @@ mod remote_regressions {
         let mut buf = BytesMut::new();
         {
             let mut enc = EncodeCtx::new(&sys);
-            BincodeCodec::encode(&actor_a, &mut buf, &mut enc).unwrap();
+            SerdeWincodeCodec::encode(&actor_a, &mut buf, &mut enc).unwrap();
         }
         {
             let mut dec = DecodeCtx::new(&sys);
             let mut slice = &buf[..];
-            let err = BincodeCodec::decode::<ActorRef<ProtoB>>(&mut slice, &mut dec)
+            let err = SerdeWincodeCodec::decode::<ActorRef<ProtoB>>(&mut slice, &mut dec)
                 .expect_err("decoding ActorRef<ProtoA> as ActorRef<ProtoB> must fail");
             assert_eq!(
                 err.code,
                 ErrorCode::ProtocolMismatch,
-                "BincodeCodec must preserve ErrorCode::ProtocolMismatch; got {err:?}"
+                "SerdeWincodeCodec must preserve ErrorCode::ProtocolMismatch; got {err:?}"
             );
         }
 

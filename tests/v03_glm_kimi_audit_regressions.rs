@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use raf::codec::{BincodeCodec, DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+use raf::codec::{DecodeCtx, EncodeCtx, SerdeWincodeCodec, WireDecode, WireEncode};
 use raf::io::{
     ConnId, ReadPolicy, TcpConnConfig, TcpConnEvent, TcpServer, TcpServerConfig, TcpServerEvent,
     TcpWriterHandle,
@@ -403,7 +403,7 @@ enum DeepWireNode {
 async fn glm_bug13_bug14_bug15_symmetrical_encode_limits_array_stack_cap_and_custom_error_budget() {
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
 
-    // 1. `GLM-BUG-13` (Depth > 32): BOTH `WireEncode` and `BincodeCodec::encode` reject 35-deep `DeepWireNode`!
+    // 1. `GLM-BUG-13` (Depth > 32): BOTH `WireEncode` and `SerdeWincodeCodec::encode` reject 35-deep `DeepWireNode`!
     let mut deep = DeepWireNode::Leaf(7);
     for _ in 0..35 {
         deep = DeepWireNode::Wrap(Box::new(deep));
@@ -417,14 +417,14 @@ async fn glm_bug13_bug14_bug15_symmetrical_encode_limits_array_stack_cap_and_cus
     let mut bdeep_buf = BytesMut::new();
     let mut bdeep_enc = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&deep, &mut bdeep_buf, &mut bdeep_enc)
+        SerdeWincodeCodec::encode(&deep, &mut bdeep_buf, &mut bdeep_enc)
             .unwrap_err()
             .code,
         ErrorCode::NestingTooDeep
     );
     assert!(bdeep_buf.is_empty());
 
-    // 2. `GLM-BUG-13` (ZST > 4,096): BOTH `WireEncode` and `BincodeCodec::encode` reject ZST floods!
+    // 2. `GLM-BUG-13` (ZST > 4,096): BOTH `WireEncode` and `SerdeWincodeCodec::encode` reject ZST floods!
     let mut zbuf = BytesMut::new();
     let mut zenc = EncodeCtx::new(&sys);
     assert_eq!(
@@ -438,7 +438,7 @@ async fn glm_bug13_bug14_bug15_symmetrical_encode_limits_array_stack_cap_and_cus
     let mut bzbuf = BytesMut::new();
     let mut bzenc = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&bzst, &mut bzbuf, &mut bzenc)
+        SerdeWincodeCodec::encode(&bzst, &mut bzbuf, &mut bzenc)
             .unwrap_err()
             .code,
         ErrorCode::CollectionTooLarge
@@ -469,13 +469,13 @@ async fn glm_bug13_bug14_bug15_symmetrical_encode_limits_array_stack_cap_and_cus
         ErrorCode::CollectionTooLarge
     );
 
-    // `GLM-BUG-13` (Collection elements > 1,000,000): BincodeCodec::encode rejects 1,000,001 bytes;
+    // `GLM-BUG-13` (Collection elements > 1,000,000): SerdeWincodeCodec::encode rejects 1,000,001 bytes;
     // meanwhile `[Vec<u8>; 1]` with exact 1,000,000 bytes MUST succeed symmetrically!
     let over_1m = vec![0u8; 1_000_001];
     let mut obuf = BytesMut::new();
     let mut oenc = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&over_1m, &mut obuf, &mut oenc)
+        SerdeWincodeCodec::encode(&over_1m, &mut obuf, &mut oenc)
             .unwrap_err()
             .code,
         ErrorCode::CollectionTooLarge
@@ -506,7 +506,7 @@ async fn glm_bug13_bug14_bug15_symmetrical_encode_limits_array_stack_cap_and_cus
     );
 
     // 3. `GLM-BUG-13` (> 256 embedded `ActorRef`s in a single frame): rejected on BOTH
-    //    `WireEncode` AND `BincodeCodec::encode` with `ErrorCode::CollectionTooLarge`!
+    //    `WireEncode` AND `SerdeWincodeCodec::encode` with `ErrorCode::CollectionTooLarge`!
     let ep = sys
         .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
         .await
@@ -527,7 +527,7 @@ async fn glm_bug13_bug14_bug15_symmetrical_encode_limits_array_stack_cap_and_cus
     let mut bbuf = BytesMut::new();
     let mut benc = EncodeCtx::new(&sys);
     assert_eq!(
-        BincodeCodec::encode(&refs_257, &mut bbuf, &mut benc)
+        SerdeWincodeCodec::encode(&refs_257, &mut bbuf, &mut benc)
             .unwrap_err()
             .code,
         ErrorCode::CollectionTooLarge

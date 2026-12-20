@@ -478,7 +478,7 @@ impl WireFrame {
     /// Single-buffer zero-payload-copy `OneWay` wire encoder: writes the frame
     /// header and metadata directly into `dst`, invokes `encode_payload` directly
     /// into `dst`, and backpatches `variant_id` + 8-byte `FrameHeader` in place.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn encode_one_way_in_place<F>(
         dst: &mut BytesMut,
         ctx: &mut EncodeCtx<'_>,
@@ -493,6 +493,80 @@ impl WireFrame {
         broadcaster: Option<ActorAddr>,
         encode_payload: F,
     ) -> Result<(), ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<VariantId, ActorError>,
+    {
+        Self::encode_one_way_inner(
+            dst,
+            ctx,
+            false,
+            source_actor,
+            source_node,
+            dest_actor,
+            export_gen,
+            protocol_id,
+            protocol_version,
+            codec_id,
+            priority,
+            broadcaster,
+            encode_payload,
+        )
+        .map(|_| ())
+    }
+
+    /// Segmented-capable `OneWay` wire encoder returning `Ok(Some(tail))` when
+    /// a trailing `>= 16 KiB` [`Bytes`] field was detached zero-copy from `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_one_way_segmented_in_place<F>(
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+        source_actor: Option<ActorId>,
+        source_node: Option<NodeId>,
+        dest_actor: ActorId,
+        export_gen: ExportGeneration,
+        protocol_id: ProtocolId,
+        protocol_version: ProtocolVersion,
+        codec_id: CodecId,
+        priority: Priority,
+        broadcaster: Option<ActorAddr>,
+        encode_payload: F,
+    ) -> Result<Option<Bytes>, ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<VariantId, ActorError>,
+    {
+        Self::encode_one_way_inner(
+            dst,
+            ctx,
+            true,
+            source_actor,
+            source_node,
+            dest_actor,
+            export_gen,
+            protocol_id,
+            protocol_version,
+            codec_id,
+            priority,
+            broadcaster,
+            encode_payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_one_way_inner<F>(
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+        allow_detached_tail: bool,
+        source_actor: Option<ActorId>,
+        source_node: Option<NodeId>,
+        dest_actor: ActorId,
+        export_gen: ExportGeneration,
+        protocol_id: ProtocolId,
+        protocol_version: ProtocolVersion,
+        codec_id: CodecId,
+        priority: Priority,
+        broadcaster: Option<ActorAddr>,
+        encode_payload: F,
+    ) -> Result<Option<Bytes>, ActorError>
     where
         F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<VariantId, ActorError>,
     {
@@ -512,30 +586,38 @@ impl WireFrame {
         } else {
             None
         };
-        encode_frame_in_place(dst, FrameKind::OneWay, flags, ctx, |dst, ctx| {
-            let fixed_hdr_len = if eff_source_node.is_some() { 46 } else { 38 };
-            let variant_pos = wire_buf::write_fixed_with(dst, fixed_hdr_len, |w| {
-                w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
-                if let Some(sn) = eff_source_node {
-                    w.put_u64_le(sn.as_u64());
+        encode_frame_segmented_in_place(
+            dst,
+            FrameKind::OneWay,
+            flags,
+            ctx,
+            allow_detached_tail,
+            |dst, ctx| {
+                let fixed_hdr_len = if eff_source_node.is_some() { 46 } else { 38 };
+                let variant_pos = wire_buf::write_fixed_with(dst, fixed_hdr_len, |w| {
+                    w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
+                    if let Some(sn) = eff_source_node {
+                        w.put_u64_le(sn.as_u64());
+                    }
+                    w.put_u64_le(dest_actor.as_u64());
+                    w.put_u32_le(export_gen.as_u32());
+                    w.put_u64_le(protocol_id.as_u64());
+                    w.put_u32_le(protocol_version.as_u32());
+                    w.put_u16_le(codec_id.as_u16());
+                    let vpos_rel = w.written();
+                    w.put_u32_le(0);
+                    vpos_rel
+                });
+                let variant_abs = dst.len() - (fixed_hdr_len - variant_pos);
+                if let Some(bc) = broadcaster {
+                    bc.wire_encode(dst, ctx)?;
                 }
-                w.put_u64_le(dest_actor.as_u64());
-                w.put_u32_le(export_gen.as_u32());
-                w.put_u64_le(protocol_id.as_u64());
-                w.put_u32_le(protocol_version.as_u32());
-                w.put_u16_le(codec_id.as_u16());
-                let vpos_rel = w.written();
-                w.put_u32_le(0);
-                vpos_rel
-            });
-            let variant_abs = dst.len() - (fixed_hdr_len - variant_pos);
-            if let Some(bc) = broadcaster {
-                bc.wire_encode(dst, ctx)?;
-            }
-            let variant_id = encode_payload(dst, ctx)?;
-            dst[variant_abs..variant_abs + 4].copy_from_slice(&variant_id.as_u32().to_le_bytes());
-            Ok(())
-        })
+                let variant_id = encode_payload(dst, ctx)?;
+                dst[variant_abs..variant_abs + 4]
+                    .copy_from_slice(&variant_id.as_u32().to_le_bytes());
+                Ok(())
+            },
+        )
     }
 
     /// Encodes ONLY the compact `OneWay` wire frame header + metadata (`<= 70` B)
@@ -682,7 +764,7 @@ impl WireFrame {
     }
 
     /// Single-buffer zero-payload-copy `Request` wire encoder.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn encode_request_in_place<F>(
         dst: &mut BytesMut,
         ctx: &mut EncodeCtx<'_>,
@@ -699,6 +781,76 @@ impl WireFrame {
     where
         F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<VariantId, ActorError>,
     {
+        Self::encode_request_inner(
+            dst,
+            ctx,
+            false,
+            source_actor,
+            dest_actor,
+            export_gen,
+            protocol_id,
+            protocol_version,
+            codec_id,
+            message_id,
+            priority,
+            encode_payload,
+        )
+        .map(|_| ())
+    }
+
+    /// Segmented-capable `Request` wire encoder returning `Ok(Some(tail))` when
+    /// a trailing `>= 16 KiB` [`Bytes`] field was detached zero-copy from `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_request_segmented_in_place<F>(
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+        source_actor: Option<ActorId>,
+        dest_actor: ActorId,
+        export_gen: ExportGeneration,
+        protocol_id: ProtocolId,
+        protocol_version: ProtocolVersion,
+        codec_id: CodecId,
+        message_id: MessageId,
+        priority: Priority,
+        encode_payload: F,
+    ) -> Result<Option<Bytes>, ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<VariantId, ActorError>,
+    {
+        Self::encode_request_inner(
+            dst,
+            ctx,
+            true,
+            source_actor,
+            dest_actor,
+            export_gen,
+            protocol_id,
+            protocol_version,
+            codec_id,
+            message_id,
+            priority,
+            encode_payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_request_inner<F>(
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+        allow_detached_tail: bool,
+        source_actor: Option<ActorId>,
+        dest_actor: ActorId,
+        export_gen: ExportGeneration,
+        protocol_id: ProtocolId,
+        protocol_version: ProtocolVersion,
+        codec_id: CodecId,
+        message_id: MessageId,
+        priority: Priority,
+        encode_payload: F,
+    ) -> Result<Option<Bytes>, ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<VariantId, ActorError>,
+    {
         let mut flags = 0u8;
         if priority.is_high() {
             flags |= frame_flags::URGENT;
@@ -706,27 +858,35 @@ impl WireFrame {
         if source_actor.is_some() {
             flags |= frame_flags::HAS_SENDER;
         }
-        encode_frame_in_place(dst, FrameKind::Request, flags, ctx, |dst, ctx| {
-            let hdr_start = dst.len();
-            wire_buf::write_fixed_with(dst, 46, |w| {
-                w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
-                w.put_u64_le(dest_actor.as_u64());
-                w.put_u32_le(export_gen.as_u32());
-                w.put_u64_le(protocol_id.as_u64());
-                w.put_u32_le(protocol_version.as_u32());
-                w.put_u16_le(codec_id.as_u16());
-                w.put_u32_le(0);
-                w.put_u64_le(message_id.as_raw());
-            });
-            let variant_pos = hdr_start + 34;
-            let variant_id = encode_payload(dst, ctx)?;
-            dst[variant_pos..variant_pos + 4].copy_from_slice(&variant_id.as_u32().to_le_bytes());
-            Ok(())
-        })
+        encode_frame_segmented_in_place(
+            dst,
+            FrameKind::Request,
+            flags,
+            ctx,
+            allow_detached_tail,
+            |dst, ctx| {
+                let hdr_start = dst.len();
+                wire_buf::write_fixed_with(dst, 46, |w| {
+                    w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
+                    w.put_u64_le(dest_actor.as_u64());
+                    w.put_u32_le(export_gen.as_u32());
+                    w.put_u64_le(protocol_id.as_u64());
+                    w.put_u32_le(protocol_version.as_u32());
+                    w.put_u16_le(codec_id.as_u16());
+                    w.put_u32_le(0);
+                    w.put_u64_le(message_id.as_raw());
+                });
+                let variant_pos = hdr_start + 34;
+                let variant_id = encode_payload(dst, ctx)?;
+                dst[variant_pos..variant_pos + 4]
+                    .copy_from_slice(&variant_id.as_u32().to_le_bytes());
+                Ok(())
+            },
+        )
     }
 
     /// Single-buffer zero-payload-copy `ResponseOk` wire encoder.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn encode_response_ok_in_place<F>(
         dst: &mut BytesMut,
         ctx: &mut EncodeCtx<'_>,
@@ -739,6 +899,60 @@ impl WireFrame {
     where
         F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
     {
+        Self::encode_response_ok_inner(
+            dst,
+            ctx,
+            false,
+            source_actor,
+            dest_actor,
+            message_id,
+            priority,
+            encode_payload,
+        )
+        .map(|_| ())
+    }
+
+    /// Segmented-capable `ResponseOk` wire encoder returning `Ok(Some(tail))`
+    /// when a trailing `>= 16 KiB` [`Bytes`] reply field was detached zero-copy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_response_ok_segmented_in_place<F>(
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+        source_actor: Option<ActorId>,
+        dest_actor: ActorId,
+        message_id: MessageId,
+        priority: Priority,
+        encode_payload: F,
+    ) -> Result<Option<Bytes>, ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
+    {
+        Self::encode_response_ok_inner(
+            dst,
+            ctx,
+            true,
+            source_actor,
+            dest_actor,
+            message_id,
+            priority,
+            encode_payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_response_ok_inner<F>(
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+        allow_detached_tail: bool,
+        source_actor: Option<ActorId>,
+        dest_actor: ActorId,
+        message_id: MessageId,
+        priority: Priority,
+        encode_payload: F,
+    ) -> Result<Option<Bytes>, ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
+    {
         let mut flags = 0u8;
         if priority.is_high() {
             flags |= frame_flags::URGENT;
@@ -746,14 +960,21 @@ impl WireFrame {
         if source_actor.is_some() {
             flags |= frame_flags::HAS_SENDER;
         }
-        encode_frame_in_place(dst, FrameKind::ResponseOk, flags, ctx, |dst, ctx| {
-            wire_buf::write_fixed_with(dst, 24, |w| {
-                w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
-                w.put_u64_le(dest_actor.as_u64());
-                w.put_u64_le(message_id.as_raw());
-            });
-            encode_payload(dst, ctx)
-        })
+        encode_frame_segmented_in_place(
+            dst,
+            FrameKind::ResponseOk,
+            flags,
+            ctx,
+            allow_detached_tail,
+            |dst, ctx| {
+                wire_buf::write_fixed_with(dst, 24, |w| {
+                    w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
+                    w.put_u64_le(dest_actor.as_u64());
+                    w.put_u64_le(message_id.as_raw());
+                });
+                encode_payload(dst, ctx)
+            },
+        )
     }
 
     const fn compute_flags(&self) -> u8 {
@@ -1613,16 +1834,27 @@ pub fn encode_frame_in_place<F>(
 where
     F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
 {
-    struct FrameEncodeGuard<'a, 'ctx> {
+    encode_frame_segmented_in_place(dst, kind, flags, ctx, false, encode_body).map(|_| ())
+}
+
+pub(crate) fn encode_frame_segmented_in_place<F>(
+    dst: &mut BytesMut,
+    kind: FrameKind,
+    flags: u8,
+    ctx: &mut EncodeCtx<'_>,
+    allow_detached_tail: bool,
+    encode_body: F,
+) -> Result<Option<Bytes>, ActorError>
+where
+    F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
+{
+    struct FrameEncodeGuard<'a> {
         dst: &'a mut BytesMut,
-        ctx: &'a mut EncodeCtx<'ctx>,
         start: usize,
-        prev_state: crate::codec::EncodeFrameSnapshot,
         committed: bool,
     }
-    impl Drop for FrameEncodeGuard<'_, '_> {
+    impl Drop for FrameEncodeGuard<'_> {
         fn drop(&mut self) {
-            self.ctx.restore_frame(self.prev_state);
             if !self.committed {
                 self.dst.truncate(self.start);
             }
@@ -1630,23 +1862,38 @@ where
     }
 
     let reservation = wire_buf::skip_header(dst, FRAME_HEADER_LEN);
-    let prev_state = ctx.begin_frame(reservation.start());
     let mut guard = FrameEncodeGuard {
         dst,
-        ctx,
         start: reservation.start(),
-        prev_state,
         committed: false,
     };
+    let mut detached = None;
+    {
+        let mut frame_ctx =
+            ctx.for_frame(guard.start, allow_detached_tail.then_some(&mut detached));
+        encode_body(guard.dst, &mut frame_ctx)?;
+    }
 
-    encode_body(guard.dst, guard.ctx)?;
-
-    let payload_len = reservation.payload_len(guard.dst);
+    let payload_len = match &detached {
+        Some((tail, end_pos)) => {
+            if guard.dst.len() != *end_pos {
+                return Err(ActorError::with_message(
+                    ErrorCode::SerializationFailed,
+                    "unexpected bytes after a detached frame payload",
+                ));
+            }
+            reservation
+                .payload_len(guard.dst)
+                .checked_add(tail.len())
+                .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?
+        }
+        None => reservation.payload_len(guard.dst),
+    };
     let total_len = FRAME_HEADER_LEN.saturating_add(payload_len);
     let effective_limit = if kind.is_handshake() {
-        MAX_HANDSHAKE_FRAME_SIZE.min(guard.ctx.max_frame_bytes())
+        MAX_HANDSHAKE_FRAME_SIZE.min(ctx.max_frame_bytes())
     } else {
-        guard.ctx.max_frame_bytes().min(HARD_MAX_FRAME_SIZE)
+        ctx.max_frame_bytes().min(HARD_MAX_FRAME_SIZE)
     };
 
     if total_len > effective_limit {
@@ -1661,7 +1908,7 @@ where
     let header = FrameHeader::new(kind, flags, payload_len_u32);
     wire_buf::backpatch_header(guard.dst, reservation, &header.to_bytes());
     guard.committed = true;
-    Ok(())
+    Ok(detached.map(|(tail, _)| tail))
 }
 
 // ── Bounded Progressive-Growth / Auto-Shrinking Streaming FrameDecoder ───────
@@ -1954,6 +2201,143 @@ mod tests {
     use crate::runtime::ActorSystem;
 
     #[tokio::test]
+    async fn segmented_tail_belongs_to_the_frame_across_scoped_threads_and_context_replacement() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let mut parent = EncodeCtx::new(&sys);
+        let payload = Bytes::from(vec![37; crate::codec::UNICAST_SEGMENTED_BYTES_THRESHOLD]);
+        for threaded in [false, true] {
+            let mut buf = BytesMut::from(&b"prefix"[..]);
+            let detached = encode_frame_segmented_in_place(
+                &mut buf,
+                FrameKind::ResponseOk,
+                0,
+                &mut parent,
+                true,
+                |dst, ctx| {
+                    if threaded {
+                        std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| payload.wire_encode_tail(dst, ctx))
+                                .join()
+                                .unwrap()
+                        })?;
+                    } else {
+                        payload.wire_encode_tail(dst, ctx)?;
+                        *ctx = EncodeCtx::new(ctx.system());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(detached.as_ptr(), payload.as_ptr());
+            let mut expected = BytesMut::from(&b"prefix"[..]);
+            encode_frame_in_place(
+                &mut expected,
+                FrameKind::ResponseOk,
+                0,
+                &mut parent,
+                |dst, ctx| payload.wire_encode(dst, ctx),
+            )
+            .unwrap();
+            buf.extend_from_slice(&detached);
+            assert_eq!(buf, expected);
+            assert!(!parent.can_detach_tail());
+        }
+        assert!(payload.is_unique());
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nested_frame_error_does_not_consume_outer_tail_or_budget() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let mut ctx = EncodeCtx::new(&sys);
+        let outer = Bytes::from(vec![1; 16 * 1024]);
+        let inner = Bytes::from(vec![2; 16 * 1024]);
+        let mut dst = BytesMut::new();
+        let tail = encode_frame_segmented_in_place(
+            &mut dst,
+            FrameKind::ResponseOk,
+            0,
+            &mut ctx,
+            true,
+            |dst, ctx| {
+                outer.wire_encode_tail(dst, ctx)?;
+                let left = ctx.remaining_frame_budget(dst);
+                let mut nested = BytesMut::from(&b"keep"[..]);
+                let err = encode_frame_segmented_in_place(
+                    &mut nested,
+                    FrameKind::ResponseOk,
+                    0,
+                    ctx,
+                    true,
+                    |buf, ctx| {
+                        inner.wire_encode_tail(buf, ctx)?;
+                        1u8.wire_encode(buf, ctx)
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, ErrorCode::SerializationFailed);
+                assert_eq!(&nested[..], b"keep");
+                assert!(inner.is_unique());
+                assert_eq!(ctx.remaining_frame_budget(dst), left);
+                assert!(!ctx.can_detach_tail());
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tail.as_ptr(), outer.as_ptr());
+        assert_eq!(ctx.max_frame_bytes(), sys.config().max_frame_size);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn planned_variable_collection_estimates_once_and_accepts_underestimates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct Item(u32);
+        impl WireEncode for Item {
+            fn wire_size_hint(&self) -> usize {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                0
+            }
+
+            fn wire_encode(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                self.0.wire_encode(dst, ctx)
+            }
+        }
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let values: Vec<_> = (0..128).map(Item).collect();
+        let plan = values.wire_encode_plan();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 32);
+        let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + plan.contiguous_hint.unwrap());
+        let tail = encode_frame_segmented_in_place(
+            &mut buf,
+            FrameKind::ResponseOk,
+            0,
+            &mut EncodeCtx::new(&sys),
+            true,
+            |dst, ctx| values.wire_encode(dst, ctx),
+        )
+        .unwrap();
+        assert!(tail.is_none());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 32);
+        let mut src = &buf[FRAME_HEADER_LEN..];
+        assert_eq!(
+            Vec::<u32>::wire_decode(&mut src, &mut DecodeCtx::new(&sys)).unwrap(),
+            (0..128).collect::<Vec<_>>()
+        );
+        assert!(src.is_empty());
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn all_17_frame_kinds_roundtrip_via_in_place_skip_backpatch_and_streaming_decoder() {
         let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
         let ep = AdvertisedEndpoint::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7000));
@@ -1982,7 +2366,7 @@ mod tests {
                 export_gen: ExportGeneration::new(3),
                 protocol_id: ProtocolId::new(0x1111_2222),
                 protocol_version: ProtocolVersion::V1,
-                codec_id: CodecId::BINCODE,
+                codec_id: CodecId::WINCODE_SERDE,
                 variant_id: VariantId::new(7),
                 priority: Priority::High,
                 broadcaster: Some(ActorAddr::new(NodeId(100), ActorId(99))),

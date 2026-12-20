@@ -15,7 +15,8 @@ use crate::hash::stable_variant_id;
 /// Codec selection parsed from `#[protocol(codec = ...)]`.
 #[derive(Clone, Debug)]
 pub(crate) enum CodecSpec {
-    Bincode,
+    Wincode,
+    SerdeWincode,
     RafBinary,
     Custom(u16),
 }
@@ -44,7 +45,7 @@ pub(crate) enum RemoteMode {
     None,
     /// Automatically derives `RemoteProtocol`, `RemoteRequestMessage`, and the
     /// `Protocol::encode_remote_variant` / `RequestMessage::decode_remote_reply`
-    /// bridge methods (valid for `bincode` and `raf_binary`).
+    /// bridge methods (valid for `wincode`, `wincode_serde` and `raf_binary`).
     Auto,
     /// Emits `Protocol::encode_remote_variant` and
     /// `RequestMessage::decode_remote_reply` delegating to user-implemented
@@ -249,7 +250,7 @@ pub(crate) fn parse_protocol(input: &DeriveInput) -> Result<ProtocolSpec> {
         }
         None => version,
     };
-    let codec = codec.unwrap_or(CodecSpec::Bincode);
+    let codec = codec.unwrap_or(CodecSpec::SerdeWincode);
     let mailbox_policy = mailbox_policy.unwrap_or(MailboxPolicySpec::StrictFifo);
     let remote_mode = remote_mode.unwrap_or(RemoteMode::None);
 
@@ -259,7 +260,7 @@ pub(crate) fn parse_protocol(input: &DeriveInput) -> Result<ProtocolSpec> {
         return Err(Error::new_spanned(
             &input.ident,
             format!(
-                "#[protocol(remote, codec = {id})] cannot auto-derive `RemoteProtocol` for a custom numeric codec ID; use `#[protocol(remote = \"manual\", codec = {id})]` and implement `raf::RemoteProtocol` / `raf::RemoteRequestMessage` manually, or use `codec = \"bincode\"` / `codec = \"raf_binary\"`"
+                "#[protocol(remote, codec = {id})] cannot auto-derive `RemoteProtocol` for a custom numeric codec ID; use `#[protocol(remote = \"manual\", codec = {id})]` and implement `raf::RemoteProtocol` / `raf::RemoteRequestMessage` manually, or use `codec = \"wincode_serde\"` / `codec = \"raf_binary\"`"
             ),
         ));
     }
@@ -432,6 +433,21 @@ pub(crate) fn parse_protocol(input: &DeriveInput) -> Result<ProtocolSpec> {
             };
             VariantKind::OneWay { fields }
         };
+
+        if remote_mode == RemoteMode::Auto
+            && matches!(codec, CodecSpec::Wincode)
+            && matches!(
+                &kind,
+                VariantKind::OneWay {
+                    fields: OneWayFields::Named(_) | OneWayFields::MultiTuple(_)
+                }
+            )
+        {
+            return Err(Error::new_spanned(
+                variant,
+                "native wincode variants must be unit variants or wrap a single WincodePayload struct",
+            ));
+        }
 
         variants.push(VariantSpec {
             ident: variant.ident.clone(),
@@ -606,12 +622,13 @@ impl Parse for ProtocolAttrItem {
                 if input.peek(LitStr) {
                     let lit: LitStr = input.parse()?;
                     match lit.value().as_str() {
-                        "bincode" => Ok(Self::Codec(CodecSpec::Bincode)),
+                        "wincode" => Ok(Self::Codec(CodecSpec::Wincode)),
+                        "wincode_serde" => Ok(Self::Codec(CodecSpec::SerdeWincode)),
                         "raf_binary" => Ok(Self::Codec(CodecSpec::RafBinary)),
                         other => Err(Error::new_spanned(
                             lit,
                             format!(
-                                "unknown codec `{other}`; expected \"bincode\", \"raf_binary\", or a u16 numeric id"
+                                "unknown codec `{other}`; expected \"wincode\", \"wincode_serde\", \"raf_binary\", or a u16 numeric id"
                             ),
                         )),
                     }
@@ -619,7 +636,7 @@ impl Parse for ProtocolAttrItem {
                     let lit: LitInt = input.parse()?;
                     Ok(Self::Codec(CodecSpec::Custom(lit.base10_parse()?)))
                 } else {
-                    Err(input.error("expected string literal (\"bincode\" | \"raf_binary\") or u16 literal for codec"))
+                    Err(input.error("expected string literal (\"wincode\" | \"wincode_serde\" | \"raf_binary\") or u16 literal for codec"))
                 }
             }
             "mailbox" => {

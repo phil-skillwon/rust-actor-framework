@@ -36,3 +36,9 @@ Raw tournament archives and machine-specific working files are maintained in
 the separate internal archive. Public benchmark changes should include a
 reproducible workload, documented test conditions, and a reviewed summary of
 the results.
+
+## Codec benchmarks
+
+Run the [codec comparison](codecs.md) to measure integer vectors, paired
+`raf_binary` and wincode operations, heap allocations, TCP, and mutual TLS.
+These measurements leave the CI baseline unchanged.

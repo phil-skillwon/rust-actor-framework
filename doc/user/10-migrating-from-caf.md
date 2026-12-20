@@ -28,7 +28,7 @@
 | `monitor` / `link_to` | `ctx.monitor`, `ctx.link`, `spawn_monitored`, and `spawn_linked` | `raf-supervise` adds automatic restart policies and supervision trees |
 | `system.registry().put(name, hdl)` | `sys.register(name, actor_ref)` / `sys.lookup::<P>(name)` | Strongly typed local names with protocol identity checks |
 | CAF groups / broadcast publication | `#[broadcast]` + `Multicaster<P>` / `BroadcastActor<P>` | Borrowed local payloads and shared encoded remote payloads |
-| `inspect(...)` serialization | `#[derive(WireCodec)]` (`raf_binary`) or Serde derives with `bincode` | No global type-ID registration macro; typed actor references are serializable when exported |
+| `inspect(...)` serialization | `#[derive(WireCodec)]` (`raf_binary`), native wincode schemas, or Serde derives with `wincode_serde` | No global type-ID registration macro; typed actor references are serializable when exported |
 | `middleman::publish` / `remote_actor` / `remote_spawn` | `publish`, `publish_named`, `remote_actor`, `remote_lookup`, and `remote_spawn` | Private-by-default exports, DNS, mTLS, opt-in multi-hop routing, and version negotiation |
 | `caf::io::broker` | `raf::io::{TcpServer, TcpClient, UdpEndpoint}` | Safe Rust, declarative `ReadPolicy`, and `ReadControlHandle` backpressure |
 | `caf::flow::observable` + buffers | `Context::consume_stream` + `raf-flow` | Wait-free SPSC buffering and demand-driven batch credits |

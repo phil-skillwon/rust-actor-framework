@@ -9,9 +9,18 @@ The initial public GitHub and crates.io release is `0.3.0`.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
 ### Changed
 - TLS now reads PEM certificate chains and private keys directly with `rustls-pki-types`. Inputs with multiple private keys are still rejected.
-- Removed the unused Criterion development dependency and its transitive CLI parser. The `remote` feature retains the Bincode 1.x wire format and Serde adapter. The dependency audit exempts only the [Bincode maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2025-0141.html).
+- Removed unused Criterion and its transitive CLI parser.
+- **Breaking wire change.** Retired the unmaintained `bincode` Serde backend (and its advisory exception) and removed the unused `CodecId::JSON` constant; replaced the Serde path with `wincode` and `wincode_serde`, and renumbered built-in `CodecId` constants sequentially without gaps (`RAF_BINARY = 1`, `WINCODE = 2`, `WINCODE_SERDE = 3`; ID `0` remains unallocated). Upgrade all communicating peers together, including `raf_binary` nodes and factories using the default `SpawnArgs` codec. See the [migration guide](doc/user/05-serialization-and-codecs.md).
+- Optimized `raf_binary` integer-vector encoding, framing, and decoding while keeping its binary payload wire layout unchanged. Added separate vector, codec timing, allocation, and `--inflight N` concurrent benchmarks.
+  - Use bounded frame size estimates and avoid recomputing them during unicast encoding. Eligible 8–16 KiB numeric slices support 32-byte relative alignment.
+  - Allow direct unicast frames to share a trailing `Bytes` payload of at least 16 KiB. Each frame owns its segment across nested and scoped-thread encoding. Invalid writes after a detached payload return a serialization error.
+  - Write contiguous string and byte prefixes together with their payloads. Fixed-layout vectors support unwind-safe initialization, little-endian primitive arrays decode in one bulk copy, and UTF-8 validation skips validated ASCII chunks while preserving field-relative error offsets.
+  - Support empty tuple and named variants in generated frame plans.
+- Removed two bookkeeping allocations from the `wincode_serde` scope per encode or decode.
 
 ## [0.3.0] - 2026-12-17
 
@@ -55,4 +64,4 @@ The initial public GitHub and crates.io release is `0.3.0`.
 - **Merged `ActorControlBlock` & Lock-Free Mailboxes**: Single-allocation intrusive control block with cache-line-padded `RefCountCore`, 4-channel priority mailbox (`Control`, `Response`, `High`, `Normal`), and static-dispatch backends (`StrictFifo`, `BoundedRing`, `UnorderedSharded`).
 - **Execution Models & External Endpoints**: 64-batch zero-Future synchronous handlers, native AFIT async handlers with 3-way `.await` multiplexing, dedicated OS-thread `BlockingActor`, sharded `AsyncClient`, zero-thread `ScopedActor`, and `sync_request`.
 - **Zero-`oneshot` Request Engine & Local Multicast**: 64-bit generational `SlotGen64` (`PendingTable`), non-escaping `RequestFuture<'c, R>`, `ResponsePromise<R>` (`deliver`, `fail`, cross-protocol `delegate`), zero-`Clone` `#[broadcast]`, `Multicaster<P>`, `BroadcastActor<P>`, and node-local `NameTable`.
-- **BASP-Inspired Remoting & TLS**: Direct TCP and `tokio-rustls` TLS transport, handwritten binary `#[derive(WireCodec)]` (`raf_binary`) and `BincodeCodec`, private-by-default `ExportTable` (`publish` / `publish_named`), `remote_actor` / `remote_lookup`, non-blocking third-node lazy direct connect, A+ `remote_spawn` with idempotency tombstones, and deterministic `TestSystem` / `MockClock` / `Probe<P>`.
+- **BASP-Inspired Remoting & TLS**: Direct TCP and `tokio-rustls` TLS transport, handwritten binary `#[derive(WireCodec)]` (`raf_binary`) and the original Serde adapter, private-by-default `ExportTable` (`publish` / `publish_named`), `remote_actor` / `remote_lookup`, non-blocking third-node lazy direct connect, A+ `remote_spawn` with idempotency tombstones, and deterministic `TestSystem` / `MockClock` / `Probe<P>`.

@@ -31,6 +31,8 @@ jobs:
           cargo bench --bench handler_dispatch -- --test
           cargo bench --bench local_messaging -- --test
           cargo bench --all-features --bench codec_tournament -- --test
+          cargo bench --all-features --bench integer_vectors -- --test
+          cargo bench --all-features --bench codec_comparison -- --test
 
   perf-nightly-gate:
     name: Nightly Full Benchmark & Baseline Regression Gate

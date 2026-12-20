@@ -146,7 +146,7 @@ No custom `unsafe` is introduced merely to bypass actor ownership, request lifet
 | `registry` | Local names, weak endpoint routing, and export/proxy support |
 | `multicast` | Multicast, broadcast actors, subscriptions, and delivery reports |
 | `remote` | Frames, transport, handshakes, proxies, DNS, routing, and remote spawn |
-| `codec` | Wire traits, contexts, binary encoding, Bincode integration, and input budgets |
+| `codec` | Wire traits, contexts, binary encoding, native and Serde wincode integration, and input budgets |
 | `lockfree` | Reviewed queue and synchronization primitives |
 | `config` / `error` / `id` | Public configuration, structured errors, and identities |
 | `telemetry` | Conditional instrumentation and metric emission |

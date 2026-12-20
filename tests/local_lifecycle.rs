@@ -2792,7 +2792,7 @@ async fn s40_protocol_registry_rejects_protocol_id_collision_across_all_entrypoi
         const WIRE_NAME: &'static str = "s40.collision.alpha";
         const PROTOCOL_ID: ProtocolId = COLLIDING_ID;
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1);
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
         type BlockingMessage = Self;
 
         fn into_blocking_message(
@@ -2819,7 +2819,7 @@ async fn s40_protocol_registry_rejects_protocol_id_collision_across_all_entrypoi
         const WIRE_NAME: &'static str = "s40.collision.beta";
         const PROTOCOL_ID: ProtocolId = COLLIDING_ID;
         const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1);
-        const CODEC_ID: CodecId = CodecId::BINCODE;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
         type BlockingMessage = Self;
 
         fn into_blocking_message(

@@ -47,8 +47,8 @@ pub use raf_macros::WireCodec;
 
 #[cfg(feature = "remote")]
 pub use crate::codec::{
-    BincodeCodec, DecodeCtx, EncodeCtx, RemoteProtocol, RemoteRequestMessage, WireDecode,
-    WireEncode,
+    DecodeCtx, EncodeCtx, RemoteProtocol, RemoteRequestMessage, SerdeWincodeCodec, WincodeCodec,
+    WincodePayload, WireDecode, WireEncode,
 };
 
 #[cfg(feature = "remote")]

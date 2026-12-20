@@ -566,7 +566,7 @@ impl<P: Protocol> fmt::Debug for ActorRef<P> {
 #[cfg(feature = "remote")]
 impl<P: Protocol> serde::Serialize for ActorRef<P> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = crate::codec::bincode_adapter::serde_encode_actor_ref(self)
+        let wire = crate::codec::serde_wincode::serde_encode_actor_ref(self)
             .map_err(serde::ser::Error::custom)?;
         wire.serialize(serializer)
     }
@@ -576,7 +576,7 @@ impl<P: Protocol> serde::Serialize for ActorRef<P> {
 impl<'de, P: Protocol> serde::Deserialize<'de> for ActorRef<P> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = <crate::codec::WireActorRef as serde::Deserialize>::deserialize(deserializer)?;
-        crate::codec::bincode_adapter::serde_decode_actor_ref::<P>(wire)
+        crate::codec::serde_wincode::serde_decode_actor_ref::<P>(wire)
             .map_err(serde::de::Error::custom)
     }
 }

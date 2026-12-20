@@ -403,7 +403,7 @@ fn default_protocol_attributes_use_module_path_and_allow_duplicate_one_way_struc
         stable_protocol_id(DefaultNameProtocol::WIRE_NAME)
     );
     assert_eq!(DefaultNameProtocol::PROTOCOL_VERSION, ProtocolVersion::V1);
-    assert_eq!(DefaultNameProtocol::CODEC_ID, CodecId::BINCODE);
+    assert_eq!(DefaultNameProtocol::CODEC_ID, CodecId::WINCODE_SERDE);
 
     let p1 = DefaultNameProtocol::First(1).into_protocol();
     let p2 = DefaultNameProtocol::Second(2).into_protocol();

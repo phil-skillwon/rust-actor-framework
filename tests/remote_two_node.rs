@@ -80,7 +80,12 @@ pub struct RecordPing(pub u32);
 pub struct GetLinkedExitsReq;
 
 #[derive(Protocol, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[protocol(name = "raf.test.s23.calc", version = 1, codec = "bincode", remote)]
+#[protocol(
+    name = "raf.test.s23.calc",
+    version = 1,
+    codec = "wincode_serde",
+    remote
+)]
 pub enum CalcProto {
     RecordPing(RecordPing),
     #[request(reply = i64)]
@@ -113,7 +118,11 @@ pub struct InternalMulReq {
 }
 
 #[derive(Protocol, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[protocol(name = "raf.test.s23.internal_mul", version = 1, codec = "bincode")]
+#[protocol(
+    name = "raf.test.s23.internal_mul",
+    version = 1,
+    codec = "wincode_serde"
+)]
 pub enum InternalMulProto {
     #[request(reply = i64)]
     Multiply(InternalMulReq),

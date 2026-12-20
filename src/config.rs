@@ -1770,9 +1770,15 @@ mod tests {
                 default_mailbox_capacity: Some(512),
                 ..Default::default()
             };
-            let encoded = bincode::serialize(&cfg).expect("serialize ActorSystemConfig");
-            let decoded: ActorSystemConfig =
-                bincode::deserialize(&encoded).expect("deserialize ActorSystemConfig");
+            let sys = crate::ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let mut encoded = bytes::BytesMut::new();
+            crate::SerdeWincodeCodec::encode(&cfg, &mut encoded, &mut crate::EncodeCtx::new(&sys))
+                .unwrap();
+            let decoded: ActorSystemConfig = crate::SerdeWincodeCodec::decode(
+                &mut &encoded[..],
+                &mut crate::DecodeCtx::new(&sys),
+            )
+            .unwrap();
             assert_eq!(decoded.node_name.as_deref(), Some("node-alpha"));
             assert_eq!(decoded.application_id, ApplicationId::new(0xDEAD_BEEF));
             assert_eq!(decoded.batch_size, 128);
@@ -1784,9 +1790,15 @@ mod tests {
             let opts = SpawnOptions::default()
                 .with_mailbox_capacity(256)
                 .with_mailbox_policy(MailboxPolicy::BoundedRing(256));
-            let opts_bytes = bincode::serialize(&opts).expect("serialize SpawnOptions");
-            let opts_dec: SpawnOptions =
-                bincode::deserialize(&opts_bytes).expect("deserialize SpawnOptions");
+            encoded.clear();
+            crate::SerdeWincodeCodec::encode(&opts, &mut encoded, &mut crate::EncodeCtx::new(&sys))
+                .unwrap();
+            let opts_dec: SpawnOptions = crate::SerdeWincodeCodec::decode(
+                &mut &encoded[..],
+                &mut crate::DecodeCtx::new(&sys),
+            )
+            .unwrap();
+            sys.shutdown_blocking().unwrap();
             assert_eq!(opts_dec, opts);
         }
     }

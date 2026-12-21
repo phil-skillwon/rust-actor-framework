@@ -4,10 +4,13 @@ All notable changes to `rust-actor-framework` (`raf`) and its official workspace
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Versions `0.1.0` and `0.2.0` below describe internal development milestones.
-The initial public GitHub and crates.io release is `0.3.0`.
+The dates for `0.1.0`, `0.2.0`, and `0.3.0` mark when development of each version was completed.
+Versions `0.1.0` and `0.2.0` were internal milestones. Version `0.3.0` was the first public release on GitHub and crates.io.
 
 ## [Unreleased]
+
+### Added
+- Added complete `#[inline(always)]` `watch*` / `unwatch*` aliases mirroring `monitor*` / `demonitor*` across every endpoint (`Context`, `BlockingCtx`, `AsyncClient`, `ScopedActor`, `ActorCompanion`, and `Probe`): `watch`, `watch_urgent`, `unwatch`, `watch_node`, `unwatch_node`, `spawn_watched`, and `spawn_watched_with_options`.
 
 ### Changed
 - Optimized the native `wincode` (`CodecId::WINCODE = 2`) and Serde bridge (`CodecId::WINCODE_SERDE = 3`) adapters with zero wire-format changes and no relaxation of frame or collection safety limits:
@@ -24,6 +27,24 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Added a 16-shard cache-padded `hot_targets` dispatch mirror, leaf-locked `WatcherIndex` with `O(K_peer)` `by_peer` disconnect cleanup, and `O(K_ep)` `actors_by_endpoint` indexing in `ExportTable`.
   - Indexed active requesting endpoints lazily in `EndpointDirectory::active_requesters` so peer disconnects and shutdowns sweep `O(K_active_requesters)` instead of scanning all 64 shards across passive actors.
   - Shared a single `Arc<str>` across `NameTable` keys and per-actor alias indices, and eliminated temporary `String` allocations and response buffer over/under-allocation in `RegistryServ`.
+- **Breaking API and wire change (`BroadcastMessage::Unsubscribe`).** Changed `BroadcastMessage::Unsubscribe` from `Unsubscribe(ActorRef<P>)` to `Unsubscribe(ActorAddr)` (with helper `BroadcastMessage::unsubscribe(&member)`), encoding exact 16-byte `ActorAddr` values on the wire (variant 1) so remote unsubscriptions work after `unpublish()` and never allocate proxies, exchange `ProxyWatch`/`ProxyUnwatch`, or trigger third-node lazy dials on decode. Upgrade peers using remote `BroadcastActor` unsubscription together.
+- Optimized local and remote multicast / broadcast fan-out with zero new `unsafe` code:
+  - Replaced per-member `Arc<AtomicBool>` flags in `Multicaster<P>` with a single lazily allocated shared `DeadTracker` (`AtomicUsize` fast-path counter + race-safe slot reconciliation), eliminating N heap allocations and fan-out pointer chasing, making `len()` / `is_empty()` strictly `O(1)`, moving the original `Arc<P>` directly into the final local subscriber without an extra `Arc::clone`, and adding `Multicaster::{prune, push_msg_from_blocking, push_urgent, push_msg_urgent, push_urgent_from, push_msg_urgent_from, push_urgent_from_blocking}` plus hysteresis capacity shrinking.
+  - Implemented `remote_wire_encode_plan` / `encode_plan` for `BroadcastMessage<P>` and carried `WireEncodePlan::detached_tail_len` (`full_contiguous_hint()`) into `encode_broadcast_body` to avoid 4-byte-to-1 MiB reallocations on large `raf_binary` `Bytes` broadcasts.
+  - Sized `< 1 KiB` pre-encoded remote broadcast frames to their exact wire header length (eliminating per-subscriber `Box<Shared>` allocations on `BytesMut::freeze()`), added single-allocation `WireFrame::encode_routed_one_way_preencoded` for multi-hop `Routed` broadcasts, and fast-failed missing routes without copying large payloads.
+- Optimized TCP/UDP/TLS `raf::io` (`io_broker`) hot paths and idle memory footprint with zero new `unsafe` code:
+  - Added single-poll non-blocking fast paths for TCP/TLS reads and writes (`run_tcp_reader_loop`, `poll_writer_io_with_guards`), bypassing `Notify` waitlist registration, `SeqCst` fences, and 7-branch `tokio::select!` whenever sockets are immediately ready.
+  - Reused the accepted-connection `io_tasks` task inline for `run_tcp_reader_loop` in both `TcpServer::bind_broker` and `TcpServer::bind_per_connection`, eliminating 1 Tokio task allocation and 3 global `io_tasks` mutex acquisitions per connection.
+  - Packed `IO_WRITER_SLEEPING_BIT` into `BoundedIoWriteQueue::lifecycle_and_enq` so `IoEnqueueGuard::drop` skips `writer_wake.notify_one()` while the writer loop is awake with zero extra atomic RMWs and strict `AcqRel` linearizability.
+  - Lazily allocated `BoundedIoWriteQueue` backing storage (`BoundedMpmcRing` / `ConcurrentQueue`) on first outbound write and deferred plain-TCP `BytesMut` read-buffer and writer batch allocations until first readability/write, cutting idle server RSS by ~64% (`63.0 -> 22.5 KiB/conn`).
+  - Cached parsed `Arc<rustls::RootCertStore>` across cloned `TlsCaBundle` instances, boxed `TlsClientConfigKind::Standard` with cached `OnceLock<Arc<rustls::ClientConfig>>`, and added `TlsClientConfig::build_rustls_config()`.
+  - Isolated `TcpConnInner` hot writer and lifecycle atomics onto separate 64-byte cache lines and added an IP-literal fast path to `UdpEndpoint::connect_host`.
+- Optimized one-way `watch`/`monitor` and bidirectional `link` lifecycle paths with zero new `unsafe` code:
+  - Upgraded `ControlBlockHeader`'s `monitors` and `on_terminate` storage to hybrid `Small(Vec)` (<= 8 inline) / `Large(Box<HashMap>)` with a fast deterministic local-ID hasher, eliminating `O(M)` linear scans under `lifecycle_mu` (~45× faster `demonitor` at 10,000 watchers).
+  - Stored local actor monitors inline via `MonitorSink::Actor(LocalWeakHeader)` and stored remote proxy monitors as weak `Weak<ProxyControlBlock>` handles in `outgoing_remote_monitors`, achieving **0 heap allocations per op** on both local and remote actor `monitor`/`demonitor` churn (~38% lower latency) and cutting `spawn_monitored` churn latency by ~49%.
+  - Compacted `LifecycleAttachments` by lazily boxing `outgoing_monitors`, `outgoing_remote_monitors`, `links`, and cold race/suppression tables (`LifecycleRareState`), eliminating upfront `RandomState` initialization on ordinary lifecycle attachments.
+  - Removed redundant `edge_counts` / `peer_edge_counts` hash maps in `LinkSessionTable`, shrank secondary index keys from 24 B to 16 B, and used lock-free `is_terminated()` fast checks (~47% faster remote `link`/`unlink` churn).
+  - Indexed `RemoteManager`'s node monitors by peer `NodeId` (`NodeMonitorIndex`) for `O(K_peer)` disconnect fan-out and replaced `Context`/`BlockingCtx` `Arc<Mutex<HashSet<NodeMonitorId>>>` with single-actor lazy `Option<HashSet<NodeMonitorId>>`.
 
 ### Fixed
 - Tightened the fixed-layout `HashMap` / `BTreeMap` fast-path condition to require both key and value wire widths to be non-zero (`kf > 0 && vf > 0`), ensuring mixed non-zero/ZST maps always enforce RAF's cumulative zero-byte work budget.
@@ -33,6 +54,32 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Sealed `NameTable`, `ExportTable`, and `FactoryRegistry` on `clear_all()`, re-checked `is_shutting_down()` inside `ExportTable` write locks, and rejected foreign-system handles in `ActorSystem::register` after protocol registration.
   - Verified `(ProtocolId, ProtocolVersion, CodecId)` in `ProxyRegistry::{find, get_or_create_ready_proxy, get_or_create_routed_proxy, get_or_create_connecting_proxy}` to reject same-`WIRE_NAME` version or codec mismatches.
   - Deferred `NameTable` termination-hook installation, hook detachment, and strong `ActorRef` drops strictly outside `ExportTable::state` write locks.
+- Fixed five additional multicast / broadcast group edge cases with deterministic regression coverage:
+  - `Multicaster::subscribe` now rejects actors already closed or executing `on_exit` (`CLOSED_BIT` set) without leaking termination hooks or inflating live counts.
+  - `BroadcastActor<P>` now preserves `ctx.current_priority()` (`.urgent()` / `Priority::High`) when fanning out `BroadcastMessage::Publish` to both local and remote subscribers.
+  - Replaced `std::any::type_name` discrimination in `ActorSystem::register_protocol` with `Protocol::INNER_WIRE_NAME` (`BroadcastMessage<P>` forwards `Some(P::WIRE_NAME)`), allowing rolling-upgrade versions of the same inner protocol to coexist in one `ActorSystem` while still catching inner `ProtocolId` collisions.
+  - Preserved exact `RemoteEncodeError::Codec` in `ProxyControlBlock::send_preencoded_one_way` so multi-hop `Routed` `FrameTooLarge` reports under `BroadcastReport::encode_failed` without misreporting `mailbox_full` or evicting healthy subscribers, and added missing `!replacement.is_writes_retired()` validation on routed retirement retries.
+  - Cleared `sender` to `None` when inbound `OneWay` `source_node` clamping rejects `NodeId::INVALID`, `sys.node_id()` (e.g. Node A -> remote `BroadcastActor` on Node B -> subscriber on Node A), or unvalidated third-node relays, avoiding fabricated `(peer, foreign_actor_id)` sender addresses.
+- Fixed seven `raf::io` (`io_broker`) concurrency, lifecycle, and backpressure bugs with deterministic regression coverage:
+  - Moved `fence(Ordering::SeqCst)` in `TcpConnInner::on_peer_eof` ahead of `peer_eof_wake.notify_waiters()` to close a Dekker Store-Load lost-wakeup race on stalled zero-window writers.
+  - Added graceful outbound write retirement (`UdpInner::retire_writes_on_local_exit`) for `Normal` / `Unreachable` actor exits (and `Normal` exits during `ActorSystem::shutdown()`), preserving final queued UDP datagrams instead of hard-closing `write_queue`.
+  - Routed explicit TLS `flush()` through `poll_writer_io_with_guards` so stalled zero-window flushes honor `graceful_retire_wait` and sliding 2-second stall deadlines after `peer_eof` or `shutdown_write()`.
+  - Fixed `SpaceWaiterSlot` byte-budget wakeup checks so 0-byte UDP datagram waiters (`needed_bytes == 0`) still wake whenever `avail_frames > 0` even when `avail_bytes == 0` or `rem_bytes` reaches `0`.
+  - Passed `conn_graceful_retire_rx` into `TcpServer::bind_broker`'s `finish_accepted_stream` TLS handshake and `NewConnection` delivery so stalled handshakes abort immediately upon graceful broker exit.
+  - Marked `write_queue.close()` when `SystemShutdown` interrupts `bounded_graceful_shutdown_write` so `TcpWriterHandle::is_closed()` never remains `false` after both pumps exit.
+- Fixed six `watch` / `monitor` / `link` lifecycle and concurrency bugs with deterministic regression coverage (`tests/watch_link_regressions.rs` and module unit tests):
+  - Routed `LinkSessionTable`'s local exit hook `WireFrame::LinkExited` through the proxy before `remove_link`, ensuring `Connecting` proxies queue `LinkExited` strictly behind `LinkEstablish` (preventing permanent remote zombie links and lost crash propagation) and keeping `Ready` deliveries scoped to `bound_peer_nonce`.
+  - Guarded `LinkSessionTable::establish_outbound` against already-terminated and concurrently terminating local actors so `LinkEstablish` is never transmitted after `LinkExited` without a trailing teardown.
+  - Updated `BlockingCtx::wait_for_any_response` (and `Probe`) to call `accept_linked_exit` when ignoring `ExitReason::Normal` linked exits under `trap_exit = false`, preventing permanent `pending_linked_exits` leaks and false suppression of subsequent abnormal exits.
+  - Detached monitor callbacks from surviving (e.g., cross-system) targets when `ScopedActor::wait_down_inner` observes full shutdown and added post-install shutdown re-checks to `ScopedActor::{monitor, monitor_node}`.
+  - Carried `NodeMonitorId` in internal `ControlSignal::NodeDown` so `Context::{demonitor_node, unwatch_node}` and `BlockingCtx::{demonitor_node, unwatch_node}` suppress already-queued `NodeDown` notifications consistently with `demonitor` and `unlink`.
+  - Aborted `BlockingCtx::check_early_control_before_start` (and `inspect_closed_control_reason`) on active `LinkedExit(Kill)` matching event actors, and wrapped `ProxyControlBlock::{terminate, maybe_unwatch_and_gc}` callback loops in `catch_unwind`.
+  - Replaced `yield_now()` busy spins during TCP/UDP shutdown active-enqueuer draining with sleep-armed `writer_notified()` waits, bounded per-turn `WriteAck` / `UdpEvent::Sent` draining to 64 entries so continuous ack traffic cannot starve inbound reads, and corrected `UdpConfig::reuse_address` default documentation.
+- Fixed four concurrency and isolation races across I/O graceful close, remote linking, multicast dead-member tracking, and cross-system publishing with deterministic regression tests:
+  - Added `BoundedIoWriteQueue::is_retired_and_drained()` checking `IO_RETIRED_BIT && enqueuers == 0` with `Acquire` strictly before `queue.is_empty()` across TCP half-close, TCP shutdown drain, and UDP shutdown drain, preventing tail-packet loss when an active enqueuer finishes pushing right after an empty dequeue.
+  - Stamped monotonic `outbound_gen` ownership on `LinkSessionTable` edges and `ProxyControlBlock::links`, re-verifying ownership after `proxy.add_link` and rolling back strictly matching generations via `remove_link_if_gen`, eliminating orphaned proxy links and missing `ProxyUnwatch` under concurrent `LinkRemove(revoke_both)` / proxy termination while staying ABA-safe.
+  - Reconciled `Multicaster<P>`'s shared dead-member tracking (`DeadTracker`) against in-flight `on_terminate` callbacks whose `detach_on_terminate()` returns `false`, preventing premature counter decrements from reporting `len() > 0` / `is_empty() == false` when zero live subscribers remain.
+  - Added `ActorSystem::is_owned_local_actor` instance-identity validation in `ExportTable::validate_local_exportable` (invoked before `ensure_open` in `publish` / `publish_named`), `ActorSystem::{unpublish, unpublish_at}`, `ActorSystem::register`, and `EncodeCtx::resolve_wire_actor_ref`, preventing foreign actors from another `ActorSystem` sharing the same `NodeId` from opening listeners, publishing, serializing local exports, or unpublishing local actors.
 
 ## [0.3.1] - 2026-12-19
 
@@ -48,7 +95,7 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Support empty tuple and named variants in generated frame plans.
 - Removed two bookkeeping allocations from the `wincode_serde` scope per encode or decode.
 
-## [0.3.0] - 2026-12-17
+## [0.3.0] - 2026-12-15
 
 ### Added
 - **Deterministic Single-Actor Test Harness (`feature = "test-util"`)**: Added `TestActorHarness<A>` (`start`, `actor_ref`, `actor`, `actor_mut`, `push`, `step_one`, `drain_idle`, `advance_and_drain`, `stop`) enabling synchronous single-step message execution and between-step state inspection on the caller's thread with zero intrusion on production hot paths.
@@ -71,7 +118,7 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Added segmented `write_vectored` (`IoSlice`) zero-copy outbound writes for large remote multicast payloads and plaintext `raf::io` TCP connections.
   - Indexed `ProxyRegistry` and `LinkSessionTable` by `NodeId` (`O(peer_items)` disconnect cleanup), lazily allocated connection `high_queue` buffers to cut idle per-connection memory, added byte-budget-aware writer wakeups, and eliminated temporary heap keys in `peer_for_host` lookups.
 
-## [0.2.0] - 2026-12-15
+## [0.2.0] - 2026-08-20
 
 ### Added
 - **Per-Variant Mixed Sync/Async Dispatch & Two-Phase Spawning**: Added `#[variant(async)]` and `#[request(..., async)]` (`DispatchMode::Mixed`), `Spawner` builder (`sys.spawner()`), and two-phase `spawn_with` / `spawn_ready_with` reusing the merged `MaybeUninit<A>` control-block slot.
@@ -83,7 +130,7 @@ The initial public GitHub and crates.io release is `0.3.0`.
 ### Fixed
 - Hardened full-stack `InstanceNonce` generation isolation across `ProxyControlBlock`, `PendingTable`, and `LinkSessionTable`; resolved inline re-entrant `Waker` livelock in `SingleConsumerWaker`; enforced strict cross-channel `High`/`Normal` FIFO ordering on `Stash::unstash_all`; and added lexical `unsafe` whitelist auditing across `#[cfg(test)]` and `#[cfg_attr(...)]` boundaries.
 
-## [0.1.0] - 2026-12-14
+## [0.1.0] - 2025-09-25
 
 ### Added
 - **Static-Protocol Actor Microkernel**: Initial release of `rust-actor-framework` (`raf`) and `raf-macros` targeting Rust Edition `2024` (MSRV `1.100`, `panic = "unwind"`).

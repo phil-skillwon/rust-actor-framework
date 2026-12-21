@@ -2,8 +2,10 @@
 //!
 //! 100% Safe Rust. Counterpart to C++ CAF's `datagram_servant` / `datagram_handle`,
 //! adding:
-//! - Zero-per-datagram-malloc [`BytesMut`] read slab pool with `BufMut::limit`
-//!   (no zero-fill, in-place reclamation when the receiving actor drops `Bytes`);
+//! - Reusable [`BytesMut`] read slab pool with `BufMut::limit` (no zero-fill,
+//!   in-place reclamation when the receiving actor drops `Bytes`, and automatic
+//!   small-packet copy-out `<= 1 KiB` so caching short datagrams never pins a
+//!   large multi-KiB slab);
 //! - Connectionless server/peer mode ([`UdpEndpoint::bind`]) and connected client
 //!   mode ([`UdpEndpoint::connect`] / [`UdpEndpoint::connect_host`]);
 //! - Unix `SO_REUSEPORT` multi-actor parallel receive sharding;
@@ -12,8 +14,8 @@
 //!   and lock-free bounded outbound send queue (`BoundedIoWriteQueue`).
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,7 +52,8 @@ pub struct UdpConfig {
     pub max_write_queue_datagrams: usize,
     /// Maximum queued outbound datagram bytes before backpressure (`WriteQueueFull`, default: `4 MiB`).
     pub max_write_queue_bytes: usize,
-    /// Enables `SO_REUSEADDR` on the UDP socket (default: `true`).
+    /// Enables `SO_REUSEADDR` on the UDP socket (default: `false`; enabled
+    /// automatically when `reuse_port == true` or binding a multicast address).
     pub reuse_address: bool,
     /// Enables Unix `SO_REUSEPORT` so multiple independent actors can bind the
     /// same UDP port for kernel-hashed multi-core parallel packet reception (default: `false`).
@@ -185,6 +188,8 @@ struct UdpInner {
     ack_queue: ConcurrentQueue<(Option<SocketAddr>, usize)>,
     ack_wake: Notify,
     read_control: ReadControlHandle,
+    writer_exited: AtomicBool,
+    local_exit_draining: AtomicBool,
     close_reason: Mutex<Option<IoCloseReason>>,
     close_wake: Notify,
     system: ActorSystem,
@@ -230,6 +235,26 @@ impl UdpInner {
         }
         self.read_control.mark_closed();
         self.write_queue.retire_writes();
+    }
+
+    /// Graceful target-actor `Normal`/`Unreachable` exit transition (`IO-B2`):
+    /// stops inbound reads and retires outbound writes WITHOUT immediately
+    /// hard-closing `write_queue`, allowing `run_udp_writer_loop` to flush any
+    /// final queued response datagrams within `UDP_SHUTDOWN_DRAIN_GRACE`.
+    fn retire_writes_on_local_exit(&self) {
+        self.local_exit_draining.store(true, Ordering::Release);
+        {
+            let mut slot = self.close_reason.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(IoCloseReason::LocalClosed);
+            }
+        }
+        self.read_control.mark_closed();
+        self.write_queue.retire_writes();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.writer_exited.load(Ordering::Acquire) {
+            self.close_with_reason(IoCloseReason::LocalClosed);
+        }
     }
 
     fn take_close_reason_or(&self, fallback: IoCloseReason) -> IoCloseReason {
@@ -557,6 +582,11 @@ const UDP_SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// packets never pins a 256 KiB slab buffer (`V02-M30`).
 const UDP_SMALL_COPY_THRESHOLD: usize = 1024;
 
+/// Maximum `UdpEvent::Sent` acknowledgements drained per reader loop turn so
+/// continuous outbound traffic with `ack_writes == true` cannot starve inbound
+/// datagram reception (`IO-B7`).
+const MAX_UDP_ACK_DRAIN_BATCH: usize = 64;
+
 async fn drain_udp_writes_on_shutdown(
     inner: &UdpInner,
     socket: &UdpSocket,
@@ -569,14 +599,34 @@ async fn drain_udp_writes_on_shutdown(
             return;
         }
         let Some(item) = inner.write_queue.pop() else {
-            if !inner.write_queue.has_active_enqueuers() {
+            // `BUG-01`: Check `retired && enqueuers == 0` BEFORE re-checking
+            // queue emptiness so a tail datagram pushed right after our empty
+            // `pop()` is flushed instead of dropped.
+            if inner.write_queue.is_retired_and_drained() {
                 return;
+            }
+            if !inner.write_queue.is_empty() {
+                continue;
             }
             if tokio::time::Instant::now() >= deadline {
                 return;
             }
-            tokio::task::yield_now().await;
-            continue;
+            let notified = inner.write_queue.writer_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _sleep_guard = inner.write_queue.mark_writer_sleeping();
+            if inner.write_queue.is_closed() {
+                return;
+            }
+            if !inner.write_queue.is_empty() || inner.write_queue.is_retired_and_drained() {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = close_notified.as_mut() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                _ = &mut notified => continue,
+            }
         };
         let byte_len = item.data.len();
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -615,6 +665,7 @@ struct UdpWriterExitGuard {
 
 impl Drop for UdpWriterExitGuard {
     fn drop(&mut self) {
+        self.inner.writer_exited.store(true, Ordering::Release);
         self.inner.close_with_reason(self.reason.clone());
     }
 }
@@ -635,6 +686,11 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
         }
         if shutdown_fired || shutdown_check.is_triggered() {
             exit_guard.reason = IoCloseReason::SystemShutdown;
+            let deadline = tokio::time::Instant::now() + UDP_SHUTDOWN_DRAIN_GRACE;
+            drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
+            return;
+        }
+        if inner.write_queue.is_writes_retired() {
             let deadline = tokio::time::Instant::now() + UDP_SHUTDOWN_DRAIN_GRACE;
             drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
             return;
@@ -686,24 +742,39 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
                             (None, None) => Ok(0),
                         }
                     };
-                    let outcome = tokio::select! {
-                        biased;
-                        _ = shutdown_wait.as_mut(), if !shutdown_fired => {
-                            shutdown_fired = true;
-                            None
+                    let retire_notified = inner.write_queue.retire_notified();
+                    tokio::pin!(retire_notified);
+                    retire_notified.as_mut().enable();
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    let mut retired_fired = inner.write_queue.is_writes_retired();
+                    let outcome = if retired_fired {
+                        None
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_wait.as_mut(), if !shutdown_fired => {
+                                shutdown_fired = true;
+                                None
+                            }
+                            _ = close_notified.as_mut() => None,
+                            _ = &mut retire_notified => {
+                                retired_fired = true;
+                                None
+                            }
+                            res = send_fut => Some(res),
                         }
-                        _ = close_notified.as_mut() => None,
-                        res = send_fut => Some(res),
                     };
                     processed_items += 1;
                     let Some(res) = outcome else {
                         release_items += 1;
                         release_bytes += byte_len;
-                        if shutdown_fired {
+                        if shutdown_fired || retired_fired {
                             // Flush current + remaining datagrams under ONE shared
                             // `UDP_SHUTDOWN_DRAIN_GRACE` deadline while still honoring
-                            // explicit `handle.close()` preemption (`G17-BUG-06`).
-                            exit_guard.reason = IoCloseReason::SystemShutdown;
+                            // explicit `handle.close()` preemption (`G17-BUG-06`, `IO-B2`).
+                            if shutdown_fired {
+                                exit_guard.reason = IoCloseReason::SystemShutdown;
+                            }
                             inner
                                 .write_queue
                                 .release_budget(release_items, release_bytes);
@@ -799,6 +870,11 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
             drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
             return;
         }
+        if inner.write_queue.is_writes_retired() {
+            let deadline = tokio::time::Instant::now() + UDP_SHUTDOWN_DRAIN_GRACE;
+            drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
+            return;
+        }
 
         if processed_items >= 64 && !inner.write_queue.is_empty() {
             tokio::task::yield_now().await;
@@ -811,6 +887,7 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
         let notified = inner.write_queue.writer_notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let _sleep_guard = inner.write_queue.mark_writer_sleeping();
         std::sync::atomic::fence(Ordering::SeqCst);
 
         if inner.write_queue.is_closed() {
@@ -818,6 +895,11 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
         }
         if shutdown_fired || shutdown_check.is_triggered() {
             exit_guard.reason = IoCloseReason::SystemShutdown;
+            let deadline = tokio::time::Instant::now() + UDP_SHUTDOWN_DRAIN_GRACE;
+            drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
+            return;
+        }
+        if inner.write_queue.is_writes_retired() {
             let deadline = tokio::time::Instant::now() + UDP_SHUTDOWN_DRAIN_GRACE;
             drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
             return;
@@ -885,6 +967,9 @@ where
         if err == SendError::SystemShutdown {
             IoCloseReason::SystemShutdown
         } else {
+            if err == SendError::ActorStopped && !inner.write_queue.is_closed() {
+                inner.retire_writes_on_local_exit();
+            }
             IoCloseReason::LocalClosed
         }
     })
@@ -913,7 +998,11 @@ where
             self.0.release_budget(1, 0);
         }
     }
-    while let Ok((peer_addr, written)) = inner.ack_queue.pop() {
+    let mut drained = 0usize;
+    while drained < MAX_UDP_ACK_DRAIN_BATCH
+        && let Ok((peer_addr, written)) = inner.ack_queue.pop()
+    {
+        drained += 1;
         let _release_on_done = AckPermitReleaseGuard(&inner.write_queue);
         send_udp_event_fast(
             inner,
@@ -987,6 +1076,15 @@ async fn run_udp_reader_loop<T, M, F>(
                         && udp.system.is_shutting_down()
                     {
                         udp.retire_writes_on_system_shutdown();
+                    } else if matches!(
+                        reason,
+                        crate::error::ExitReason::Normal | crate::error::ExitReason::Unreachable
+                    ) {
+                        if udp.system.is_shutting_down() {
+                            udp.retire_writes_on_system_shutdown();
+                        } else {
+                            udp.retire_writes_on_local_exit();
+                        }
                     } else {
                         udp.close_with_reason(IoCloseReason::LocalClosed);
                     }
@@ -1210,10 +1308,12 @@ async fn run_udp_reader_loop<T, M, F>(
         }
     };
 
-    if terminal_reason == IoCloseReason::SystemShutdown {
-        inner.retire_writes_on_system_shutdown();
-    } else {
-        inner.close_with_reason(terminal_reason.clone());
+    match terminal_reason {
+        IoCloseReason::SystemShutdown => inner.retire_writes_on_system_shutdown(),
+        IoCloseReason::LocalClosed if inner.local_exit_draining.load(Ordering::Acquire) => {
+            inner.retire_writes_on_local_exit();
+        }
+        ref other => inner.close_with_reason(other.clone()),
     }
     drop(socket);
     drop(slab);
@@ -1373,6 +1473,19 @@ impl UdpEndpoint {
         config.validate()?;
         validate_io_host(host)?;
 
+        // Fast path for IP literals (`IO-P6`): avoid spawning a blocking DNS lookup thread.
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Self::connect(
+                system,
+                bind_addr,
+                SocketAddr::new(ip, port),
+                config,
+                target,
+                map_event,
+            )
+            .await;
+        }
+
         let mut shutdown_sig = system.shutdown_signal();
         let mut addrs = tokio::select! {
             biased;
@@ -1455,6 +1568,8 @@ impl UdpEndpoint {
             ack_queue: ConcurrentQueue::unbounded(),
             ack_wake: Notify::new(),
             read_control,
+            writer_exited: AtomicBool::new(false),
+            local_exit_draining: AtomicBool::new(false),
             close_reason: Mutex::new(None),
             close_wake: Notify::new(),
             system: system.internal_view(),
@@ -1484,5 +1599,152 @@ impl UdpEndpoint {
         }
 
         Ok(UdpHandle { inner })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor::{Actor, Context};
+    use crate::id::{CodecId, ProtocolId, ProtocolVersion};
+    use crate::protocol::{Payload, Protocol, stable_protocol_id};
+    use crate::request::promise::RawReplyRoute;
+    use std::sync::mpsc;
+
+    #[derive(Debug)]
+    enum NullUdpProto {
+        Event,
+    }
+
+    impl Protocol for NullUdpProto {
+        const WIRE_NAME: &'static str = "raf.test.io.udp.null";
+        const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+        const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+        const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
+        type BlockingMessage = Self;
+        fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+            match payload {
+                Payload::Owned(v) => v,
+                Payload::Shared(_) => Self::Event,
+            }
+        }
+    }
+
+    impl crate::protocol::OneWayMessage<NullUdpProto> for NullUdpProto {
+        fn into_protocol(self) -> NullUdpProto {
+            self
+        }
+    }
+
+    struct NullUdpActor;
+    impl Actor for NullUdpActor {
+        type Protocol = NullUdpProto;
+    }
+
+    impl crate::actor::HandlerDispatch for NullUdpActor {
+        const IS_SYNC: bool = true;
+        const MODE: crate::actor::DispatchMode = crate::actor::DispatchMode::AllSync;
+
+        fn dispatch_sync(
+            &mut self,
+            _ctx: &mut Context<Self>,
+            _payload: Payload<Self::Protocol>,
+            _reply_route: Option<RawReplyRoute>,
+        ) {
+        }
+
+        async fn dispatch_async(
+            &mut self,
+            _ctx: &mut Context<Self>,
+            _payload: Payload<Self::Protocol>,
+            _reply_route: Option<RawReplyRoute>,
+        ) {
+        }
+    }
+
+    #[tokio::test]
+    async fn bug01_udp_graceful_close_flushes_in_flight_tail_datagram_under_enqueue_race() {
+        let sys = ActorSystem::new(Default::default()).unwrap();
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let sink = sys.spawn_ready(NullUdpActor).await.unwrap();
+        let udp = UdpEndpoint::connect(
+            &sys,
+            "127.0.0.1:0".parse().unwrap(),
+            peer_addr,
+            UdpConfig::default(),
+            sink.recipient(),
+            |_| NullUdpProto::Event,
+        )
+        .await
+        .unwrap();
+
+        let payload = Bytes::from_static(b"bug01-udp-tail-datagram");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner_prod = Arc::clone(&udp.inner);
+        let payload_prod = payload.clone();
+        let prod = std::thread::spawn(move || {
+            inner_prod
+                .write_queue
+                .try_push_or_return_with_before_push_hook(
+                    OutboundDatagram {
+                        data: payload_prod.clone(),
+                        target: Some(peer_addr),
+                    },
+                    payload_prod.len(),
+                    || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    },
+                )
+                .map_err(|(e, _)| e)
+                .unwrap();
+        });
+
+        // Producer holds `IoEnqueueGuard` with empty queue.
+        entered_rx.recv().unwrap();
+        assert!(udp.inner.write_queue.has_active_enqueuers());
+        assert!(udp.inner.write_queue.is_empty());
+
+        // Trigger graceful UDP write retirement (same drain path as local exit & shutdown).
+        udp.inner.retire_writes_on_local_exit();
+
+        // Deterministically confirm `drain_udp_writes_on_shutdown` observed the
+        // active enqueuer, did NOT exit early, and armed writer sleep.
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(udp.inner.write_queue.is_writes_retired()
+            && udp.inner.write_queue.is_writer_sleeping())
+        {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "BUG-01 UDP: writer exited prematurely or failed to arm sleep while enqueuer was active"
+            );
+            assert!(
+                !udp.inner.write_queue.is_closed(),
+                "BUG-01 UDP: writer closed queue before active enqueuer finished"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Release producer: pushes tail datagram and drops `IoEnqueueGuard` -> wakes writer.
+        release_tx.send(()).unwrap();
+        prod.join().unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, _from) =
+            tokio::time::timeout(Duration::from_secs(5), peer_sock.recv_from(&mut buf))
+                .await
+                .expect("BUG-01 UDP: peer timed out waiting for tail datagram")
+                .unwrap();
+        assert_eq!(
+            &buf[..n],
+            payload.as_ref(),
+            "BUG-01 UDP: peer must receive the in-flight tail datagram"
+        );
+
+        drop(udp);
+        sys.shutdown().await.unwrap();
     }
 }

@@ -262,6 +262,9 @@ impl LightweightSemaphore {
         let count_i = count.min(Self::MAX_PERMITS) as isize;
         let mut old = self.count.load(Ordering::Relaxed);
         loop {
+            if old >= max_permits_i {
+                return;
+            }
             let new = old.saturating_add(count_i).min(max_permits_i);
             if new == old {
                 return;
@@ -472,7 +475,12 @@ mod tests {
         assert_eq!(sem.available_approx(), LightweightSemaphore::MAX_PERMITS);
         // Subsequent normal fast-path `signal(1)` stays positive (far below `isize::MAX`).
         sem.signal(1);
-        assert!(sem.available_approx() > LightweightSemaphore::MAX_PERMITS);
+        let after_inc = sem.available_approx();
+        assert_eq!(after_inc, LightweightSemaphore::MAX_PERMITS + 1);
+        // `LF-B8`: A subsequent huge saturating `signal(usize::MAX)` when
+        // `count > MAX_PERMITS` must NOT clamp downward and destroy permits.
+        sem.signal(usize::MAX);
+        assert_eq!(sem.available_approx(), after_inc);
         assert!(sem.try_wait());
     }
 

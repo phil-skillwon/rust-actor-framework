@@ -763,7 +763,6 @@ impl<T> ShardedMpsc<T> {
         if max == 0 {
             return 0;
         }
-        out.reserve(max.min(64));
         let mut total = 0usize;
         while total < max {
             let chunk = (max - total).min(64);
@@ -1864,7 +1863,8 @@ impl<T> Drop for ShardedMpscDedicatedSender<T> {
     }
 }
 
-/// Safe single-consumer receiver half of a [`ShardedMpsc::channel`] (`Send`, `!Sync`).
+/// Safe single-consumer receiver half of a [`ShardedMpsc::channel`] (`Send + Sync`;
+/// all dequeue operations require `&mut self`, while `&self` methods are atomic queries).
 pub struct ShardedMpscReceiver<T> {
     queue: Arc<ShardedMpsc<T>>,
 }
@@ -1885,7 +1885,6 @@ impl<T> ShardedMpscReceiver<T> {
         unsafe { self.queue.pop_bulk_unchecked(out, max) }
     }
 
-    /// Returns `true` if at least one producer sub-queue currently holds a queued item.
     /// Returns `true` if at least one producer sub-queue currently holds a
     /// queued item.
     ///

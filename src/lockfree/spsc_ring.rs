@@ -103,7 +103,8 @@ impl<T> SpscRing<T> {
     }
 
     /// Splits a new SPSC ring buffer into statically-enforced single-producer
-    /// and single-consumer handles (`Send`, `!Sync`).
+    /// and single-consumer handles (`Send + Sync`; push/pop require `&mut self`
+    /// while read-only inspection methods take `&self`).
     pub fn channel(min_capacity: usize) -> (SpscProducer<T>, SpscConsumer<T>) {
         let ring = std::sync::Arc::new(Self::with_capacity(min_capacity));
         (

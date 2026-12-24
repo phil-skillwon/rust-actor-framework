@@ -3448,10 +3448,12 @@ mod tests {
             sys.wait_actor_done(addr).await;
             // Wait until the OS thread itself marks `is_finished()` before
             // releasing the next exiting thread so `mark_blocking_thread_exiting`
-            // deterministically observes the previous handle as finished.
-            let dl = Instant::now() + Duration::from_secs(2);
+            // deterministically observes the previous handle as finished even on
+            // busy 2-core CI runners.
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut all_prev_finished = false;
             while Instant::now() < dl {
-                let all_prev_finished = {
+                all_prev_finished = {
                     let reg = sys
                         .inner
                         .blocking_threads
@@ -3462,8 +3464,13 @@ mod tests {
                 if all_prev_finished {
                     break;
                 }
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            assert!(
+                all_prev_finished,
+                "previous exiting blocking thread did not finish within 5s"
+            );
         }
         let _ = addrs;
         assert!(

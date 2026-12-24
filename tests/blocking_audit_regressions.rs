@@ -101,6 +101,7 @@ async fn blk_b2_kill_during_blocking_on_start_fails_spawn_ready_and_skips_run() 
     struct BlockingInitActor {
         started_tx: Option<oneshot::Sender<ActorAddr>>,
         gate_rx: Option<mpsc::Receiver<()>>,
+        quit_normal_in_start: bool,
         run_entered: Arc<AtomicBool>,
         exit_tx: Option<oneshot::Sender<ExitReason>>,
     }
@@ -114,6 +115,9 @@ async fn blk_b2_kill_during_blocking_on_start_fails_spawn_ready_and_skips_run() 
             }
             if let Some(rx) = self.gate_rx.take() {
                 let _ = rx.recv();
+            }
+            if self.quit_normal_in_start {
+                ctx.quit(ExitReason::Normal);
             }
             Ok(())
         }
@@ -147,6 +151,7 @@ async fn blk_b2_kill_during_blocking_on_start_fails_spawn_ready_and_skips_run() 
                 BlockingInitActor {
                     started_tx: Some(started_tx),
                     gate_rx: Some(gate_rx),
+                    quit_normal_in_start: false,
                     run_entered: run_entered_c,
                     exit_tx: Some(exit_tx),
                 },
@@ -184,6 +189,7 @@ async fn blk_b2_kill_during_blocking_on_start_fails_spawn_ready_and_skips_run() 
             BlockingInitActor {
                 started_tx: Some(s2_tx),
                 gate_rx: Some(g2_rx),
+                quit_normal_in_start: false,
                 run_entered: Arc::clone(&run2),
                 exit_tx: Some(e2_tx),
             },
@@ -196,6 +202,30 @@ async fn blk_b2_kill_during_blocking_on_start_fails_spawn_ready_and_skips_run() 
     assert_eq!(e2_rx.await.unwrap(), ExitReason::Kill);
     assert!(!run2.load(Ordering::SeqCst));
 
+    // 3. `Kill` arriving during `on_start` preempts voluntary `ctx.quit(Normal)`.
+    let (s3_tx, s3_rx) = oneshot::channel();
+    let (g3_tx, g3_rx) = mpsc::channel();
+    let (e3_tx, e3_rx) = oneshot::channel();
+    let run3 = Arc::new(AtomicBool::new(false));
+    let actor_ref3 = sys
+        .spawn_blocking(
+            BlockingInitActor {
+                started_tx: Some(s3_tx),
+                gate_rx: Some(g3_rx),
+                quit_normal_in_start: true,
+                run_entered: Arc::clone(&run3),
+                exit_tx: Some(e3_tx),
+            },
+            BlockingOptions::default(),
+        )
+        .unwrap();
+    let _ = s3_rx.await.unwrap();
+    actor_ref3.kill();
+    let _ = g3_tx.send(());
+    assert_eq!(e3_rx.await.unwrap(), ExitReason::Kill);
+    assert!(!run3.load(Ordering::SeqCst));
+
+    drop(actor_ref3);
     drop(actor_ref);
     sys.shutdown().await.unwrap();
 }
@@ -203,24 +233,23 @@ async fn blk_b2_kill_during_blocking_on_start_fails_spawn_ready_and_skips_run() 
 // ── BLK-B3: Custom `Clock::schedule` Panic Rollback on Delayed Requests ──────
 
 struct PanickingClock {
+    inner: Arc<dyn Clock>,
     panic_on_call: AtomicUsize,
     calls: AtomicUsize,
-    held_actions: Mutex<Vec<TimerAction>>,
 }
 
 impl PanickingClock {
-    fn new(panic_on_call: usize) -> Arc<Self> {
+    fn new(inner: Arc<dyn Clock>, panic_on_call: usize) -> Arc<Self> {
         Arc::new(Self {
+            inner,
             panic_on_call: AtomicUsize::new(panic_on_call),
             calls: AtomicUsize::new(0),
-            held_actions: Mutex::new(Vec::new()),
         })
     }
 
     fn reset(&self, panic_on_call: usize) {
         self.calls.store(0, Ordering::SeqCst);
         self.panic_on_call.store(panic_on_call, Ordering::SeqCst);
-        self.held_actions.lock().unwrap().clear();
     }
 }
 
@@ -232,38 +261,31 @@ impl fmt::Debug for PanickingClock {
 
 impl Clock for PanickingClock {
     fn now(&self) -> Instant {
-        Instant::now()
+        self.inner.now()
     }
 
-    fn schedule(&self, _deadline: Instant, action: TimerAction) -> Scheduled {
+    fn schedule(&self, deadline: Instant, action: TimerAction) -> Scheduled {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let target_panic = self.panic_on_call.load(Ordering::SeqCst);
         if target_panic != 0 && idx == target_panic {
             drop(action);
             panic!("injected Clock::schedule panic on call #{idx}");
         }
-        // Delegate real cancellable `Scheduled` handle via `MockClock` so
-        // `cancel()` immediately drops the captured `action` (and `DropGuard`)!
-        #[cfg(feature = "test-util")]
-        {
-            let mock = raf::test_util::MockClock::new();
-            mock.schedule(_deadline, action)
-        }
-        #[cfg(not(feature = "test-util"))]
-        {
-            self.held_actions.lock().unwrap().push(action);
-            // Fall back to `TokioClock` on current runtime handle.
-            let clk = raf::internal::TokioClock::start(&tokio::runtime::Handle::current());
-            let sched = clk.schedule(_deadline, Box::new(|| {}));
-            clk.stop();
-            sched
-        }
+        // Delegate to a real owned-runtime `Clock` so `Scheduled::cancel()`
+        // synchronously drops the captured `action` (and `DropGuard`) across ALL
+        // feature matrices (with or without `test-util` and on sync threads).
+        self.inner.schedule(deadline, action)
     }
 }
 
 #[test]
 fn blk_b3_delayed_request_rolls_back_quota_and_delivery_timer_when_clock_panics() {
-    let clock = PanickingClock::new(1);
+    let base_sys = ActorSystem::new(ActorSystemConfig {
+        worker_threads: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let clock = PanickingClock::new(Arc::clone(base_sys.clock()), 1);
     let sys = ActorSystem::new(ActorSystemConfig {
         clock: Some(clock.clone()),
         ..Default::default()
@@ -287,9 +309,20 @@ fn blk_b3_delayed_request_rolls_back_quota_and_delivery_timer_when_clock_panics(
                     .delay(Duration::from_secs(60))
                     .request(&target, Duration::from_secs(10));
             }));
+            let payload = res.expect_err("expected injected panic");
+            let panic_msg = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
             assert!(
-                res.is_err(),
-                "expected injected panic on call #{panic_call}"
+                panic_msg.contains("injected Clock::schedule panic"),
+                "unexpected panic payload on call #{panic_call}: {panic_msg}"
+            );
+            assert_eq!(
+                clock.calls.load(Ordering::SeqCst),
+                panic_call,
+                "BLK-B3: expected schedule() to reach call #{panic_call}"
             );
             assert_eq!(
                 scoped.active_pending_requests(),
@@ -301,7 +334,6 @@ fn blk_b3_delayed_request_rolls_back_quota_and_delivery_timer_when_clock_panics(
                 0,
                 "BLK-B3: system pending quota must roll back on panic call #{panic_call}"
             );
-            #[cfg(feature = "test-util")]
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 1,
@@ -322,7 +354,7 @@ fn blk_b3_delayed_request_rolls_back_quota_and_delivery_timer_when_clock_panics(
     }
     impl EvDriverProtoHandler for EvDriver {
         fn handle_run(&mut self, ctx: &mut Context<Self>, target: ActorRef<TrackedProto>) {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
+            let res = catch_unwind(AssertUnwindSafe(|| {
                 let _fut = ctx
                     .mail(TrackedReq {
                         val: 9,
@@ -331,6 +363,16 @@ fn blk_b3_delayed_request_rolls_back_quota_and_delivery_timer_when_clock_panics(
                     .delay(Duration::from_secs(60))
                     .request(&target, Duration::from_secs(10));
             }));
+            let payload = res.expect_err("expected injected panic in Event actor");
+            let panic_msg = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                panic_msg.contains("injected Clock::schedule panic"),
+                "unexpected Event panic payload: {panic_msg}"
+            );
             assert_eq!(
                 ctx.active_pending_requests(),
                 0,
@@ -351,13 +393,14 @@ fn blk_b3_delayed_request_rolls_back_quota_and_delivery_timer_when_clock_panics(
             .send(&drv)
             .unwrap();
         sys.block_on(sys.wait_actor_done(drv_addr));
+        assert_eq!(clock.calls.load(Ordering::SeqCst), panic_call);
         assert_eq!(sys.active_pending_requests(), 0);
-        #[cfg(feature = "test-util")]
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     drop(target);
     sys.shutdown_blocking().unwrap();
+    base_sys.shutdown_blocking().unwrap();
 }
 
 // ── BLK-B5 End-to-End: `receive_timeout` Resets `sender()` / `broadcaster()` ─
@@ -515,7 +558,7 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
 
     // Wait until all 6 timers (2 sends + 2 delivery + 2 timeout) are armed on MockClock.
     let wait_timers = |n: usize| {
-        let dl = Instant::now() + Duration::from_secs(2);
+        let dl = Instant::now() + Duration::from_secs(5);
         while clock.pending_timers() < n && Instant::now() < dl {
             std::thread::yield_now();
         }
@@ -524,6 +567,22 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
             "expected >= {n} timers, got {}",
             clock.pending_timers()
         );
+    };
+    let wait_tags_len = |expected: usize| {
+        ts.block_on(async {
+            let notified = tag_notify.notified();
+            tokio::pin!(notified);
+            loop {
+                notified.as_mut().enable();
+                if tags.lock().unwrap().len() >= expected {
+                    break;
+                }
+                tokio::time::timeout(Duration::from_secs(5), notified.as_mut())
+                    .await
+                    .expect("timed out waiting for delayed TagMsg delivery");
+                notified.set(tag_notify.notified());
+            }
+        });
     };
     wait_timers(6);
 
@@ -535,31 +594,28 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
 
     // Advance virtual clock step by step and verify deterministic deliveries.
     clock.advance(Duration::from_secs(10));
-    ts.block_on(async {
-        while tags.lock().unwrap().is_empty() {
-            tag_notify.notified().await;
-        }
-    });
+    wait_tags_len(1);
     assert_eq!(*tags.lock().unwrap(), vec![10]);
 
     clock.advance(Duration::from_secs(10));
-    ts.block_on(async {
-        while tags.lock().unwrap().len() < 2 {
-            tag_notify.notified().await;
-        }
-    });
+    wait_tags_len(2);
     assert_eq!(*tags.lock().unwrap(), vec![10, 20]);
 
     clock.advance(Duration::from_secs(10)); // +30s -> req_ok fires
     // Pump the `TestSystem` current-thread Tokio runtime until `EchoActor` replies
     // and `scoped_thread` harvests `req_ok` (cancelling its +35s timeout timer).
     ts.block_on(async {
-        let dl = Instant::now() + Duration::from_secs(2);
+        let dl = Instant::now() + Duration::from_secs(5);
         while clock.pending_timers() > 2 && Instant::now() < dl {
             tokio::task::yield_now().await;
             std::thread::yield_now();
         }
     });
+    assert!(
+        clock.pending_timers() <= 2,
+        "req_ok did not cancel its timeout timer cleanly (pending={})",
+        clock.pending_timers()
+    );
     clock.advance(Duration::from_secs(10)); // +40s -> req_dead bounces ReceiverDown
 
     let (r_ok, r_dead) = scoped_thread.join().unwrap();
@@ -626,11 +682,7 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
 
     // Advancing 1 virtual hour still delivers `TagMsg(99)` to `echo`!
     clock.advance(Duration::from_secs(3600));
-    ts.block_on(async {
-        while tags.lock().unwrap().len() < 3 {
-            tag_notify.notified().await;
-        }
-    });
+    wait_tags_len(3);
     assert_eq!(*tags.lock().unwrap(), vec![10, 20, 99]);
 
     // 3. BlockingCtx `.delay(10s).request(&stalled, 5s)` times out at +15s on MockClock!
@@ -642,7 +694,11 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
         #[request(reply = u64, deferred)]
         Stall(StallReq),
     }
-    struct StallActor(Vec<ResponsePromise<u64>>);
+    struct StallActor {
+        held: Vec<ResponsePromise<u64>>,
+        received: Arc<AtomicBool>,
+        received_notify: Arc<Notify>,
+    }
     impl Actor for StallActor {
         type Protocol = StallProto;
     }
@@ -653,12 +709,20 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
             _msg: StallReq,
             promise: ResponsePromise<u64>,
         ) {
-            self.0.push(promise);
+            self.held.push(promise);
+            self.received.store(true, Ordering::SeqCst);
+            self.received_notify.notify_waiters();
         }
     }
 
+    let stall_received = Arc::new(AtomicBool::new(false));
+    let stall_notify = Arc::new(Notify::new());
     let stalled = ts
-        .block_on(ts.system().spawn_ready(StallActor(Vec::new())))
+        .block_on(ts.system().spawn_ready(StallActor {
+            held: Vec::new(),
+            received: Arc::clone(&stall_received),
+            received_notify: Arc::clone(&stall_notify),
+        }))
         .unwrap();
     let stalled_c = stalled.clone();
     let sys_c2 = ts.system().clone();
@@ -671,10 +735,23 @@ fn blocking_delayed_mail_builder_full_matrix_on_blocking_ctx_and_scoped_actor() 
             .receive()
     });
     wait_timers(2);
-    // +10s delivers the request; pump Tokio runtime so StallActor receives it;
+    // +10s delivers the request; deterministically wait until StallActor holds it;
     // +4s is still before timeout (+15s); +1s triggers Timeout!
     clock.advance(Duration::from_secs(10));
-    ts.block_on(tokio::task::yield_now());
+    ts.block_on(async {
+        let notified = stall_notify.notified();
+        tokio::pin!(notified);
+        loop {
+            notified.as_mut().enable();
+            if stall_received.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::timeout(Duration::from_secs(5), notified.as_mut())
+                .await
+                .expect("timed out waiting for StallActor to receive delayed request");
+            notified.set(stall_notify.notified());
+        }
+    });
     clock.advance(Duration::from_secs(4));
     assert_eq!(clock.pending_timers(), 1);
     clock.advance(Duration::from_secs(1));
@@ -705,6 +782,8 @@ async fn blocking_actor_bounded_ring_unordered_sharded_and_child_spawning() {
 
     struct PolicyBlocking {
         gate_rx: Option<mpsc::Receiver<()>>,
+        ready_target: usize,
+        ready_tx: Option<oneshot::Sender<()>>,
         seen: Vec<u64>,
     }
 
@@ -718,6 +797,11 @@ async fn blocking_actor_bounded_ring_unordered_sharded_and_child_spawning() {
                 match ctx.receive() {
                     BlockingEvent::Message(PolicyProtoBlockingMessage::Item(it)) => {
                         self.seen.push(it.0);
+                        if self.seen.len() >= self.ready_target
+                            && let Some(tx) = self.ready_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
                     }
                     BlockingEvent::Message(PolicyProtoBlockingMessage::DrainAll(_, reply)) => {
                         reply.deliver(std::mem::take(&mut self.seen));
@@ -733,10 +817,13 @@ async fn blocking_actor_bounded_ring_unordered_sharded_and_child_spawning() {
 
     // 1. `MailboxPolicy::BoundedRing(2)` enforces bounded capacity & High > Normal priority.
     let (gate_tx, gate_rx) = mpsc::channel();
+    let (bounded_ready_tx, bounded_ready_rx) = oneshot::channel();
     let bounded = sys
         .spawn_blocking_ready(
             PolicyBlocking {
                 gate_rx: Some(gate_rx),
+                ready_target: 2,
+                ready_tx: Some(bounded_ready_tx),
                 seen: Vec::new(),
             },
             BlockingOptions::default().with_mailbox_policy(MailboxPolicy::BoundedRing(2)),
@@ -751,8 +838,13 @@ async fn blocking_actor_bounded_ring_unordered_sharded_and_child_spawning() {
         Err(SendError::MailboxFull)
     );
 
-    // Release consumer and verify High(2) was delivered strictly before Normal(1).
+    // Release consumer and deterministically wait until both queued items are
+    // drained (freeing the 2-slot ring) before sending `DrainAllReq`!
     let _ = gate_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), bounded_ready_rx)
+        .await
+        .expect("timed out waiting for BoundedRing worker to drain 2 items")
+        .unwrap();
     let client = sys.async_client();
     let seen = client
         .mail(DrainAllReq)
@@ -762,10 +854,15 @@ async fn blocking_actor_bounded_ring_unordered_sharded_and_child_spawning() {
     assert_eq!(seen, vec![2, 1]);
 
     // 2. `MailboxPolicy::UnorderedSharded` handles multi-producer bursts with zero loss.
+    //    Wait deterministically for all 1,000 items before sending `DrainAllReq`,
+    //    because `UnorderedSharded` does not order across distinct producer shards.
+    let (sharded_ready_tx, sharded_ready_rx) = oneshot::channel();
     let sharded = sys
         .spawn_blocking_ready(
             PolicyBlocking {
                 gate_rx: None,
+                ready_target: 1_000,
+                ready_tx: Some(sharded_ready_tx),
                 seen: Vec::new(),
             },
             BlockingOptions::default().with_mailbox_policy(MailboxPolicy::UnorderedSharded),
@@ -785,6 +882,10 @@ async fn blocking_actor_bounded_ring_unordered_sharded_and_child_spawning() {
     for h in prod_handles {
         h.await.unwrap();
     }
+    tokio::time::timeout(Duration::from_secs(5), sharded_ready_rx)
+        .await
+        .expect("timed out waiting for UnorderedSharded worker to drain 1,000 items")
+        .unwrap();
     let sharded_seen = client
         .mail(DrainAllReq)
         .request(&sharded, Duration::from_secs(5))

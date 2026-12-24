@@ -680,16 +680,14 @@ impl<A: BlockingActor> BlockingCtx<A> {
             let (deadline, already_expired) = if immediate_timeout {
                 (None, true)
             } else if let Some(dur) = timeout {
-                let dl = match computed_deadline {
-                    Some(existing) => existing,
+                match computed_deadline {
+                    Some(dl) => (dl, dl.is_some_and(|d| self.system.clock().now() >= d)),
                     None => {
-                        let computed = self.system.clock().now().checked_add(dur);
-                        computed_deadline = Some(computed);
-                        computed
+                        let dl = self.system.clock().now().checked_add(dur);
+                        computed_deadline = Some(dl);
+                        (dl, false)
                     }
-                };
-                let expired = dl.is_some_and(|d| self.system.clock().now() >= d);
-                (dl, expired)
+                }
             } else {
                 (None, false)
             };
@@ -899,6 +897,8 @@ impl<A: BlockingActor> BlockingCtx<A> {
     }
 
     pub(crate) fn check_early_control_before_start(&self) -> Option<ExitReason> {
+        let mut saw_unreachable = false;
+        let mut found_quit: Option<ExitReason> = None;
         while let Some(sig) = self.anchor.mailbox().pop_control() {
             match sig {
                 ControlSignal::Kill => {
@@ -911,19 +911,33 @@ impl<A: BlockingActor> BlockingCtx<A> {
                         return Some(ExitReason::Kill);
                     }
                 }
-                ControlSignal::Unreachable => {
-                    if self.anchor.mailbox().has_envelopes() {
-                        self.ctrl.borrow_mut().unreachable_pending = true;
-                        self.has_shutdown_or_unreachable.set(true);
-                    } else {
-                        self.record_stop_reason(ExitReason::Unreachable);
-                        return Some(ExitReason::Unreachable);
+                ControlSignal::Quit(reason) => {
+                    if found_quit.is_none() {
+                        found_quit = Some(reason);
                     }
+                }
+                ControlSignal::Unreachable => {
+                    // Keep scanning the control queue so a trailing `Kill` or
+                    // `LinkedExit(Kill)` still takes precedence (`BLK-B1`).
+                    saw_unreachable = true;
                 }
                 other => {
                     self.ctrl.borrow_mut().deferred_controls.push_back(other);
                     self.has_deferred_controls.set(true);
                 }
+            }
+        }
+        if let Some(reason) = found_quit {
+            self.record_stop_reason(reason.clone());
+            return Some(reason);
+        }
+        if saw_unreachable {
+            if self.anchor.mailbox().has_envelopes() {
+                self.ctrl.borrow_mut().unreachable_pending = true;
+                self.has_shutdown_or_unreachable.set(true);
+            } else {
+                self.record_stop_reason(ExitReason::Unreachable);
+                return Some(ExitReason::Unreachable);
             }
         }
         None
@@ -1268,6 +1282,34 @@ mod tests {
         );
         drop(ctx1);
         drop(strong1);
+
+        // 1b. `[Unreachable, Kill]` before/after `on_start` MUST scan past
+        //     `Unreachable` and still report `ExitReason::Kill`.
+        let addr1b = sys.allocate_actor_addr();
+        let (strong1b, anchor1b) =
+            HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                addr1b,
+                None,
+                crate::config::MailboxPolicy::StrictFifo,
+                WakeSlot::new_blocking(),
+                (),
+                &sys,
+            );
+        let weak1b = strong1b.weak_header();
+        let ctx1b = BlockingCtx::<DummyBlocking>::new(
+            addr1b,
+            anchor1b,
+            weak1b.clone(),
+            sys.internal_view(),
+        );
+        weak1b.push_control(ControlSignal::Unreachable);
+        weak1b.push_control(ControlSignal::Kill);
+        assert_eq!(
+            ctx1b.check_early_control_before_start(),
+            Some(ExitReason::Kill)
+        );
+        drop(ctx1b);
+        drop(strong1b);
 
         // 2. `WL-B3`: `wait_for_any_response` must call `accept_linked_exit` when
         //    ignoring `Normal` `LinkedExit` under `trap_exit = false` so

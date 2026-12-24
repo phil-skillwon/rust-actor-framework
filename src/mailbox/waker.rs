@@ -200,28 +200,8 @@ impl BlockingParker {
             }
             let now = Instant::now();
             if now >= deadline {
-                if self
-                    .state
-                    .compare_exchange(
-                        PARKER_PARKED,
-                        PARKER_EMPTY,
-                        parker_sync::Ordering::SeqCst,
-                        parker_sync::Ordering::Acquire,
-                    )
-                    .is_err()
-                    && self
-                        .state
-                        .compare_exchange(
-                            PARKER_NOTIFIED,
-                            PARKER_EMPTY,
-                            parker_sync::Ordering::SeqCst,
-                            parker_sync::Ordering::Acquire,
-                        )
-                        .is_ok()
-                {
-                    return true;
-                }
-                return false;
+                return self.state.swap(PARKER_EMPTY, parker_sync::Ordering::SeqCst)
+                    == PARKER_NOTIFIED;
             }
             match self.state.compare_exchange(
                 PARKER_EMPTY,
@@ -252,28 +232,8 @@ impl BlockingParker {
                 return true;
             }
             if timeout_res.timed_out() {
-                if self
-                    .state
-                    .compare_exchange(
-                        PARKER_PARKED,
-                        PARKER_EMPTY,
-                        parker_sync::Ordering::SeqCst,
-                        parker_sync::Ordering::Acquire,
-                    )
-                    .is_err()
-                    && self
-                        .state
-                        .compare_exchange(
-                            PARKER_NOTIFIED,
-                            PARKER_EMPTY,
-                            parker_sync::Ordering::SeqCst,
-                            parker_sync::Ordering::Acquire,
-                        )
-                        .is_ok()
-                {
-                    return true;
-                }
-                return false;
+                return self.state.swap(PARKER_EMPTY, parker_sync::Ordering::SeqCst)
+                    == PARKER_NOTIFIED;
             }
         }
     }
@@ -396,5 +356,35 @@ impl WakeSlot {
             Self::Blocking(parker) => parker.wait_until(deadline),
             Self::Async(_) => unreachable!("wait_blocking_until() called on async WakeSlot"),
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_parker_wake_clear_permit_and_timeout_miri_safe() {
+        let parker = Arc::new(BlockingParker::new());
+
+        // Pre-notified permit is consumed lock-free by both `wait` and `wait_until`.
+        parker.wake();
+        parker.wait();
+        parker.wake();
+        assert!(parker.wait_until(Instant::now()));
+
+        // `clear_permit` drops a stale permit without disturbing subsequent wakes.
+        parker.wake();
+        parker.clear_permit();
+        assert!(!parker.wait_until(Instant::now()));
+        assert!(!parker.wait_timeout(Duration::from_millis(1)));
+
+        // Cross-thread wake unblocks a parked waiter cleanly.
+        let p_waker = Arc::clone(&parker);
+        let jh = std::thread::spawn(move || {
+            p_waker.wake();
+        });
+        parker.wait();
+        jh.join().unwrap();
     }
 }

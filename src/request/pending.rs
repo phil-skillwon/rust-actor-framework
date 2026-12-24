@@ -1280,4 +1280,67 @@ mod tests {
         sys_quota.release(QuotaClass::User);
         assert_eq!(sys_quota.active_total(), 0);
     }
+
+    #[test]
+    fn blk_p3_take_matching_ready_slot_rotates_in_place_and_preserves_unmatched_ids_miri_safe() {
+        let sys_quota = Arc::new(SystemPendingQuota::new(64));
+        let mut table = PendingTable::new(32, Arc::clone(&sys_quota));
+        table.enable_ready_queue();
+
+        // Complete 4 background slots so they sit at the front of `ready_ids`.
+        let mut bg = Vec::new();
+        for i in 0..4u32 {
+            let id = table.allocate(QuotaClass::User, None, None).unwrap();
+            let _ = table.complete(id, None, Ok(Box::new(i)));
+            bg.push(id);
+        }
+        // Allocate 3 fan-out slots and complete only the 2nd and 3rd.
+        let f0 = table.allocate(QuotaClass::User, None, None).unwrap();
+        let f1 = table.allocate(QuotaClass::User, None, None).unwrap();
+        let f2 = table.allocate(QuotaClass::User, None, None).unwrap();
+        let _ = table.complete(f1, None, Ok(Box::new(101u32)));
+        let _ = table.complete(f2, None, Ok(Box::new(102u32)));
+
+        // Non-matching subset returns None while preserving all 6 ready IDs.
+        assert!(table.take_matching_ready_slot(&[f0]).is_none());
+
+        // Matching subset harvests `f1` then `f2` via in-place rotation.
+        let (idx1, out1) = table.take_matching_ready_slot(&[f0, f1, f2]).unwrap();
+        assert_eq!(idx1, 1);
+        match out1 {
+            PollSlotOutcome::Ready { outcome, .. } => {
+                assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), 101);
+            }
+            _ => panic!("expected Ready(101)"),
+        }
+        let (idx2, out2) = table.take_matching_ready_slot(&[f0, f2]).unwrap();
+        assert_eq!(idx2, 1);
+        match out2 {
+            PollSlotOutcome::Ready { outcome, .. } => {
+                assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), 102);
+            }
+            _ => panic!("expected Ready(102)"),
+        }
+
+        // Complete `f0` and harvest via `try_take_ready_slot`.
+        let _ = table.complete(f0, None, Ok(Box::new(100u32)));
+        match table.try_take_ready_slot(f0).unwrap() {
+            PollSlotOutcome::Ready { outcome, .. } => {
+                assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), 100);
+            }
+            _ => panic!("expected Ready(100)"),
+        }
+
+        // Every background ready slot MUST still be intact!
+        for (i, id) in bg.into_iter().enumerate() {
+            match table.try_take_ready_slot(id).unwrap() {
+                PollSlotOutcome::Ready { outcome, .. } => {
+                    assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), i as u32);
+                }
+                _ => panic!("expected preserved background Ready({i})"),
+            }
+        }
+        assert_eq!(table.stored_len(), 0);
+        assert_eq!(sys_quota.active_total(), 0);
+    }
 }

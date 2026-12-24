@@ -1205,6 +1205,99 @@ fn s36_blocking_ctx_receive_timeout_advances_deterministically_with_mock_clock()
     assert_eq!(mock_clock.pending_timers(), 0);
 }
 
+#[cfg(feature = "test-util")]
+#[test]
+fn paused_test_system_shutdown_waits_for_os_thread_blocking_actor_and_enforces_real_timeout() {
+    use std::sync::mpsc;
+
+    struct SlowExitBlocking {
+        exit_delay: Duration,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl BlockingActor for SlowExitBlocking {
+        type Protocol = BlockingProto;
+
+        fn run(&mut self, ctx: &mut BlockingCtx<Self>) {
+            loop {
+                match ctx.receive() {
+                    BlockingEvent::Stop(_) => break,
+                    BlockingEvent::Message(_)
+                    | BlockingEvent::WatchedDown(_)
+                    | BlockingEvent::LinkedDown(_)
+                    | BlockingEvent::NodeDown(_) => {}
+                }
+            }
+        }
+
+        fn on_exit(&mut self, _ctx: &mut BlockingCtx<Self>, _reason: ExitReason) {
+            std::thread::sleep(self.exit_delay);
+            self.exited.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // 1. A BlockingActor taking 30ms of real wall-clock time in `on_exit` on a
+    //    `start_paused(true)` `TestSystem` must NOT prematurely hit `ShutdownError::Timeout`
+    //    due to Tokio paused-time auto-advancing `shutdown_timeout` in microseconds.
+    let ts1 = raf::test_util::TestSystem::new();
+    let exited = Arc::new(AtomicBool::new(false));
+    let _worker = ts1
+        .block_on(ts1.system().spawn_blocking_ready(
+            SlowExitBlocking {
+                exit_delay: Duration::from_millis(30),
+                exited: Arc::clone(&exited),
+            },
+            BlockingOptions::default(),
+        ))
+        .unwrap();
+    ts1.shutdown()
+        .expect("paused TestSystem shutdown must wait real wall-clock time for BlockingActor");
+    assert!(exited.load(Ordering::SeqCst));
+
+    // 2. A genuinely wedged BlockingActor on `TestSystem` still obeys `shutdown_timeout`
+    //    in real wall-clock time and returns `ShutdownError::Timeout`.
+    struct WedgedBlocking {
+        release: mpsc::Receiver<()>,
+    }
+
+    impl BlockingActor for WedgedBlocking {
+        type Protocol = BlockingProto;
+
+        fn run(&mut self, _ctx: &mut BlockingCtx<Self>) {
+            let _ = self.release.recv();
+        }
+    }
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let ts2 = raf::test_util::TestSystem::with_config(ActorSystemConfig {
+        shutdown_timeout: Duration::from_millis(60),
+        ..Default::default()
+    })
+    .unwrap();
+    let wedged = ts2
+        .block_on(ts2.system().spawn_blocking_ready(
+            WedgedBlocking {
+                release: release_rx,
+            },
+            BlockingOptions::default(),
+        ))
+        .unwrap();
+    let wedged_addr = wedged.addr();
+    let t0 = Instant::now();
+    let err = ts2
+        .shutdown()
+        .expect_err("wedged BlockingActor must time out on TestSystem shutdown");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(50),
+        "paused TestSystem shutdown must honor real shutdown_timeout before timing out wedged BlockingActor"
+    );
+    assert!(matches!(
+        err,
+        raf::ShutdownError::Timeout { ref remaining_actors } if remaining_actors.contains(&wedged_addr)
+    ));
+    let _ = release_tx.send(());
+}
+
 // ── S43: BlockingFanOutRequest for BlockingCtx & ScopedActor ─────────────────
 
 #[test]

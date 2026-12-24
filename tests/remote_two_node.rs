@@ -1084,14 +1084,22 @@ fn two_process_symmetric_remote_link_unlink_and_cross_node_kill() {
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // Execute cross-node idempotent `KillActor`!
+        // Monitor `linked_obs` so we synchronize on Step 4 (`notify_terminated`),
+        // which happens strictly AFTER Step 3 (`on_exit` pushing `l_reasons`),
+        // avoiding a race with Step 1 (`mark_closed` clearing `upgrade()`).
         let linked_weak = linked_obs.downgrade();
+        let linked_mon = ac.monitor(&linked_obs);
         calc.kill();
         calc.kill(); // idempotent repeat
 
+        let linked_down = tokio::time::timeout(Duration::from_secs(3), ac.wait_down(linked_mon))
+            .await
+            .expect("linked_obs must terminate via remote LinkExited")
+            .unwrap();
+        assert_eq!(linked_down.reason, ExitReason::Kill);
+
         let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
-        while (linked_weak.upgrade().is_some() || u_downs.lock().unwrap().is_empty())
-            && tokio::time::Instant::now() < dl2
-        {
+        while u_downs.lock().unwrap().is_empty() && tokio::time::Instant::now() < dl2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
@@ -1135,15 +1143,18 @@ fn two_process_symmetric_remote_link_unlink_and_cross_node_kill() {
             .await
             .unwrap();
         let kill_linked_weak = kill_linked.downgrade();
+        let kill_linked_mon = ac.monitor(&kill_linked);
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         srv2.child.kill().unwrap();
         let _ = srv2.child.wait();
 
-        let dl3 = tokio::time::Instant::now() + Duration::from_secs(3);
-        while kill_linked_weak.upgrade().is_some() && tokio::time::Instant::now() < dl3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Synchronize on Step 4 (`Down`), which happens strictly AFTER Step 3 (`on_exit`).
+        let kill_down = tokio::time::timeout(Duration::from_secs(3), ac.wait_down(kill_linked_mon))
+            .await
+            .expect("kill_linked must terminate with RemoteLinkUnreachable after SIGKILL")
+            .unwrap();
+        assert_eq!(kill_down.reason, ExitReason::RemoteLinkUnreachable);
         assert!(kill_linked_weak.upgrade().is_none());
         assert_eq!(
             *k_reasons.lock().unwrap(),

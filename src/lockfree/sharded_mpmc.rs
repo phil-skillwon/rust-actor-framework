@@ -438,6 +438,7 @@ impl<T> MpmcSubQueue<T> {
         &self,
         parent: &ShardedMpmc<T>,
         iter: I,
+        on_commit: impl FnOnce(usize),
     ) -> usize {
         if self
             .push_state
@@ -447,18 +448,24 @@ impl<T> MpmcSubQueue<T> {
             return 0;
         }
 
-        struct BulkCommitGuard<'a> {
+        struct BulkCommitGuard<'a, F: FnOnce(usize)> {
             tail_idx: &'a AtomicUsize,
             push_state: &'a AtomicU8,
             cur_tail: usize,
             count: usize,
+            on_commit: Option<F>,
         }
-        impl Drop for BulkCommitGuard<'_> {
+        impl<F: FnOnce(usize)> Drop for BulkCommitGuard<'_, F> {
             fn drop(&mut self) {
                 if self.count > 0 {
                     self.tail_idx.store(self.cur_tail, Ordering::Release);
                 }
                 self.push_state.store(SUB_IDLE, Ordering::Release);
+                if self.count > 0
+                    && let Some(cb) = self.on_commit.take()
+                {
+                    cb(self.count);
+                }
             }
         }
 
@@ -467,6 +474,7 @@ impl<T> MpmcSubQueue<T> {
             push_state: &self.push_state,
             cur_tail: self.tail_idx.load(Ordering::Relaxed),
             count: 0,
+            on_commit: Some(on_commit),
         };
         // SAFETY: Caller guarantees exclusive producer access to this sub-queue.
         unsafe {
@@ -789,11 +797,24 @@ impl<'q, T> MpmcProducerToken<'q, T> {
     /// Bulk-enqueues all items from `iter` into this token's sub-queue with a
     /// single release fence.
     pub fn push_bulk<I: IntoIterator<Item = T>>(&mut self, iter: I) -> usize {
+        self.push_bulk_with_on_commit(iter, |_| {})
+    }
+
+    /// Bulk-enqueues all items from `iter`, invoking `on_commit(committed_count)`
+    /// immediately after publishing `tail_idx` — including during iterator panic
+    /// unwinding so wrappers such as [`crate::lockfree::BlockingQueue`] never
+    /// lose semaphore permits for already-committed items (`LF-B7`).
+    #[inline]
+    pub(crate) fn push_bulk_with_on_commit<I: IntoIterator<Item = T>>(
+        &mut self,
+        iter: I,
+        on_commit: impl FnOnce(usize),
+    ) -> usize {
         if self.queue.closed.load(Ordering::Acquire) {
             return 0;
         }
         // SAFETY: `&mut self` guarantees exclusive producer access to `self.sub`.
-        unsafe { (*self.sub).try_enqueue_bulk(self.queue, iter) }
+        unsafe { (*self.sub).try_enqueue_bulk(self.queue, iter, on_commit) }
     }
 }
 
@@ -1112,6 +1133,18 @@ impl<T> ShardedMpmc<T> {
     /// Bulk-enqueues all items from `iter` using the calling thread's implicit
     /// sub-queue with a single release fence.
     pub fn push_bulk<I: IntoIterator<Item = T>>(&self, iter: I) -> usize {
+        self.push_bulk_with_on_commit(iter, |_| {})
+    }
+
+    /// Bulk-enqueues all items from `iter` via the calling thread's implicit
+    /// sub-queue, invoking `on_commit(committed_count)` after publishing
+    /// `tail_idx` even if `iter` panics mid-batch (`LF-B7`).
+    #[inline]
+    pub(crate) fn push_bulk_with_on_commit<I: IntoIterator<Item = T>>(
+        &self,
+        iter: I,
+        on_commit: impl FnOnce(usize),
+    ) -> usize {
         if self.closed.load(Ordering::Acquire) {
             return 0;
         }
@@ -1136,7 +1169,7 @@ impl<T> ShardedMpmc<T> {
             release: release_after,
         };
         // SAFETY: `sub` is uniquely owned on the producer side by this thread/guard.
-        unsafe { (*sub).try_enqueue_bulk(self, iter) }
+        unsafe { (*sub).try_enqueue_bulk(self, iter, on_commit) }
     }
 
     /// Attempts to dequeue one item from any producer sub-queue using a

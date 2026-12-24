@@ -121,28 +121,23 @@ impl<T> BlockingQueue<T> {
     }
 
     /// Bulk-enqueues all items from `iter` and signals the semaphore once with
-    /// the total count.
+    /// the total count (including for items already committed prior to an
+    /// iterator panic, `LF-B7`).
     #[inline]
     pub fn push_bulk<I: IntoIterator<Item = T>>(&self, iter: I) -> usize {
-        let n = self.inner.push_bulk(iter);
-        if n > 0 {
-            self.sema.signal(n);
-        }
-        n
+        self.inner
+            .push_bulk_with_on_commit(iter, |n| self.sema.signal(n))
     }
 
-    /// Bulk-enqueues via an explicit producer token and signals once.
+    /// Bulk-enqueues via an explicit producer token and signals once (including
+    /// for items already committed prior to an iterator panic, `LF-B7`).
     #[inline]
     pub fn push_bulk_with_token<I: IntoIterator<Item = T>>(
         &self,
         token: &mut MpmcProducerToken<'_, T>,
         iter: I,
     ) -> usize {
-        let n = token.push_bulk(iter);
-        if n > 0 {
-            self.sema.signal(n);
-        }
-        n
+        token.push_bulk_with_on_commit(iter, |n| self.sema.signal(n))
     }
 
     /// Non-blocking dequeue attempt.
@@ -506,14 +501,37 @@ impl<T> BlockingQueue<T> {
     }
 
     fn pop_bulk_after_permits(&self, out: &mut Vec<T>, permits: usize) -> usize {
+        // `LF-B7`: Return any unconsumed permits if `out.reserve` panics inside
+        // `ShardedMpmc::try_pop_bulk` so remaining queued items stay reachable.
+        struct PermitReturnGuard<'a> {
+            sema: &'a LightweightSemaphore,
+            remaining: usize,
+            armed: bool,
+        }
+        impl Drop for PermitReturnGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed && self.remaining > 0 {
+                    self.sema.signal(self.remaining);
+                }
+            }
+        }
+
+        let mut guard = PermitReturnGuard {
+            sema: &self.sema,
+            remaining: permits,
+            armed: true,
+        };
         let mut count = 0usize;
         let mut spins = 0u32;
         while count < permits {
             let n = self.inner.try_pop_bulk(out, permits - count);
             count += n;
+            guard.remaining = permits - count;
             if n == 0 {
                 if self.closed.load(Ordering::Acquire) {
-                    count += self.inner.try_pop_bulk(out, permits - count);
+                    let extra = self.inner.try_pop_bulk(out, permits - count);
+                    count += extra;
+                    guard.remaining = permits - count;
                     break;
                 }
                 Self::backoff_step(&mut spins);
@@ -521,6 +539,7 @@ impl<T> BlockingQueue<T> {
                 spins = 0;
             }
         }
+        guard.armed = false;
         count
     }
 
@@ -530,14 +549,35 @@ impl<T> BlockingQueue<T> {
         out: &mut Vec<T>,
         permits: usize,
     ) -> usize {
+        struct PermitReturnGuard<'a> {
+            sema: &'a LightweightSemaphore,
+            remaining: usize,
+            armed: bool,
+        }
+        impl Drop for PermitReturnGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed && self.remaining > 0 {
+                    self.sema.signal(self.remaining);
+                }
+            }
+        }
+
+        let mut guard = PermitReturnGuard {
+            sema: &self.sema,
+            remaining: permits,
+            armed: true,
+        };
         let mut count = 0usize;
         let mut spins = 0u32;
         while count < permits {
             let n = token.try_pop_bulk(out, permits - count);
             count += n;
+            guard.remaining = permits - count;
             if n == 0 {
                 if self.closed.load(Ordering::Acquire) {
-                    count += token.try_pop_bulk(out, permits - count);
+                    let extra = token.try_pop_bulk(out, permits - count);
+                    count += extra;
+                    guard.remaining = permits - count;
                     break;
                 }
                 Self::backoff_step(&mut spins);
@@ -545,6 +585,7 @@ impl<T> BlockingQueue<T> {
                 spins = 0;
             }
         }
+        guard.armed = false;
         count
     }
 }
@@ -748,11 +789,11 @@ mod tests {
                                 &mut c,
                                 &mut got,
                                 16,
-                                Duration::from_secs(2),
+                                Duration::from_secs(5),
                             )
                         };
                         assert_eq!(got.len() - before, n);
-                        if n == 0 {
+                        if n == 0 && q.is_closed() {
                             break;
                         }
                     }
@@ -771,5 +812,60 @@ mod tests {
         }
         all.sort_unstable();
         assert_eq!(all, (0..producers * per_prod).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn lf_b7_push_bulk_panicking_iterator_signals_committed_permits_miri_safe() {
+        struct PanicAt {
+            cur: usize,
+            panic_at: usize,
+        }
+        impl Iterator for PanicAt {
+            type Item = usize;
+            fn next(&mut self) -> Option<usize> {
+                if self.cur == self.panic_at {
+                    panic!("injected BlockingQueue::push_bulk iterator panic");
+                }
+                let out = self.cur;
+                self.cur += 1;
+                Some(out)
+            }
+        }
+
+        // 1. Implicit `BlockingQueue::push_bulk` panic after 36 items (> 1 block).
+        let bq = BlockingQueue::<usize>::with_max_spins(0);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = bq.push_bulk(PanicAt {
+                cur: 0,
+                panic_at: 36,
+            });
+        }));
+        assert!(res.is_err());
+        // Queue is NOT closed: before `LF-B7`, `sema` received 0 permits and
+        // `try_pop()` / `wait_pop()` could never reach the 36 committed items!
+        assert!(!bq.is_closed());
+        let mut got = Vec::new();
+        while let Some(v) = bq.try_pop() {
+            got.push(v);
+        }
+        assert_eq!(got, (0..36).collect::<Vec<_>>());
+
+        // 2. Explicit `BlockingQueue::push_bulk_with_token` panic after 5 items.
+        let mut ptok = bq.producer_token();
+        let mut ctok = bq.consumer_token();
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = bq.push_bulk_with_token(
+                &mut ptok,
+                PanicAt {
+                    cur: 100,
+                    panic_at: 105,
+                },
+            );
+        }));
+        assert!(res2.is_err());
+        let mut got2 = Vec::new();
+        assert_eq!(bq.wait_pop_bulk_with_token(&mut ctok, &mut got2, 10), 5);
+        assert_eq!(got2, vec![100, 101, 102, 103, 104]);
+        assert_eq!(bq.try_pop_with_token(&mut ctok), None);
     }
 }

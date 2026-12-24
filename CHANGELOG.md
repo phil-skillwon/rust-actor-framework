@@ -26,6 +26,7 @@ Versions `0.1.0` and `0.2.0` were internal milestones. Version `0.3.0` was the f
 - **Unstashed normal ordering (`ACT-B6`)**: fixed `Context::pop_unstashed_normal_with_slot` to drain in the documented order `stashed_normal -> prefetched_normal -> stream_batches`.
 - **`Recipient::send_async` / `send_timeout` metric accuracy (`ACT-B7`)**: routed `local_one_way_start_async` through `push_envelope_no_metric` and `send_envelope_async_after_full`, eliminating false `raf.actor.mailbox_full_rejections_total` counts on backpressured successes, double increments on timeouts, and redundant synchronous push retries.
 - **`Stash::push_request` priority preservation**: preserved the original `RawReplyRoute` priority (e.g., `Priority::High`) when stashing a deferred request from a handler running at a different priority.
+- **Paused-time `TestSystem` shutdown with `BlockingActor` OS threads**: updated `ActorSystem::shutdown`'s drain/kill waiters (`wait_notify_until` in `src/runtime/system.rs`) to detect Tokio `start_paused(true)` auto-advance via real wall-clock `Instant::now() < deadline` whenever dedicated OS-thread `BlockingActor`s are still shutting down, preventing premature `ShutdownError::Timeout` on loaded runners while still honoring real `shutdown_timeout` for wedged blocking actors; also made `tests/remote_two_node.rs` synchronize on Step 4 `wait_down` rather than Step 1 `WeakActorRef::upgrade()`.
 
 ## [0.3.2] - 2026-12-21
 

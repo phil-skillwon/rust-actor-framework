@@ -2300,12 +2300,15 @@ impl ActorSystem {
         }
     }
 
-    async fn wait_user_actors_empty_until(&self, deadline: Option<Instant>) {
+    async fn wait_notify_until<F>(&self, notify: &Notify, deadline: Option<Instant>, mut is_done: F)
+    where
+        F: FnMut(&Self) -> bool,
+    {
         loop {
-            let notified = self.inner.user_actors_empty_notify.notified();
+            let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.active_user_actor_count() == 0 {
+            if is_done(self) {
                 return;
             }
             match deadline {
@@ -2315,10 +2318,31 @@ impl ActorSystem {
                         return;
                     }
                     let remaining = dl.saturating_duration_since(now);
-                    tokio::select! {
+                    let timed_out = tokio::select! {
                         biased;
-                        _ = notified => {}
-                        _ = tokio::time::sleep(remaining) => return,
+                        _ = notified => false,
+                        _ = tokio::time::sleep(remaining) => true,
+                    };
+                    if timed_out {
+                        // On a `start_paused(true)` Tokio runtime (such as
+                        // `TestSystem`), `tokio::time::sleep(remaining)`
+                        // auto-advances instantaneously whenever no Tokio task
+                        // is runnable — even while a dedicated OS-thread
+                        // `BlockingActor` is actively waking from its condvar
+                        // to execute `on_exit` and unregister. Detect paused
+                        // auto-advance via real wall-clock `Instant::now() < dl`
+                        // and grant live `BlockingActor` OS threads real
+                        // wall-clock slices up to `dl` while still pumping
+                        // Tokio tasks.
+                        if Instant::now() < dl
+                            && self.inner.snapshot_blocking_count.load(Ordering::Acquire) > 0
+                        {
+                            let left = dl.saturating_duration_since(Instant::now());
+                            std::thread::sleep(left.min(Duration::from_millis(1)));
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        return;
                     }
                 }
                 None => {
@@ -2326,62 +2350,27 @@ impl ActorSystem {
                 }
             }
         }
+    }
+
+    async fn wait_user_actors_empty_until(&self, deadline: Option<Instant>) {
+        self.wait_notify_until(&self.inner.user_actors_empty_notify, deadline, |s| {
+            s.active_user_actor_count() == 0
+        })
+        .await;
     }
 
     async fn wait_hidden_actors_empty_until(&self, deadline: Option<Instant>) {
-        loop {
-            let notified = self.inner.hidden_actors_empty_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.active_hidden_actor_count() == 0 {
-                return;
-            }
-            match deadline {
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return;
-                    }
-                    let remaining = dl.saturating_duration_since(now);
-                    tokio::select! {
-                        biased;
-                        _ = notified => {}
-                        _ = tokio::time::sleep(remaining) => return,
-                    }
-                }
-                None => {
-                    notified.await;
-                }
-            }
-        }
+        self.wait_notify_until(&self.inner.hidden_actors_empty_notify, deadline, |s| {
+            s.active_hidden_actor_count() == 0
+        })
+        .await;
     }
 
     async fn wait_actors_empty_until(&self, deadline: Option<Instant>) {
-        loop {
-            let notified = self.inner.actors_empty_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.active_actor_count() == 0 {
-                return;
-            }
-            match deadline {
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return;
-                    }
-                    let remaining = dl.saturating_duration_since(now);
-                    tokio::select! {
-                        biased;
-                        _ = notified => {}
-                        _ = tokio::time::sleep(remaining) => return,
-                    }
-                }
-                None => {
-                    notified.await;
-                }
-            }
-        }
+        self.wait_notify_until(&self.inner.actors_empty_notify, deadline, |s| {
+            s.active_actor_count() == 0
+        })
+        .await;
     }
 
     fn check_remaining_actors(&self) -> Result<(), ShutdownError> {

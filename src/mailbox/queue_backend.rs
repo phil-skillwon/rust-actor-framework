@@ -836,20 +836,109 @@ impl<T> BoundedRingLane<T> {
 /// `OnceLock<Box<ConcurrentQueue<T>>>` without dropping any item.
 const BOUNDED_RING_HIGH_MAX_CAPACITY: usize = 256;
 
+/// Lazily initialized unbounded strict-FIFO queue (`MB-P1`) backed by
+/// `OnceLock<Box<ConcurrentQueue<T>>>` + `Mutex<()>` init/close serialization.
+///
+/// Shrinking unused cold lanes (`UnboundedStrict::high`, `responses_high`,
+/// `responses_normal`) from ~512 B inline `ConcurrentQueue` down to ~32 B cuts
+/// per-actor `ActorMailbox` footprint by >1.5 KiB while keeping the hot
+/// push/pop/is_empty paths 100% lock-free and race-free against `close()`.
+pub(crate) struct LazyUnboundedQueue<T> {
+    queue: OnceLock<Box<ConcurrentQueue<T>>>,
+    init_mu: Mutex<()>,
+    closed: AtomicBool,
+}
+
+impl<T> LazyUnboundedQueue<T> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            queue: OnceLock::new(),
+            init_mu: Mutex::new(()),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&self, value: T) -> Result<(), T> {
+        if let Some(q) = self.queue.get() {
+            return q.push(value).map_err(|e| e.into_inner());
+        }
+        self.push_cold(value)
+    }
+
+    #[cold]
+    fn push_cold(&self, value: T) -> Result<(), T> {
+        let q = {
+            let _guard = self
+                .init_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return Err(value);
+            }
+            self.queue
+                .get_or_init(|| Box::new(ConcurrentQueue::unbounded()))
+        };
+        q.push(value).map_err(|e| e.into_inner())
+    }
+
+    #[inline]
+    pub(crate) fn pop(&self) -> Option<T> {
+        self.queue.get()?.pop().ok()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.get().is_none_or(|q| q.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.get().map_or(0, |q| q.len())
+    }
+
+    #[inline]
+    pub(crate) fn close(&self) {
+        let _guard = self
+            .init_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(q) = self.queue.get() {
+            q.close();
+        }
+    }
+
+    pub(crate) fn close_and_drain_with(&self, mut on_item: impl FnMut(T)) -> usize {
+        self.close();
+        let mut count = 0;
+        if let Some(q) = self.queue.get() {
+            while let Ok(v) = q.pop() {
+                on_item(v);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.queue.get().is_some()
+    }
+}
+
 /// Static dispatch storage pair for `High` + `Normal` queues.
 ///
-/// `UnboundedStrict` is intentionally stored inline (not boxed) because it is
-/// the common default variant and lives inside the single merged heap
-/// allocation of `ActorControlBlock<P, A>`.
-///
-/// In `BoundedRing`, the `High` lane is lazily initialized via `OnceLock` on
-/// the first `Priority::High` send (using `high_cap = cap.clamp(16, 256)`),
-/// cutting idle bounded-actor memory in half and eliminating cold TLB/L3 page
-/// pressure for the common `Priority::Normal`-only workload.
+/// `UnboundedStrict` keeps `normal` inline (single merged heap allocation inside
+/// `ActorControlBlock<P, A>`) while lazily initializing its rarely used `high`
+/// lane via [`LazyUnboundedQueue`] (`MB-P1`, matching `BoundedRing`'s lazy
+/// `high` lane and cutting `PriorityQueueBackend` inline size nearly in half).
 #[allow(clippy::large_enum_variant)]
 enum QueuePair<T> {
     UnboundedStrict {
-        high: ConcurrentQueue<T>,
+        high: LazyUnboundedQueue<T>,
         normal: ConcurrentQueue<T>,
     },
     BoundedRing {
@@ -878,7 +967,7 @@ impl<T> QueuePair<T> {
     #[inline]
     fn push_high(&self, value: T) -> Result<(), T> {
         match self {
-            Self::UnboundedStrict { high, .. } => high.push(value).map_err(|e| e.into_inner()),
+            Self::UnboundedStrict { high, .. } => high.push(value),
             Self::BoundedRing {
                 high,
                 high_init_mu,
@@ -922,7 +1011,7 @@ impl<T> QueuePair<T> {
     #[inline]
     unsafe fn pop_high_single_consumer(&self) -> Option<T> {
         match self {
-            Self::UnboundedStrict { high, .. } => high.pop().ok(),
+            Self::UnboundedStrict { high, .. } => high.pop(),
             Self::BoundedRing { high, .. } => {
                 // SAFETY: Caller upholds single-consumer exclusion on `PriorityQueueBackend`.
                 high.get().and_then(|h| unsafe { h.pop_single_consumer() })
@@ -1088,13 +1177,8 @@ impl<T> QueuePair<T> {
     ) -> (usize, usize) {
         match self {
             Self::UnboundedStrict { high, normal } => {
-                high.close();
                 normal.close();
-                let mut hi = 0;
-                while let Ok(v) = high.pop() {
-                    on_item(v, true);
-                    hi += 1;
-                }
+                let hi = high.close_and_drain_with(|v| on_item(v, true));
                 let mut norm = 0;
                 while let Ok(v) = normal.pop() {
                     on_item(v, false);
@@ -1301,7 +1385,7 @@ impl<T> PriorityQueueBackend<T> {
                     }
                 }
                 _ => QueuePair::UnboundedStrict {
-                    high: ConcurrentQueue::unbounded(),
+                    high: LazyUnboundedQueue::new(),
                     normal: ConcurrentQueue::unbounded(),
                 },
             },

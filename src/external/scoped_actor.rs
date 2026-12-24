@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
-use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use concurrent_queue::ConcurrentQueue;
@@ -821,42 +820,21 @@ impl BlockingMailEndpoint for ScopedActor {
         &self,
         message_ids: &[MessageId],
     ) -> crate::blocking::handle::BlockingAnyResponseOutcome {
-        let waker = Waker::noop();
-        let mut cx = TaskContext::from_waker(waker);
-
         loop {
             self.drain_inbox();
             if message_ids.len() == 1 {
-                if let Poll::Ready(res) = self.requester.poll_slot(message_ids[0], &mut cx) {
+                if let Some(res) = self.requester.try_take_ready_slot(message_ids[0]) {
                     return Ok((0, res));
                 }
-            } else {
-                let mut unmatched = Vec::new();
-                while let Some(ready_mid) = self.requester.take_next_ready_id() {
-                    if let Some(idx) = message_ids.iter().position(|&m| m == ready_mid) {
-                        self.requester
-                            .push_back_unmatched_ready_ids(std::mem::take(&mut unmatched));
-                        if let Poll::Ready(res) =
-                            self.requester.poll_popped_ready_slot(ready_mid, &mut cx)
-                        {
-                            return Ok((idx, res));
-                        }
-                        break;
-                    } else {
-                        unmatched.push(ready_mid);
-                    }
-                }
-                if !unmatched.is_empty() {
-                    self.requester
-                        .push_back_unmatched_ready_ids(std::mem::take(&mut unmatched));
-                }
+            } else if let Some(hit) = self.requester.take_matching_ready_slot(message_ids) {
+                return Ok(hit);
             }
             if self.system.is_fully_shutdown() {
                 // Re-drain once in case a final reply raced with Step 5, then
                 // cancel all remaining slots so Step 5 races can never hang.
                 self.drain_inbox();
                 for (idx, &mid) in message_ids.iter().enumerate() {
-                    if let Poll::Ready(res) = self.requester.poll_slot(mid, &mut cx) {
+                    if let Some(res) = self.requester.try_take_ready_slot(mid) {
                         return Ok((idx, res));
                     }
                 }

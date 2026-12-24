@@ -2034,18 +2034,45 @@ impl ActorSystem {
     }
 
     /// Moves a finishing `BlockingActor`'s `JoinHandle` into the reapable queue
-    /// right before its OS thread exits.
+    /// right before its OS thread exits, and opportunistically joins any
+    /// previously finished handles outside the lock (`BLK-B6`) so long-running
+    /// systems never retain `O(N)` exited thread handles after bursts.
     pub(crate) fn mark_blocking_thread_exiting(&self, addr: ActorAddr) {
-        let mut reg = self
-            .inner
+        let ready_to_join: Vec<JoinHandle<()>> = {
+            let mut reg = self
+                .inner
+                .blocking_threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut finished = Vec::new();
+            let mut i = 0;
+            while i < reg.reapable.len() {
+                if reg.reapable[i].is_finished() {
+                    finished.push(reg.reapable.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(handle) = reg.active.remove(&addr) {
+                reg.reapable.push(handle);
+            } else {
+                reg.exited_before_register.insert(addr);
+            }
+            finished
+        };
+        for h in ready_to_join {
+            let _ = h.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reapable_blocking_join_count(&self) -> usize {
+        self.inner
             .blocking_threads
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(handle) = reg.active.remove(&addr) {
-            reg.reapable.push(handle);
-        } else {
-            reg.exited_before_register.insert(addr);
-        }
+            .unwrap_or_else(|p| p.into_inner())
+            .reapable
+            .len()
     }
 
     /// Joins all finished/exiting `BlockingActor` OS threads during shutdown
@@ -3366,6 +3393,83 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::AlreadyRegistered
+        );
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blk_b6_mark_blocking_thread_exiting_reaps_previously_finished_handles() {
+        use crate::blocking::{BlockingActor, BlockingCtx};
+        use crate::config::BlockingOptions;
+        use crate::id::{CodecId, ProtocolId, ProtocolVersion};
+        use crate::protocol::{Payload, Protocol, stable_protocol_id};
+        use crate::request::promise::RawReplyRoute;
+
+        struct ReapProto;
+        impl Protocol for ReapProto {
+            const WIRE_NAME: &'static str = "raf.test.blk_b6.reap";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = ();
+            fn into_blocking_message(_: Payload<Self>, _: Option<RawReplyRoute>) {}
+        }
+
+        struct BurstBlocking(std::sync::mpsc::Receiver<()>);
+        impl BlockingActor for BurstBlocking {
+            type Protocol = ReapProto;
+            fn run(&mut self, _ctx: &mut BlockingCtx<Self>) {
+                let _ = self.0.recv();
+            }
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        // Spawn all 10 blocking actors FIRST so `register_blocking_join` runs
+        // before any thread exits; then release them sequentially and verify
+        // `mark_blocking_thread_exiting` itself reaps finished handles without
+        // needing any further `spawn_blocking` call or `shutdown()`.
+        let mut gates = Vec::new();
+        let mut addrs = Vec::new();
+        for _ in 0..10 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let r = sys
+                .spawn_blocking_ready(BurstBlocking(rx), BlockingOptions::default())
+                .await
+                .unwrap();
+            addrs.push(r.addr());
+            gates.push((tx, r));
+        }
+        assert_eq!(sys.reapable_blocking_join_count(), 0);
+
+        for (tx, r) in gates {
+            let addr = r.addr();
+            drop(r);
+            let _ = tx.send(());
+            sys.wait_actor_done(addr).await;
+            // Wait until the OS thread itself marks `is_finished()` before
+            // releasing the next exiting thread so `mark_blocking_thread_exiting`
+            // deterministically observes the previous handle as finished.
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl {
+                let all_prev_finished = {
+                    let reg = sys
+                        .inner
+                        .blocking_threads
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    reg.reapable.iter().all(JoinHandle::is_finished)
+                };
+                if all_prev_finished {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        let _ = addrs;
+        assert!(
+            sys.reapable_blocking_join_count() <= 1,
+            "BLK-B6: mark_blocking_thread_exiting must reap previously finished handles (got {})",
+            sys.reapable_blocking_join_count()
         );
         sys.shutdown().await.unwrap();
     }

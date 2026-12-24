@@ -394,6 +394,40 @@ impl RefCountCore {
         self.try_park_inner(true, has_any_work)
     }
 
+    /// Non-parking `Unreachable` / `AlreadyClosed` check used when a blocking
+    /// receive deadline has already expired (e.g. `receive_timeout(Duration::ZERO)`).
+    ///
+    /// Preserves Case 1 `Unreachable` detection when `strong_refs == 0`, while
+    /// avoiding clearing and re-setting `ACTIVE_BIT` (saving 2 atomic RMWs and
+    /// preventing spurious producer wakes) when external strong refs exist.
+    #[inline]
+    pub fn check_unreachable_or_closed_after_drain(
+        &self,
+        has_any_work: impl Fn() -> bool,
+    ) -> ParkDecision {
+        loop {
+            let cur = self.state_and_refs.load(sync_atomic::Ordering::Acquire);
+            if (cur & CLOSED_BIT) != 0 {
+                return ParkDecision::AlreadyClosed;
+            }
+            if (cur & !SYSTEM_SHUTDOWN_BIT) == ACTIVE_BIT {
+                if has_any_work() {
+                    return ParkDecision::Continue;
+                }
+                match self.state_and_refs.compare_exchange(
+                    cur,
+                    (cur & !ACTIVE_BIT) | CLOSED_BIT,
+                    sync_atomic::Ordering::SeqCst,
+                    sync_atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => return ParkDecision::Unreachable,
+                    Err(_) => continue,
+                }
+            }
+            return ParkDecision::Park;
+        }
+    }
+
     #[inline(always)]
     fn try_park_inner(
         &self,
@@ -3117,6 +3151,23 @@ impl<P: Protocol, A: Send + 'static> HostAnchor<P, A> {
             .0
             .refcount
             .try_park_or_unreachable_after_drain(|| mailbox.has_any_work());
+        if decision == ParkDecision::Unreachable {
+            mailbox.close_inbox();
+        }
+        decision
+    }
+
+    /// Non-parking `Unreachable` / `AlreadyClosed` check for already-expired
+    /// blocking receive timeouts (zero `ACTIVE_BIT` RMW when external refs exist).
+    #[inline]
+    pub(crate) fn check_unreachable_or_closed_after_drain(&self) -> ParkDecision {
+        let mailbox = self.mailbox();
+        let decision = self
+            .header()
+            .hot
+            .0
+            .refcount
+            .check_unreachable_or_closed_after_drain(|| mailbox.has_any_work());
         if decision == ParkDecision::Unreachable {
             mailbox.close_inbox();
         }

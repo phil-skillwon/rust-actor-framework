@@ -888,3 +888,127 @@ fn loom_b17_work_pulling_sideband_dekker_no_lost_wakeup() {
         );
     });
 }
+
+#[test]
+fn loom_blk_p1_blocking_parker_concurrent_wakes_and_wait_never_lose_wakeup() {
+    use raf::internal::BlockingParker;
+
+    // Exhaustive `BLK-P1` weak-memory proof for the 3-state lock-free
+    // `BlockingParker` (`EMPTY` / `NOTIFIED` / `PARKED`):
+    // Two concurrent producers publish independent flags and call `wake()`;
+    // the consumer waits across rounds until both flags are observed.
+    loom::model(|| {
+        let parker = Arc::new(BlockingParker::new());
+        let done1 = Arc::new(AtomicBool::new(false));
+        let done2 = Arc::new(AtomicBool::new(false));
+
+        let p1 = Arc::clone(&parker);
+        let d1 = Arc::clone(&done1);
+        let t1 = thread::spawn(move || {
+            d1.store(true, Ordering::Release);
+            p1.wake();
+        });
+
+        let p2 = Arc::clone(&parker);
+        let d2 = Arc::clone(&done2);
+        let t2 = thread::spawn(move || {
+            d2.store(true, Ordering::Release);
+            p2.wake();
+        });
+
+        while !(done1.load(Ordering::Acquire) && done2.load(Ordering::Acquire)) {
+            parker.wait();
+        }
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(done1.load(Ordering::Acquire));
+        assert!(done2.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn loom_blk_p1_blocking_parker_clear_permit_with_dekker_refcount_never_loses_wakeup() {
+    use raf::internal::{BlockingParker, DecStrongOutcome, ParkDecision, RefCountCore};
+
+    // Exhaustive `BLK-P1` Dekker proof matching `BlockingCtx::receive_inner`:
+    // Starts with a stale `NOTIFIED` permit (e.g. from a fast local RPC reply).
+    // Consumer clears the stale permit strictly BEFORE calling
+    // `RefCountCore::try_park_or_unreachable_after_drain()`, then parks on
+    // `BlockingParker::wait()`, while a concurrent producer pushes a message,
+    // calls `mark_active() -> parker.wake()`, and then drops the final external
+    // strong reference (`dec_strong()`).
+    //
+    // In EVERY possible weak-memory interleaving:
+    // - Consumer never deadlocks in `parker.wait()`;
+    // - Consumer observes the pushed item;
+    // - Consumer reaches `Unreachable` or `AlreadyClosed` after the ref drops.
+    loom::model(|| {
+        let rc = Arc::new(RefCountCore::new());
+        let parker = Arc::new(BlockingParker::new());
+        let item_ready = Arc::new(AtomicBool::new(false));
+        let item_consumed = Arc::new(AtomicBool::new(false));
+        let unreachable_pushed = Arc::new(AtomicBool::new(false));
+
+        // Seed a stale wake permit before the idle transition.
+        parker.wake();
+
+        let rc_p = Arc::clone(&rc);
+        let pk_p = Arc::clone(&parker);
+        let ir_p = Arc::clone(&item_ready);
+        let un_p = Arc::clone(&unreachable_pushed);
+
+        let producer = thread::spawn(move || {
+            ir_p.store(true, Ordering::Release);
+            if rc_p.mark_active() {
+                pk_p.wake();
+            }
+            if rc_p.dec_strong() == DecStrongOutcome::TriggeredUnreachableAndReleaseWeak {
+                un_p.store(true, Ordering::Release);
+                pk_p.wake();
+            }
+        });
+
+        let try_pop_item = || {
+            item_ready
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+
+        loop {
+            if try_pop_item() {
+                item_consumed.store(true, Ordering::Relaxed);
+                continue;
+            }
+            if unreachable_pushed.load(Ordering::Acquire) {
+                // Drain any item pushed strictly before `Unreachable` (send-then-drop).
+                if try_pop_item() {
+                    item_consumed.store(true, Ordering::Relaxed);
+                }
+                break;
+            }
+            parker.clear_permit();
+            match rc.try_park_or_unreachable_after_drain(|| {
+                item_ready.load(Ordering::Acquire) || unreachable_pushed.load(Ordering::Acquire)
+            }) {
+                ParkDecision::Continue => continue,
+                ParkDecision::Unreachable | ParkDecision::AlreadyClosed => {
+                    if try_pop_item() {
+                        item_consumed.store(true, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                ParkDecision::Park => {
+                    parker.wait();
+                    rc.ensure_active_on_wake();
+                }
+            }
+        }
+
+        producer.join().unwrap();
+        assert!(
+            item_consumed.load(Ordering::Relaxed),
+            "consumer must never miss the pushed item before exiting Unreachable"
+        );
+    });
+}

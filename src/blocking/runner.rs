@@ -138,7 +138,9 @@ fn run_blocking_actor_thread<A: BlockingActor>(
                     Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload)))
                 }
                 Ok(Err(err)) => Some(ExitReason::Failed(err)),
-                Ok(Ok(())) => ctx.peek_stop_reason(),
+                Ok(Ok(())) => ctx
+                    .peek_stop_reason()
+                    .or_else(|| ctx.check_early_control_before_start()),
             }
         };
 

@@ -241,6 +241,17 @@ impl BlockingParker {
     #[cfg(not(loom))]
     #[allow(dead_code)]
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            return self
+                .state
+                .compare_exchange(
+                    PARKER_NOTIFIED,
+                    PARKER_EMPTY,
+                    parker_sync::Ordering::SeqCst,
+                    parker_sync::Ordering::Acquire,
+                )
+                .is_ok();
+        }
         match Instant::now().checked_add(timeout) {
             Some(deadline) => self.wait_until(deadline),
             None => {
@@ -377,6 +388,12 @@ mod tests {
         parker.wake();
         parker.clear_permit();
         assert!(!parker.wait_until(Instant::now()));
+        // `MB-P3`: zero-timeout fast path consumes pre-notified permit and returns
+        // `false` lock-free when empty.
+        assert!(!parker.wait_timeout(Duration::ZERO));
+        parker.wake();
+        assert!(parker.wait_timeout(Duration::ZERO));
+        assert!(!parker.wait_timeout(Duration::ZERO));
         assert!(!parker.wait_timeout(Duration::from_millis(1)));
 
         // Cross-thread wake unblocks a parked waiter cleanly.

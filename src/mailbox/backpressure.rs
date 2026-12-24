@@ -249,8 +249,10 @@ impl BlockingByteWaiterArena {
 
 pub(crate) struct SpaceSignal {
     async_waiters: AtomicUsize,
+    async_byte_waiter_count: AtomicUsize,
     async_notify: Notify,
     blocking_waiters: AtomicUsize,
+    blocking_byte_waiter_count: AtomicUsize,
     blocking_mu: Mutex<u64>,
     blocking_cv: Condvar,
     async_byte_waiters: Mutex<ByteWaiterArena>,
@@ -262,8 +264,10 @@ impl SpaceSignal {
     fn new() -> Self {
         Self {
             async_waiters: AtomicUsize::new(0),
+            async_byte_waiter_count: AtomicUsize::new(0),
             async_notify: Notify::new(),
             blocking_waiters: AtomicUsize::new(0),
+            blocking_byte_waiter_count: AtomicUsize::new(0),
             blocking_mu: Mutex::new(0),
             blocking_cv: Condvar::new(),
             async_byte_waiters: Mutex::new(ByteWaiterArena::new()),
@@ -484,6 +488,9 @@ impl<'a> AsyncSpaceGuard<'a> {
                 }
             };
             if removed {
+                self.sig
+                    .async_byte_waiter_count
+                    .fetch_sub(1, Ordering::AcqRel);
                 self.sig.async_waiters.fetch_sub(1, Ordering::AcqRel);
                 self.slot.waiters.fetch_sub(1, Ordering::AcqRel);
             }
@@ -664,15 +671,28 @@ impl<'a> AsyncSpaceGuard<'a> {
         // (either newly credited in this pass or an already-credited peer such
         // as `[A1(600), A2(1000), A3(600)]` where `A1` cancels before `A3`),
         // so chained or fragmented cancellations never evaporate credit owed
-        // to a larger parked waiter behind them (`G17-BUG-02`).
-        if *rem_budget > 0 && skipped_larger_peer {
+        // to a larger parked async OR blocking waiter behind them
+        // (`G17-BUG-02`, `MB-B2`).
+        let has_blocking = self.sig.blocking_waiters.load(Ordering::Acquire) > 0;
+        if *rem_budget > 0 && (skipped_larger_peer || has_blocking) {
             if let Some(holder) = last_credited.or(fallback_credited) {
                 holder
                     .credited_bytes
                     .fetch_add(*rem_budget, Ordering::AcqRel);
                 holder.credit_gen.fetch_max(credit_gen, Ordering::AcqRel);
-                *rem_budget = 0;
-            } else if allow_smallest_wake && let Some((_, peer)) = smallest_uncredited {
+                // When only async peers remain, the holder carries the full
+                // remainder so `notify_non_byte_and_blocking` is skipped. When
+                // blocking waiters are also present, keep `*rem_budget` intact
+                // so a smaller fitting blocking waiter wakes immediately while
+                // any larger blocking waiter is still protected if `holder`
+                // cancels later (`MB-B2`).
+                if !has_blocking {
+                    *rem_budget = 0;
+                }
+            } else if skipped_larger_peer
+                && allow_smallest_wake
+                && let Some((_, peer)) = smallest_uncredited
+            {
                 // No credited peer survives to carry the remainder; trigger one
                 // live space re-check on the smallest skipped waiter so an
                 // already-empty queue cannot hang forever.
@@ -761,6 +781,9 @@ impl Drop for AsyncSpaceGuard<'_> {
             if !removed {
                 return;
             }
+            self.sig
+                .async_byte_waiter_count
+                .fetch_sub(1, Ordering::AcqRel);
             let prev_async = self.sig.async_waiters.fetch_sub(1, Ordering::AcqRel);
             self.slot.waiters.fetch_sub(1, Ordering::AcqRel);
 
@@ -861,6 +884,9 @@ impl Drop for BlockingSpaceGuard<'_> {
                 .unwrap_or_else(|p| p.into_inner());
             arena.remove(slot_idx);
             remaining_blocking_bytes = !arena.is_empty();
+            self.sig
+                .blocking_byte_waiter_count
+                .fetch_sub(1, Ordering::AcqRel);
         }
         let prev_blocking = self.sig.blocking_waiters.fetch_sub(1, Ordering::AcqRel);
         self.slot.waiters.fetch_sub(1, Ordering::AcqRel);
@@ -870,12 +896,7 @@ impl Drop for BlockingSpaceGuard<'_> {
             }
             if prev_blocking > 1 {
                 if remaining_blocking_bytes
-                    || !self
-                        .sig
-                        .blocking_byte_waiters
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .is_empty()
+                    || self.sig.blocking_byte_waiter_count.load(Ordering::Acquire) > 0
                 {
                     self.sig.wake_blocking_all();
                 } else {
@@ -924,6 +945,7 @@ impl SpaceWaiterSlot {
     /// the release side.
     pub(crate) fn enter_async(&self) -> AsyncSpaceGuard<'_> {
         let sig = self.get_or_init_signal();
+        sig.async_byte_waiter_count.fetch_add(1, Ordering::Relaxed);
         sig.async_waiters.fetch_add(1, Ordering::Relaxed);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         AsyncSpaceGuard {
@@ -952,6 +974,7 @@ impl SpaceWaiterSlot {
                 .unwrap_or_else(|p| p.into_inner());
             arena.insert(Arc::clone(&state))
         };
+        sig.async_byte_waiter_count.fetch_add(1, Ordering::Relaxed);
         sig.async_waiters.fetch_add(1, Ordering::Relaxed);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         AsyncSpaceGuard {
@@ -965,6 +988,8 @@ impl SpaceWaiterSlot {
     /// Registers a blocking OS-thread waiter (`PERF-02`).
     pub(crate) fn enter_blocking(&self) -> BlockingSpaceGuard<'_> {
         let sig = self.get_or_init_signal();
+        sig.blocking_byte_waiter_count
+            .fetch_add(1, Ordering::Relaxed);
         sig.blocking_waiters.fetch_add(1, Ordering::Relaxed);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         BlockingSpaceGuard {
@@ -985,6 +1010,8 @@ impl SpaceWaiterSlot {
                 .unwrap_or_else(|p| p.into_inner());
             arena.insert(needed_bytes)
         };
+        sig.blocking_byte_waiter_count
+            .fetch_add(1, Ordering::Relaxed);
         sig.blocking_waiters.fetch_add(1, Ordering::Relaxed);
         self.waiters.fetch_add(1, Ordering::SeqCst);
         BlockingSpaceGuard {
@@ -1018,6 +1045,33 @@ impl SpaceWaiterSlot {
             } else {
                 for _ in 0..freed {
                     sig.async_notify.notify_one();
+                }
+            }
+            // `MB-B1`: Also wake per-waiter `Notify`s registered via
+            // `enter_async_bytes` (e.g. remote `Connecting` promotion/quota
+            // release and `Routed` route switches calling
+            // `notify_released(usize::MAX)`). Skipped lock-free on normal
+            // mailboxes where `async_byte_waiter_count == 0` (`MB-P2`).
+            if sig.async_byte_waiter_count.load(Ordering::Acquire) > 0 {
+                let arena = sig
+                    .async_byte_waiters
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if freed == usize::MAX || freed >= arena.len() {
+                    arena.for_each(|w| {
+                        w.notify.notify_one();
+                        true
+                    });
+                } else {
+                    let mut left = freed;
+                    arena.for_each(|w| {
+                        if left == 0 {
+                            return false;
+                        }
+                        w.notify.notify_one();
+                        left -= 1;
+                        true
+                    });
                 }
             }
         }
@@ -1080,10 +1134,14 @@ impl SpaceWaiterSlot {
                 let mut skipped_larger_waiter = false;
                 arena.for_each(|w| {
                     if rem_frames == 0 {
+                        // `MB-B3`: Only stop once an UNCREDITED waiter is seen;
+                        // an already-credited waiter ahead of a larger parked
+                        // waiter must not mask `skipped_larger_waiter`.
                         if w.credited_bytes.load(Ordering::Relaxed) == 0 {
                             skipped_larger_waiter = true;
+                            return false;
                         }
-                        return false;
+                        return true;
                     }
                     if w.needed_bytes <= rem_bytes {
                         let base_credit = w.needed_bytes.max(1);
@@ -1116,13 +1174,14 @@ impl SpaceWaiterSlot {
                     true
                 });
 
-                // Whenever unallocated `rem_bytes > 0` remains AND a larger
-                // uncredited waiter sits behind smaller credited waiters (even
-                // when `rem_frames > 0`, e.g. `avail_frames = 16, avail_bytes = 1500`
-                // with `[A1(600), A2(1000)]`), conserve the byte remainder onto
-                // a credited waiter so its cancellation or failed retry forwards
-                // the full budget to `A2` (`G17-BUG-02`).
-                if rem_bytes > 0 && skipped_larger_waiter {
+                // Whenever unallocated `rem_bytes > 0` remains AND either a larger
+                // uncredited async waiter sits behind smaller credited waiters OR
+                // blocking waiters are parked on the same slot (`MB-B2`), conserve
+                // the byte remainder onto a credited async waiter inside the arena
+                // lock so its cancellation or failed retry forwards the full budget
+                // (`G17-BUG-02`, `MB-B2`).
+                let has_blocking = sig.blocking_waiters.load(Ordering::Acquire) > 0;
+                if rem_bytes > 0 && (skipped_larger_waiter || has_blocking) {
                     if let Some(last) = last_newly_credited {
                         last.credited_bytes.fetch_add(rem_bytes, Ordering::AcqRel);
                         last.credit_gen.store(release_gen, Ordering::Release);
@@ -1182,14 +1241,16 @@ impl SpaceWaiterSlot {
         };
         if sig.async_waiters.load(Ordering::Acquire) > 0 {
             sig.async_notify.notify_waiters();
-            let arena = sig
-                .async_byte_waiters
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            arena.for_each(|w| {
-                w.notify.notify_one();
-                true
-            });
+            if sig.async_byte_waiter_count.load(Ordering::Acquire) > 0 {
+                let arena = sig
+                    .async_byte_waiters
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                arena.for_each(|w| {
+                    w.notify.notify_one();
+                    true
+                });
+            }
         }
         if sig.blocking_waiters.load(Ordering::Acquire) > 0 {
             sig.wake_blocking_all();
@@ -1286,27 +1347,28 @@ impl SpaceWaiterSlot {
     where
         F: FnMut(Item) -> Result<(), (SendError, Item)>,
     {
-        let now = clock.now();
-        let deadline = now.checked_add(timeout);
-        let mut guard = self.enter_blocking();
+        // `MB-B5`: Optimistic zero-allocation attempt before initializing
+        // `SpaceSignal`, locking `blocking_mu`, or scheduling a custom clock
+        // timer (matching `wait_and_retry_async` / `PERF-01`).
+        let first = item
+            .take()
+            .expect("wait_and_retry_blocking item must be present");
+        match try_push(first) {
+            Ok(()) => return Ok(()),
+            Err((err, returned)) if err == full_err => {
+                if timeout.is_zero() {
+                    return Err(full_err);
+                }
+                *item = Some(returned);
+            }
+            Err((err, _)) => return Err(err),
+        }
 
-        let expired = if uses_custom_clock && let Some(dl) = deadline {
-            let flag = Arc::new(AtomicBool::new(false));
-            let flag_cb = Arc::clone(&flag);
-            let weak_sig = guard.weak_signal();
-            let sched = clock.schedule(
-                dl,
-                Box::new(move || {
-                    flag_cb.store(true, Ordering::Release);
-                    if let Some(sig) = weak_sig.upgrade() {
-                        sig.wake_blocking_all();
-                    }
-                }),
-            );
-            Some((flag, CancelOnDrop::new(Some(sched))))
-        } else {
-            None
-        };
+        let start_now = clock.now();
+        let deadline = start_now.checked_add(timeout);
+        let mut guard = self.enter_blocking();
+        let mut expired: Option<(Arc<AtomicBool>, CancelOnDrop)> = None;
+        let mut first_wait = true;
 
         loop {
             let observed_gen = guard.snapshot_gen();
@@ -1326,8 +1388,30 @@ impl SpaceWaiterSlot {
                 Err((err, _)) => return Err(err),
             }
 
-            if let Some((ref flag, _)) = expired {
-                if flag.load(Ordering::Acquire) || deadline.is_some_and(|dl| clock.now() >= dl) {
+            if uses_custom_clock && let Some(dl) = deadline {
+                if expired.is_none() {
+                    if !first_wait && clock.now() >= dl {
+                        return Err(full_err);
+                    }
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let flag_cb = Arc::clone(&flag);
+                    let weak_sig = guard.weak_signal();
+                    let sched = clock.schedule(
+                        dl,
+                        Box::new(move || {
+                            flag_cb.store(true, Ordering::Release);
+                            if let Some(sig) = weak_sig.upgrade() {
+                                sig.wake_blocking_all();
+                            }
+                        }),
+                    );
+                    expired = Some((flag, CancelOnDrop::new(Some(sched))));
+                }
+                first_wait = false;
+                let (ref flag, _) = *expired
+                    .as_ref()
+                    .expect("custom clock timer initialized above");
+                if flag.load(Ordering::Acquire) || clock.now() >= dl {
                     // `try_push` at the top of this loop iteration already ran after
                     // the preceding wait woke up, so returning `full_err` here matches
                     // wall-clock deadline semantics without executing a duplicate retry.
@@ -1337,7 +1421,12 @@ impl SpaceWaiterSlot {
                 // without ever expiring the virtual deadline (`R2-BUG-07`).
                 let _ = guard.wait_changed(observed_gen, Some(Duration::from_millis(50)));
             } else if let Some(dl) = deadline {
-                let cur_now = clock.now();
+                let cur_now = if first_wait {
+                    first_wait = false;
+                    start_now
+                } else {
+                    clock.now()
+                };
                 if cur_now >= dl {
                     return Err(full_err);
                 }
@@ -1355,6 +1444,7 @@ impl SpaceWaiterSlot {
                     };
                 }
             } else {
+                first_wait = false;
                 // `Duration::MAX` overflow -> wait with periodic re-check until
                 // space opens, target closes, or system shuts down (`R2-BUG-07`).
                 let _ = guard.wait_changed(observed_gen, Some(Duration::from_millis(50)));
@@ -2121,5 +2211,297 @@ mod tests {
             assert_eq!(n2.as_mut().poll(&mut cxr2), Poll::Ready(()));
         }
         assert_eq!(slot.waiter_count(), 0);
+    }
+
+    #[test]
+    fn mb_b1_notify_released_wakes_async_byte_waiters_and_respects_count_miri_safe() {
+        let slot = super::SpaceWaiterSlot::new();
+        let (f1, w1) = test_waker();
+        let (f2, w2) = test_waker();
+        let (f3, w3) = test_waker();
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        let mut cx3 = Context::from_waker(&w3);
+
+        {
+            let g1 = slot.enter_async_bytes(128);
+            let g2 = slot.enter_async_bytes(256);
+            let g3 = slot.enter_async_bytes(512);
+            let mut n1 = Box::pin(g1.notified());
+            let mut n2 = Box::pin(g2.notified());
+            let mut n3 = Box::pin(g3.notified());
+            assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
+            assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
+            assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
+
+            // `notify_released(1)` wakes only the first async byte waiter.
+            slot.notify_released(1);
+            assert!(f1.0.load(Ordering::Acquire));
+            assert!(!f2.0.load(Ordering::Acquire));
+            assert!(!f3.0.load(Ordering::Acquire));
+            assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Ready(()));
+            g1.mark_succeeded();
+            drop(n1);
+            drop(g1);
+
+            // `notify_released(usize::MAX)` (used by remote `Connecting` promotion
+            // and `Routed` route switches) MUST wake ALL remaining async byte waiters!
+            slot.notify_released(usize::MAX);
+            assert!(
+                f2.0.load(Ordering::Acquire),
+                "MB-B1: notify_released(usize::MAX) must wake async byte waiter g2"
+            );
+            assert!(
+                f3.0.load(Ordering::Acquire),
+                "MB-B1: notify_released(usize::MAX) must wake async byte waiter g3"
+            );
+            assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Ready(()));
+            assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Ready(()));
+            g2.mark_succeeded();
+            g3.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+    }
+
+    #[test]
+    fn mb_b2_mixed_async_and_blocking_byte_waiters_conserve_budget_across_cancels_miri_safe() {
+        let slot = super::SpaceWaiterSlot::new();
+
+        // Case 1: `[A1(600B) async, B1(1000B) blocking]` with `notify_bytes_released(1, 1000)`.
+        // `A1` takes 600B and must conserve the 400B remainder so cancelling `A1` wakes `B1`.
+        let (fa, wa) = test_waker();
+        let mut cxa = Context::from_waker(&wa);
+        {
+            let ga = slot.enter_async_bytes(600);
+            let mut gb = slot.enter_blocking_bytes(1000);
+            let mut na = Box::pin(ga.notified());
+            assert_eq!(na.as_mut().poll(&mut cxa), Poll::Pending);
+            let gen0 = gb.snapshot_gen();
+
+            slot.notify_bytes_released(1, 1000);
+            assert!(fa.0.load(Ordering::Acquire));
+            assert_eq!(
+                gb.snapshot_gen(),
+                gen0,
+                "B1(1000B) must stay asleep while A1 holds the single released frame"
+            );
+
+            // Cancel `A1` without consuming space -> full conserved 1000B wakes `B1`!
+            drop(na);
+            drop(ga);
+            assert_ne!(
+                gb.snapshot_gen(),
+                gen0,
+                "MB-B2 Case 1: cancelling A1(600B) must forward conserved 1000B to blocking B1(1000B)"
+            );
+            gb.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+
+        // Case 2: Chained async cancels `[A1(600B), A2(600B)]` + blocking `B1(1000B)`.
+        let (f1, w1) = test_waker();
+        let (f2, w2) = test_waker();
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        {
+            let g1 = slot.enter_async_bytes(600);
+            let g2 = slot.enter_async_bytes(600);
+            let mut gb = slot.enter_blocking_bytes(1000);
+            let mut n1 = Box::pin(g1.notified());
+            let mut n2 = Box::pin(g2.notified());
+            assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
+            assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
+            let gen0 = gb.snapshot_gen();
+
+            slot.notify_bytes_released(1, 1000);
+            assert!(f1.0.load(Ordering::Acquire));
+            assert!(!f2.0.load(Ordering::Acquire));
+            assert_eq!(gb.snapshot_gen(), gen0);
+
+            // `g1` cancels -> forwards 600B + conserved 400B onto `g2` without
+            // spuriously waking `B1(1000B)`.
+            drop(n1);
+            drop(g1);
+            assert!(f2.0.load(Ordering::Acquire));
+            assert_eq!(
+                gb.snapshot_gen(),
+                gen0,
+                "400B remainder alone must not spuriously wake 1000B blocking waiter"
+            );
+
+            // `g2` ALSO cancels -> full 1000B forwards and wakes `B1(1000B)`!
+            drop(n2);
+            drop(g2);
+            assert_ne!(
+                gb.snapshot_gen(),
+                gen0,
+                "MB-B2 Case 2: chained async cancels must conserve full 1000B to blocking B1(1000B)"
+            );
+            gb.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+
+        // Case 3: Smaller blocking waiter `B_small(300B)` behind `[A1(600B), A2(600B)]`
+        // wakes immediately on the 400B remainder when `A1` cancels.
+        let (fs1, ws1) = test_waker();
+        let (fs2, ws2) = test_waker();
+        let mut cxs1 = Context::from_waker(&ws1);
+        let mut cxs2 = Context::from_waker(&ws2);
+        {
+            let g1 = slot.enter_async_bytes(600);
+            let g2 = slot.enter_async_bytes(600);
+            let mut gb_small = slot.enter_blocking_bytes(300);
+            let mut n1 = Box::pin(g1.notified());
+            let mut n2 = Box::pin(g2.notified());
+            assert_eq!(n1.as_mut().poll(&mut cxs1), Poll::Pending);
+            assert_eq!(n2.as_mut().poll(&mut cxs2), Poll::Pending);
+            let gen0 = gb_small.snapshot_gen();
+
+            slot.notify_bytes_released(1, 1000);
+            assert!(fs1.0.load(Ordering::Acquire));
+            assert_eq!(gb_small.snapshot_gen(), gen0);
+
+            // `g1` cancels -> credits `g2(600)` AND wakes `gb_small(300 <= 400)`!
+            drop(n1);
+            drop(g1);
+            assert!(fs2.0.load(Ordering::Acquire));
+            assert_ne!(
+                gb_small.snapshot_gen(),
+                gen0,
+                "MB-B2 Case 3: fitting blocking waiter (300B <= 400B) must wake immediately"
+            );
+            gb_small.mark_succeeded();
+            g2.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+    }
+
+    #[test]
+    fn mb_b3_rem_frames_zero_scans_past_already_credited_waiter_to_conserve_budget_miri_safe() {
+        let slot = super::SpaceWaiterSlot::new();
+        let (f1, w1) = test_waker();
+        let (f2, w2) = test_waker();
+        let (f3, w3) = test_waker();
+        let (f4, w4) = test_waker();
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        let mut cx3 = Context::from_waker(&w3);
+        let mut cx4 = Context::from_waker(&w4);
+
+        {
+            let g1 = slot.enter_async_bytes(400);
+            let g2 = slot.enter_async_bytes(400);
+            let g3 = slot.enter_async_bytes(100);
+            let g4 = slot.enter_async_bytes(1000);
+            let mut n1 = Box::pin(g1.notified());
+            let mut n2 = Box::pin(g2.notified());
+            let mut n3 = Box::pin(g3.notified());
+            let mut n4 = Box::pin(g4.notified());
+            assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
+            assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
+            assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
+            assert_eq!(n4.as_mut().poll(&mut cx4), Poll::Pending);
+
+            // Release #1: (1 frame, 100B) skips g1/g2 and credits g3(100B).
+            slot.notify_bytes_released(1, 100);
+            assert!(!f1.0.load(Ordering::Acquire));
+            assert!(!f2.0.load(Ordering::Acquire));
+            assert!(f3.0.load(Ordering::Acquire));
+            assert!(!f4.0.load(Ordering::Acquire));
+
+            // Release #2 (before g3 runs): (2 frames, 1500B) credits g1(400) and g2(400),
+            // leaving `rem_frames == 0, rem_bytes == 700`. Scanning reaches already-credited
+            // g3(100) and MUST continue past g3 to observe uncredited g4(1000) so the
+            // 700B remainder is conserved onto g2 (`MB-B3`)!
+            slot.notify_bytes_released(2, 1500);
+            assert!(f1.0.load(Ordering::Acquire));
+            assert!(f2.0.load(Ordering::Acquire));
+            assert!(!f4.0.load(Ordering::Acquire));
+
+            // g3 finishes cleanly (without live re-notify, modeling `mark_succeeded`),
+            // then g1 and g2 both cancel -> combined 400 + 400 + 700 = 1500B wakes g4(1000)!
+            g3.mark_succeeded();
+            drop(n3);
+            drop(g3);
+            drop(n1);
+            drop(g1);
+            assert!(
+                !f4.0.load(Ordering::Acquire),
+                "g1(400B) alone attaches to g2 without spuriously waking g4(1000B)"
+            );
+            drop(n2);
+            drop(g2);
+            assert!(
+                f4.0.load(Ordering::Acquire),
+                "MB-B3: cancelling g1+g2 must forward conserved 1500B to trailing g4(1000B)"
+            );
+            assert_eq!(n4.as_mut().poll(&mut cx4), Poll::Ready(()));
+        }
+        assert_eq!(slot.waiter_count(), 0);
+    }
+
+    #[test]
+    fn mb_b5_wait_and_retry_blocking_optimistic_zero_timeout_and_lazy_custom_clock_miri_safe() {
+        let q = Arc::new(PriorityQueueBackend::<u32>::with_policy(
+            Some(1),
+            MailboxPolicy::BoundedRing(1),
+        ));
+        let counting = CountingClock::new();
+        let clk_dyn: Arc<dyn Clock> = Arc::clone(&counting) as Arc<dyn Clock>;
+
+        // 1. Space available: succeeds optimistically with 0 clock schedules and unallocated SpaceSignal!
+        let mut p0 = Some(1u32);
+        assert_eq!(
+            q.space_waiter_slot().wait_and_retry_blocking(
+                &mut p0,
+                SendError::MailboxFull,
+                Duration::from_secs(5),
+                &clk_dyn,
+                true,
+                |v| q.push_for_control_block(v, Priority::Normal),
+            ),
+            Ok(())
+        );
+        assert_eq!(counting.schedules.load(Ordering::Relaxed), 0);
+        assert!(!q.space_waiter_slot().is_signal_allocated());
+
+        // 2. Full + Duration::ZERO: returns MailboxFull immediately with 0 clock schedules & unallocated SpaceSignal!
+        let mut p1 = Some(2u32);
+        assert_eq!(
+            q.space_waiter_slot().wait_and_retry_blocking(
+                &mut p1,
+                SendError::MailboxFull,
+                Duration::ZERO,
+                &clk_dyn,
+                true,
+                |v| q.push_for_control_block(v, Priority::Normal),
+            ),
+            Err(SendError::MailboxFull)
+        );
+        assert_eq!(counting.schedules.load(Ordering::Relaxed), 0);
+        assert!(!q.space_waiter_slot().is_signal_allocated());
+
+        // 3. Full + non-zero custom-clock timeout: registers exactly 1 timer and expires on advance().
+        let q_t = Arc::clone(&q);
+        let clk_t = Arc::clone(&clk_dyn);
+        let jh = thread::spawn(move || {
+            let mut item = Some(3u32);
+            q_t.space_waiter_slot().wait_and_retry_blocking(
+                &mut item,
+                SendError::MailboxFull,
+                Duration::from_secs(5),
+                &clk_t,
+                true,
+                |v| q_t.push_for_control_block(v, Priority::Normal),
+            )
+        });
+        while counting.schedules.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+        assert_eq!(counting.schedules.load(Ordering::Acquire), 1);
+        counting.advance(Duration::from_secs(5));
+        assert_eq!(jh.join().unwrap(), Err(SendError::MailboxFull));
+        assert_eq!(counting.schedules.load(Ordering::Acquire), 1);
+        assert_eq!(q.space_waiter_slot().waiter_count(), 0);
     }
 }

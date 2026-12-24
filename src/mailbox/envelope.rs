@@ -13,6 +13,17 @@ use crate::request::promise::RawReplyRoute;
 
 /// Two-level strict mailbox priority (`High` is always drained before `Normal`,
 /// FIFO within each level).
+///
+/// # Examples
+///
+/// ```
+/// use raf::Priority;
+///
+/// assert_eq!(Priority::default(), Priority::Normal);
+/// assert!(Priority::High > Priority::Normal);
+/// assert!(Priority::High.is_high());
+/// assert!(!Priority::Normal.is_high());
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[cfg_attr(feature = "remote", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]

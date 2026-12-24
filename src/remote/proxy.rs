@@ -5092,4 +5092,138 @@ mod tests {
         cli.shutdown().await.unwrap();
         srv.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mb_b1_connecting_proxy_send_async_wakes_immediately_on_promotion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::protocol::OneWayMessage;
+        use crate::request::anon_mail;
+
+        struct EchoTell(u32);
+        impl OneWayMessage<EchoProto> for EchoTell {
+            fn into_protocol(self) -> EchoProto {
+                EchoProto::Echo(SlowEcho(self.0))
+            }
+        }
+
+        struct CountEchoActor {
+            received: Arc<AtomicUsize>,
+        }
+        impl Actor for CountEchoActor {
+            type Protocol = EchoProto;
+        }
+        impl HandlerDispatch for CountEchoActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<EchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+                self.received.fetch_add(1, Ordering::AcqRel);
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<EchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+                self.received.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let srv = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let cli = ActorSystem::new(ActorSystemConfig {
+            max_write_queue_frames: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ep = srv
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let target = srv
+            .spawn_ready(CountEchoActor {
+                received: Arc::clone(&received),
+            })
+            .await
+            .unwrap();
+        srv.publish(target.clone(), ep).await.unwrap();
+
+        // Construct a real `Connecting` proxy before `cli` dials `srv`, then fill its
+        // exact 2-frame connecting quota so the 3rd `send_async()` parks inside
+        // `WaitTarget::Connecting` (`enter_async_bytes`).
+        let wire = crate::codec::WireActorRef {
+            addr: target.addr(),
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: crate::id::ExportGeneration::INITIAL,
+            endpoint: ep,
+            advertised_host: None,
+        };
+        let (connecting_ref, is_connecting) = cli
+            .remote_manager()
+            .proxy_registry()
+            .get_or_create_connecting_proxy::<EchoProto>(
+                &cli,
+                wire,
+                EchoProto::encode_remote_variant,
+            )
+            .unwrap();
+        assert!(is_connecting);
+
+        anon_mail(EchoTell(1)).send(&connecting_ref).unwrap();
+        anon_mail(EchoTell(2)).send(&connecting_ref).unwrap();
+
+        let send_ref = connecting_ref.clone();
+        let parked_sender =
+            tokio::spawn(async move { anon_mail(EchoTell(3)).send_async(&send_ref).await });
+
+        // Wait deterministically until the async sender is registered on the
+        // `Connecting` space slot (zero magic sleeps).
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while cli
+            .remote_manager()
+            .proxy_registry()
+            .connecting_space_slot(srv.node_id())
+            .waiter_count()
+            == 0
+            && tokio::time::Instant::now() < wait_deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            cli.remote_manager()
+                .proxy_registry()
+                .connecting_space_slot(srv.node_id())
+                .waiter_count(),
+            1
+        );
+
+        // Establish the real TCP connection to `srv`: `promote_connecting_for_peer`
+        // calls `notify_connecting_space` -> `notify_released(usize::MAX)`.
+        // Before `MB-B1`, `parked_sender` hung forever; with `MB-B1`, it wakes immediately!
+        let _ready_ref = cli.remote_actor::<EchoProto>(ep.addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), parked_sender)
+            .await
+            .expect("MB-B1: parked Connecting send_async must wake immediately on promotion")
+            .unwrap()
+            .unwrap();
+
+        let deliver_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while received.load(Ordering::Acquire) < 3 && tokio::time::Instant::now() < deliver_deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(received.load(Ordering::Acquire), 3);
+
+        drop(connecting_ref);
+        cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
+    }
 }

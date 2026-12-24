@@ -31,7 +31,8 @@ pub(crate) use envelope::{
 };
 #[allow(unused_imports)]
 pub(crate) use queue_backend::{
-    IdleTransition, PriorityQueueBackend, PushOutcome, QueueBackendKind, StackBatch,
+    IdleTransition, LazyUnboundedQueue, PriorityQueueBackend, PushOutcome, QueueBackendKind,
+    StackBatch,
 };
 #[allow(unused_imports)]
 pub(crate) use waker::WakeSlot;
@@ -56,8 +57,8 @@ pub(crate) struct ActorMailbox<P: Protocol> {
     /// during the common pure-business path.
     aux_pending: AtomicU64,
     control: ConcurrentQueue<ControlSignal>,
-    responses_high: ConcurrentQueue<ResponseEnvelope>,
-    responses_normal: ConcurrentQueue<ResponseEnvelope>,
+    responses_high: LazyUnboundedQueue<ResponseEnvelope>,
+    responses_normal: LazyUnboundedQueue<ResponseEnvelope>,
     business: PriorityQueueBackend<Envelope<P>>,
     wake: WakeSlot,
 }
@@ -79,8 +80,8 @@ impl<P: Protocol> ActorMailbox<P> {
             target,
             aux_pending: AtomicU64::new(0),
             control: ConcurrentQueue::unbounded(),
-            responses_high: ConcurrentQueue::unbounded(),
-            responses_normal: ConcurrentQueue::unbounded(),
+            responses_high: LazyUnboundedQueue::new(),
+            responses_normal: LazyUnboundedQueue::new(),
             business: PriorityQueueBackend::with_policy(capacity, policy),
             wake,
         }
@@ -273,7 +274,10 @@ impl<P: Protocol> ActorMailbox<P> {
     #[inline]
     pub(crate) fn push_control_for_control_block(&self, signal: ControlSignal) {
         self.aux_pending.fetch_add(AUX_CTRL_UNIT, Ordering::Relaxed);
-        let _ = self.control.push(signal);
+        if self.control.push(signal).is_err() {
+            // `MB-B4`: Roll back counter when `control` was sealed by terminal `close_and_drain()`.
+            self.aux_pending.fetch_sub(AUX_CTRL_UNIT, Ordering::Relaxed);
+        }
     }
 
     /// Pushes a control signal (unbounded; bypasses business mailbox capacity
@@ -329,8 +333,7 @@ impl<P: Protocol> ActorMailbox<P> {
         let resp = self
             .responses_high
             .pop()
-            .ok()
-            .or_else(|| self.responses_normal.pop().ok())?;
+            .or_else(|| self.responses_normal.pop())?;
         self.aux_pending.fetch_sub(AUX_RESP_UNIT, Ordering::Relaxed);
         Some(resp)
     }
@@ -422,11 +425,25 @@ impl<P: Protocol> ActorMailbox<P> {
                         );
                     }
                 });
-        // Close and drain both response queues so late responses racing with actor
-        // close are released immediately rather than pinned until `weak_count == 0`.
-        self.responses_high.close();
-        self.responses_normal.close();
-        while let Ok(resp) = self.responses_high.pop() {
+        // Close and drain `control` so terminal exit releases any buffered
+        // `LinkedExit`/`NodeDown` signals immediately and rejects subsequent
+        // post-exit `kill()`/`push_control()` calls on long-lived dead refs (`MB-B4`).
+        self.control.close();
+        while let Ok(sig) = self.control.pop() {
+            self.aux_pending.fetch_sub(AUX_CTRL_UNIT, Ordering::Relaxed);
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(sig)))
+            {
+                let panic_err = crate::error::PanicError::from_panic_payload(&*payload);
+                log::error!(
+                    "control signal drop panicked while closing mailbox for {target}: {panic_err}"
+                );
+            }
+        }
+        // Close and drain both lazy response queues so late responses racing
+        // with actor close are released immediately rather than pinned until
+        // `weak_count == 0` (`MB-P1`).
+        self.responses_high.close_and_drain_with(|resp| {
             self.aux_pending.fetch_sub(AUX_RESP_UNIT, Ordering::Relaxed);
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(resp)))
@@ -436,8 +453,8 @@ impl<P: Protocol> ActorMailbox<P> {
                     "high-priority response drop panicked while closing mailbox for {target}: {panic_err}"
                 );
             }
-        }
-        while let Ok(resp) = self.responses_normal.pop() {
+        });
+        self.responses_normal.close_and_drain_with(|resp| {
             self.aux_pending.fetch_sub(AUX_RESP_UNIT, Ordering::Relaxed);
             if let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(resp)))
@@ -447,7 +464,7 @@ impl<P: Protocol> ActorMailbox<P> {
                     "response drop panicked while closing mailbox for {target}: {panic_err}"
                 );
             }
-        }
+        });
         drained
     }
 
@@ -1320,6 +1337,117 @@ mod tests {
             assert_eq!(mb.fill_normal_batch(&mut drop_batch, 5), 5);
             drop(drop_batch);
             let _ = mb.close_and_drain();
+        }
+    }
+
+    #[test]
+    fn mb_b4_close_and_drain_seals_control_and_rejects_post_close_kills_miri_safe() {
+        let mb = ActorMailbox::<TestProto>::new(make_addr(42), None, WakeSlot::new_async());
+
+        // `close_inbox()` MUST leave `control` open so `Unreachable` / `Kill`
+        // can still be delivered to a live actor before terminal teardown.
+        mb.close_inbox();
+        mb.push_control_for_control_block(ControlSignal::Unreachable);
+        mb.push_control_for_control_block(ControlSignal::Kill);
+        assert!(mb.has_control());
+        assert!(mb.has_aux_pending());
+
+        // Terminal `close_and_drain()` MUST drain all buffered control signals,
+        // reset `aux_pending` cleanly, and seal `control` against post-exit kills (`MB-B4`).
+        let _ = mb.close_and_drain();
+        assert!(!mb.has_control());
+        assert!(!mb.has_aux_pending());
+        assert!(mb.pop_control().is_none());
+
+        for _ in 0..64 {
+            mb.push_control_for_control_block(ControlSignal::Kill);
+            mb.push_control(ControlSignal::UserShutdown);
+        }
+        assert!(!mb.has_control());
+        assert!(!mb.has_aux_pending());
+        assert!(mb.pop_control().is_none());
+    }
+
+    #[test]
+    fn mb_p1_lazy_unbounded_queues_shrink_mailbox_and_close_race_free_miri_safe() {
+        use crate::mailbox::queue_backend::LazyUnboundedQueue;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Inline size regression guards: making `UnboundedStrict::high`,
+        //    `responses_high`, and `responses_normal` lazy shrinks `PriorityQueueBackend`
+        //    by ~500 B and `ActorMailbox` by >1.5 KiB!
+        let cq_sz = std::mem::size_of::<ConcurrentQueue<u64>>();
+        let pqb_sz = std::mem::size_of::<PriorityQueueBackend<u64>>();
+        assert!(
+            pqb_sz <= cq_sz + 256,
+            "MB-P1: PriorityQueueBackend<u64> ({pqb_sz} B) should stay near 1*ConcurrentQueue ({cq_sz} B)"
+        );
+        let mb_sz = std::mem::size_of::<ActorMailbox<TestProto>>();
+        assert!(
+            mb_sz <= 3 * cq_sz,
+            "MB-P1: ActorMailbox<TestProto> ({mb_sz} B) regressed past 3*ConcurrentQueue ({} B)",
+            3 * cq_sz
+        );
+
+        // 2. Normal-only business & response traffic leaves cold high lanes unallocated.
+        let mb = ActorMailbox::<TestProto>::new(make_addr(88), None, WakeSlot::new_async());
+        mb.push_envelope(Envelope::one_way(
+            None,
+            Priority::Normal,
+            MessageOrigin::Direct,
+            Payload::Owned(TestProto::Val(7)),
+        ))
+        .unwrap();
+        assert!(mb.pop_envelope().is_some());
+        assert!(!mb.responses_high.is_allocated());
+        assert!(!mb.responses_normal.is_allocated());
+
+        mb.push_response(ResponseEnvelope::new(
+            MessageId::from_raw(1),
+            None,
+            Priority::Normal,
+            Ok(Box::new(99u32)),
+        ));
+        assert!(!mb.responses_high.is_allocated());
+        assert!(mb.responses_normal.is_allocated());
+        assert!(mb.pop_response().is_some());
+
+        // 3. Multi-producer `LazyUnboundedQueue::push` racing with `close_and_drain_with`:
+        //    every accepted push MUST be drained with zero stranding and zero post-close accepts!
+        let rounds = if cfg!(miri) { 4 } else { 32 };
+        for _ in 0..rounds {
+            let q = Arc::new(LazyUnboundedQueue::<usize>::new());
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let bar = Arc::new(std::sync::Barrier::new(3));
+            let mut prods = Vec::new();
+            for pid in 0..2usize {
+                let qp = Arc::clone(&q);
+                let ap = Arc::clone(&accepted);
+                let bp = Arc::clone(&bar);
+                prods.push(thread::spawn(move || {
+                    bp.wait();
+                    for seq in 0..16usize {
+                        if qp.push(pid * 100 + seq).is_ok() {
+                            ap.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }));
+            }
+            bar.wait();
+            let mut drained = 0usize;
+            let first = q.close_and_drain_with(|_| drained += 1);
+            assert_eq!(first, drained);
+            for h in prods {
+                h.join().unwrap();
+            }
+            let extra = q.close_and_drain_with(|_| drained += 1);
+            assert_eq!(extra, 0, "no items may land after close_and_drain_with");
+            assert_eq!(
+                drained,
+                accepted.load(Ordering::SeqCst),
+                "every accepted push into LazyUnboundedQueue must be drained"
+            );
+            assert!(q.push(999).is_err());
         }
     }
 }

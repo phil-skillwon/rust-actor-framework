@@ -9,9 +9,9 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::lockfree::{CachePadded, PushError};
+use crate::lockfree::PushError;
 
 const TAIL_CLOSED_BIT: usize = 1;
 const TAIL_STEP: usize = 2;
@@ -30,18 +30,55 @@ struct Slot<T> {
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
+/// Zero-sized 128-byte alignment separator isolating hot producer/consumer
+/// atomics and read-only ring metadata across distinct 128-byte spatial-prefetcher
+/// pairs on x86_64/aarch64 (`LF-P5`).
+#[repr(align(128))]
+struct Align128;
+
 /// Bounded lock-free MPMC ring buffer with strict global FIFO ordering.
+///
+/// Uses `#[repr(C, align(128))]` so read-only metadata (`mask`, `capacity`,
+/// `buffer` at offset `0`), producer-written `tail` (offset `128`), and
+/// consumer-written `head` (offset `256`) each occupy an independent 128-byte
+/// spatial-prefetcher line regardless of allocator parity (`LF-B5` / `LF-P5`).
+///
+/// # Examples
+///
+/// ```
+/// use raf::lockfree::{BoundedMpmcRing, PushError};
+///
+/// let ring = BoundedMpmcRing::<u32>::with_capacity(4);
+/// ring.try_push(1).unwrap();
+/// ring.try_push(2).unwrap();
+/// assert_eq!(ring.try_pop(), Some(1));
+///
+/// ring.close();
+/// assert!(ring.is_closed());
+/// assert_eq!(ring.try_push(3), Err(PushError::Closed(3)));
+/// assert_eq!(ring.try_pop(), Some(2));
+/// assert!(ring.is_empty());
+/// ```
+#[repr(C, align(128))]
 pub struct BoundedMpmcRing<T> {
     mask: usize,
     capacity: usize,
     buffer: Box<[Slot<T>]>,
-    /// Encodes `(index << 1) | closed_bit` so `close()` atomically seals the
-    /// enqueue side against all concurrent `try_push` calls with zero extra
-    /// hot-path atomic instructions.
-    tail: CachePadded<AtomicUsize>,
-    head: CachePadded<AtomicUsize>,
-    closed: CachePadded<AtomicBool>,
+    _tail_pad: Align128,
+    /// Encodes `(index << 1) | closed_bit` so `close()`, `is_closed()`, and
+    /// `try_push()` linearize on a single atomic word with zero extra hot-path
+    /// instructions (`LF-B5`).
+    tail: AtomicUsize,
+    _head_pad: Align128,
+    head: AtomicUsize,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(BoundedMpmcRing<()>, mask) == 0);
+    assert!(std::mem::offset_of!(BoundedMpmcRing<()>, tail) == 128);
+    assert!(std::mem::offset_of!(BoundedMpmcRing<()>, head) == 256);
+    assert!(std::mem::size_of::<BoundedMpmcRing<()>>() == 384);
+};
 
 // SAFETY: Slots are exclusively transferred between producers and consumers via
 // Acquire/Release edges on per-slot `sequence` stamps.
@@ -74,9 +111,10 @@ impl<T> BoundedMpmcRing<T> {
             mask: capacity - 1,
             capacity,
             buffer: slots.into_boxed_slice(),
-            tail: CachePadded::new(AtomicUsize::new(0)),
-            head: CachePadded::new(AtomicUsize::new(0)),
-            closed: CachePadded::new(AtomicBool::new(false)),
+            _tail_pad: Align128,
+            tail: AtomicUsize::new(0),
+            _head_pad: Align128,
+            head: AtomicUsize::new(0),
         }
     }
 
@@ -135,13 +173,12 @@ impl<T> BoundedMpmcRing<T> {
     #[inline]
     pub fn close(&self) {
         self.tail.fetch_or(TAIL_CLOSED_BIT, Ordering::SeqCst);
-        self.closed.store(true, Ordering::SeqCst);
     }
 
     /// Returns `true` if [`Self::close`] has been called.
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        (self.tail.load(Ordering::Acquire) & TAIL_CLOSED_BIT) != 0
     }
 
     /// Attempts to enqueue `item` in strict global FIFO order without blocking.
@@ -416,7 +453,6 @@ impl<T> BoundedMpmcRing<T> {
     /// producer that won `tail` CAS just prior to sealing) through `on_drop`.
     pub fn close_and_drain_with(&self, mut on_drop: impl FnMut(T)) -> usize {
         let closed_tail = self.tail.fetch_or(TAIL_CLOSED_BIT, Ordering::SeqCst) >> 1;
-        self.closed.store(true, Ordering::SeqCst);
         let mut count = 0;
         loop {
             if let Some(v) = self.try_pop() {
@@ -567,5 +603,73 @@ mod tests {
         assert_eq!(ring.try_pop(), Some(99));
         assert!(!ring.has_ready_item());
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn lf_b5_close_is_closed_bounds_and_pop_while_panic_miri_safe() {
+        // Capacity clamping (`0` and `1` round up to minimum power-of-2 capacity `2`).
+        let tiny0 = BoundedMpmcRing::<u32>::with_capacity(0);
+        let tiny1 = BoundedMpmcRing::<u32>::with_capacity(1);
+        assert_eq!(tiny0.capacity(), 2);
+        assert_eq!(tiny1.capacity(), 2);
+
+        // Single-word `close()` / `is_closed()` / `try_push()` linearizability (`LF-B5`).
+        assert!(!tiny0.is_closed());
+        tiny0.try_push(7).unwrap();
+        tiny0.close();
+        assert!(tiny0.is_closed());
+        assert_eq!(tiny0.try_push(8), Err(PushError::Closed(8)));
+        assert_eq!(tiny0.close_and_drain(), 1);
+        assert_eq!(tiny0.close_and_drain(), 0);
+
+        // `pop_while_single_consumer`: predicate stop + unwind drops only popped prefix.
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let ring = BoundedMpmcRing::<DropItem>::with_capacity(8);
+            for seq in 0..6usize {
+                ring.try_push(DropItem {
+                    seq,
+                    drops: Arc::clone(&drops),
+                })
+                .unwrap();
+            }
+
+            let mut out = [const { MaybeUninit::<DropItem>::uninit() }; 6];
+            // SAFETY: Single-threaded test holds exclusive consumer access.
+            let taken = unsafe { ring.pop_while_single_consumer(&mut out, |item| item.seq < 2) };
+            assert_eq!(taken, 2);
+            for (expected, slot) in out.iter_mut().take(taken).enumerate() {
+                // SAFETY: `0..taken` were initialized.
+                let item = unsafe { slot.assume_init_read() };
+                assert_eq!(item.seq, expected);
+            }
+            assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+            // Panic on item seq == 4 after consuming seq 2 and 3.
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: Exclusive single consumer.
+                unsafe {
+                    ring.pop_while_single_consumer(&mut out, |item| {
+                        assert!(item.seq != 4, "injected predicate panic");
+                        true
+                    })
+                }
+            }));
+            assert!(unwind.is_err());
+            // Items 2 and 3 were dropped by `HeadCommitGuard` on unwind; 4 and 5 stay queued.
+            assert_eq!(drops.load(Ordering::Relaxed), 4);
+            // SAFETY: Exclusive single consumer.
+            let next = unsafe { ring.pop_single_consumer() }.expect("seq 4 must remain");
+            assert_eq!(next.seq, 4);
+            drop(next);
+            assert_eq!(drops.load(Ordering::Relaxed), 5);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    #[should_panic(expected = "MAX_MPMC_RING_CAPACITY")]
+    fn lf_b5_with_capacity_exceeding_max_panics() {
+        let _ = BoundedMpmcRing::<u8>::with_capacity(MAX_MPMC_RING_CAPACITY + 1);
     }
 }

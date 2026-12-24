@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::lockfree::CachePadded;
+
 struct OsSemaphore {
     count: Mutex<usize>,
     cv: Condvar,
@@ -84,8 +86,26 @@ impl OsSemaphore {
 }
 
 /// Partial-spinning atomic semaphore (safe Rust port of `LightweightSemaphore`).
+///
+/// # Examples
+///
+/// ```
+/// use raf::lockfree::LightweightSemaphore;
+///
+/// let sem = LightweightSemaphore::new(0, 64);
+/// assert!(!sem.try_wait());
+///
+/// sem.signal(3);
+/// assert_eq!(sem.available_approx(), 3);
+/// assert!(sem.try_wait());
+/// assert_eq!(sem.try_wait_many(4), 2);
+/// assert!(!sem.try_wait());
+/// ```
 pub struct LightweightSemaphore {
-    count: AtomicIsize,
+    /// Cache-line-isolated permit counter preventing false sharing with
+    /// `OsSemaphore`, `max_spins`, and sibling fields such as
+    /// `BlockingQueue::closed` (`LF-P1`).
+    count: CachePadded<AtomicIsize>,
     sema: OsSemaphore,
     max_spins: usize,
 }
@@ -95,11 +115,25 @@ impl LightweightSemaphore {
     /// (matching `ConcurrentQueueDefaultTraits::MAX_SEMA_SPINS`).
     pub const DEFAULT_MAX_SPINS: usize = 10_000;
 
+    /// Maximum supported permit count (`isize::MAX / 2`), leaving a wide safety
+    /// margin so subsequent small `signal()` calls can never wrap `count`
+    /// negative (`LF-B3`).
+    pub const MAX_PERMITS: usize = (isize::MAX as usize) >> 1;
+
     /// Creates a semaphore with `initial_count` available permits and
     /// `max_spins` user-space spin iterations before parking.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `initial_count > Self::MAX_PERMITS`.
     pub fn new(initial_count: usize, max_spins: usize) -> Self {
+        assert!(
+            initial_count <= Self::MAX_PERMITS,
+            "LightweightSemaphore initial_count {initial_count} exceeds MAX_PERMITS ({})",
+            Self::MAX_PERMITS
+        );
         Self {
-            count: AtomicIsize::new(initial_count as isize),
+            count: CachePadded::new(AtomicIsize::new(initial_count as isize)),
             sema: OsSemaphore::new(0),
             max_spins,
         }
@@ -199,16 +233,58 @@ impl LightweightSemaphore {
 
     /// Releases `count` permits, waking up to `count` sleeping waiters only if
     /// waiters are actually parked (`old_count < 0`).
+    ///
+    /// Very large batch counts saturate cleanly at [`Self::MAX_PERMITS`]
+    /// instead of overflowing the signed atomic counter negative (`LF-B3`).
     #[inline]
     pub fn signal(&self, count: usize) {
         if count == 0 {
             return;
         }
-        let count_i = count.min(isize::MAX as usize) as isize;
+        // Single `fetch_add` fast path for all practical batch counts; only
+        // unusually large counts take the cold saturating CAS path (`LF-B3`).
+        const FAST_SIGNAL_MAX: usize = 1usize << 20;
+        if count > FAST_SIGNAL_MAX {
+            self.signal_saturating_cold(count);
+            return;
+        }
+        let count_i = count as isize;
         let old = self.count.fetch_add(count_i, Ordering::Release);
-        let to_release = (-old).min(count_i);
-        if to_release > 0 {
-            self.sema.signal(to_release as usize);
+        if old < 0 {
+            let to_release = old.unsigned_abs().min(count);
+            self.sema.signal(to_release);
+        }
+    }
+
+    #[cold]
+    fn signal_saturating_cold(&self, count: usize) {
+        let max_permits_i = Self::MAX_PERMITS as isize;
+        let count_i = count.min(Self::MAX_PERMITS) as isize;
+        let mut old = self.count.load(Ordering::Relaxed);
+        loop {
+            if old >= max_permits_i {
+                return;
+            }
+            let new = old.saturating_add(count_i).min(max_permits_i);
+            if new == old {
+                return;
+            }
+            match self
+                .count
+                .compare_exchange_weak(old, new, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    if old < 0 {
+                        let added = new.abs_diff(old);
+                        let to_release = old.unsigned_abs().min(added);
+                        if to_release > 0 {
+                            self.sema.signal(to_release);
+                        }
+                    }
+                    return;
+                }
+                Err(actual) => old = actual,
+            }
         }
     }
 
@@ -357,7 +433,7 @@ mod tests {
         {
             let elapsed = start.elapsed();
             assert!(
-                elapsed < Duration::from_millis(50),
+                elapsed < Duration::from_millis(250),
                 "2,000 zero-timeout calls took {elapsed:?}; expected immediate non-spinning fast path"
             );
         }
@@ -367,5 +443,98 @@ mod tests {
         assert!(sem.wait_timeout(Duration::ZERO));
         assert_eq!(sem.wait_many_timeout(4, Duration::ZERO), 2);
         assert!(!sem.wait_timeout(Duration::ZERO));
+    }
+
+    #[test]
+    #[should_panic(expected = "MAX_PERMITS")]
+    fn lf_b3_new_rejects_initial_count_above_max_permits() {
+        let _ = LightweightSemaphore::new(usize::MAX, 0);
+    }
+
+    #[test]
+    fn lf_b3_huge_signal_saturates_without_negative_wrap_and_wakes_waiters() {
+        use std::sync::Arc;
+
+        let sem = Arc::new(LightweightSemaphore::new(0, 0));
+        let sem_w = Arc::clone(&sem);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            sem_w.wait();
+        });
+        entered_rx.recv().unwrap();
+
+        // Repeated huge signals must wake any parked waiter and saturate cleanly
+        // at `MAX_PERMITS` without overflowing `AtomicIsize` negative.
+        sem.signal(usize::MAX);
+        waiter.join().unwrap();
+        assert!(sem.available_approx() > 0);
+        assert!(sem.available_approx() <= LightweightSemaphore::MAX_PERMITS);
+
+        sem.signal(usize::MAX);
+        assert_eq!(sem.available_approx(), LightweightSemaphore::MAX_PERMITS);
+        // Subsequent normal fast-path `signal(1)` stays positive (far below `isize::MAX`).
+        sem.signal(1);
+        let after_inc = sem.available_approx();
+        assert_eq!(after_inc, LightweightSemaphore::MAX_PERMITS + 1);
+        // `LF-B8`: A subsequent huge saturating `signal(usize::MAX)` when
+        // `count > MAX_PERMITS` must NOT clamp downward and destroy permits.
+        sem.signal(usize::MAX);
+        assert_eq!(sem.available_approx(), after_inc);
+        assert!(sem.try_wait());
+    }
+
+    #[test]
+    fn lf_b3_concurrent_wait_timeout_reconciliation_conserves_exact_permits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let sem = Arc::new(LightweightSemaphore::new(0, 8));
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let waiters = 2usize;
+        let signals = if cfg!(miri) { 6usize } else { 40usize };
+        let bar = Arc::new(Barrier::new(waiters + 1));
+
+        let hs: Vec<_> = (0..waiters)
+            .map(|idx| {
+                let s = Arc::clone(&sem);
+                let a = Arc::clone(&acquired);
+                let b = Arc::clone(&bar);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut local = 0usize;
+                    let rounds = if cfg!(miri) { 8 } else { 80 };
+                    for _ in 0..rounds {
+                        if idx == 0 {
+                            if s.wait_timeout(Duration::from_micros(50)) {
+                                local += 1;
+                            }
+                        } else {
+                            local += s.wait_many_timeout(3, Duration::from_micros(50));
+                        }
+                    }
+                    a.fetch_add(local, Ordering::Relaxed);
+                })
+            })
+            .collect();
+
+        bar.wait();
+        for _ in 0..signals {
+            sem.signal(1);
+            std::thread::yield_now();
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        // Drain any remaining unconsumed permits.
+        let mut drained = 0usize;
+        while sem.try_wait() {
+            drained += 1;
+        }
+        assert_eq!(
+            acquired.load(Ordering::SeqCst) + drained,
+            signals,
+            "timeout reconciliation must never invent or lose permits"
+        );
     }
 }

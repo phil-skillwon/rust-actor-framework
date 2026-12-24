@@ -164,6 +164,8 @@ pub mod internal {
     }
 
     #[cfg(loom)]
+    pub use crate::lockfree::free_list::{FreeList, FreeListHeader, FreeListNode};
+    #[cfg(loom)]
     pub use crate::lockfree::sharded_mpsc::loom_mpsc_seal::LoomMpscQueue;
     pub use crate::mailbox::envelope::Priority;
     #[cfg(loom)]

@@ -126,6 +126,7 @@ pub enum DownStormProto {
 
 struct DownStormActor {
     release: Arc<Notify>,
+    watched: Arc<AtomicUsize>,
     downs: Arc<AtomicUsize>,
     holds: Arc<AtomicUsize>,
 }
@@ -148,6 +149,7 @@ impl DownStormProtoHandler for DownStormActor {
 
     async fn handle_watch(&mut self, ctx: &mut Context<Self>, target: ActorRef<StrictProto>) {
         ctx.monitor(&target);
+        self.watched.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -246,6 +248,7 @@ async fn protocol_macro_mailbox_policies_and_heterogeneous_actor_refs() {
 async fn bounded_ring_actor_enforces_exact_capacity_and_survives_down_storm() {
     let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
     let release = Arc::new(Notify::new());
+    let watched = Arc::new(AtomicUsize::new(0));
     let downs = Arc::new(AtomicUsize::new(0));
     let holds = Arc::new(AtomicUsize::new(0));
 
@@ -253,6 +256,7 @@ async fn bounded_ring_actor_enforces_exact_capacity_and_survives_down_storm() {
         .spawn_ready_with_options(
             DownStormActor {
                 release: Arc::clone(&release),
+                watched: Arc::clone(&watched),
                 downs: Arc::clone(&downs),
                 holds: Arc::clone(&holds),
             },
@@ -271,14 +275,21 @@ async fn bounded_ring_actor_enforces_exact_capacity_and_survives_down_storm() {
             .unwrap();
         targets.push(t);
     }
-    // Wait briefly so all 30 Watch messages are processed before stalling the actor.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Wait deterministically until all 30 Watch messages have been processed
+    // (eliminates 40ms sleep race on loaded 2-core CI runners).
+    let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while watched.load(Ordering::Acquire) < 30 && tokio::time::Instant::now() < watch_deadline {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(watched.load(Ordering::Acquire), 30);
 
     // Stall watcher inside handle_hold(0), then fill exact business capacity (2)!
     anon_mail(DownStormProto::Hold).send(&watcher).unwrap();
-    while holds.load(Ordering::Acquire) == 0 {
+    let hold_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while holds.load(Ordering::Acquire) == 0 && tokio::time::Instant::now() < hold_deadline {
         tokio::task::yield_now().await;
     }
+    assert_eq!(holds.load(Ordering::Acquire), 1);
     anon_mail(DownStormProto::Hold).send(&watcher).unwrap();
     anon_mail(DownStormProto::Hold).send(&watcher).unwrap();
     // 3rd queued business message MUST fail immediately with MailboxFull!
@@ -287,10 +298,15 @@ async fn bounded_ring_actor_enforces_exact_capacity_and_survives_down_storm() {
 
     // Kill all 30 monitored targets while the 2-slot BoundedRing mailbox is FULL
     // (exceeding the 16-slot ring into the strict-FIFO spillover queue!).
+    let target_addrs: Vec<_> = targets.iter().map(ActorRef::addr).collect();
     for t in targets {
         t.kill();
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    for addr in target_addrs {
+        tokio::time::timeout(Duration::from_secs(5), sys.wait_actor_done(addr))
+            .await
+            .expect("killed target actor must terminate before releasing stalled watcher");
+    }
 
     // Release stalled handler; all 30 ordered `Down` barriers MUST be delivered!
     release.notify_one();

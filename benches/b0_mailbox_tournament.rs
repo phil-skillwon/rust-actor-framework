@@ -1753,6 +1753,97 @@ fn run_lockfree_infra_benchmarks(trials: usize, scale: usize) -> Vec<InfraBenchR
         median_mops: blocking_4p4c,
     });
 
+    // 5. BlockingQueue 4p4c explicit consumer-token bulk-64 (`LF-P1`)
+    let blocking_4p4c_token = {
+        let producers = 4usize;
+        let consumers = 4usize;
+        let per_prod = (400_000 / scale) / producers;
+        let actual_total = per_prod * producers;
+        let run_once = || {
+            let q = Arc::new(BlockingQueue::<BenchEnvelope>::new());
+            let bar = Arc::new(Barrier::new(producers + consumers + 1));
+
+            let p_handles: Vec<_> = (0..producers)
+                .map(|pid| {
+                    let q = Arc::clone(&q);
+                    let b = Arc::clone(&bar);
+                    thread::spawn(move || {
+                        let mut tok = q.producer_token();
+                        b.wait();
+                        let mut sent = 0usize;
+                        while sent < per_prod {
+                            let n = (per_prod - sent).min(64);
+                            let base = sent;
+                            sent += q.push_bulk_with_token(
+                                &mut tok,
+                                (0..n).map(|i| {
+                                    BenchEnvelope::new(
+                                        pid as u16,
+                                        (base + i) as u32,
+                                        Priority::Normal,
+                                    )
+                                }),
+                            );
+                        }
+                    })
+                })
+                .collect();
+
+            let c_handles: Vec<_> = (0..consumers)
+                .map(|_| {
+                    let q = Arc::clone(&q);
+                    let b = Arc::clone(&bar);
+                    thread::spawn(move || {
+                        let mut ctok = q.consumer_token();
+                        let mut buf = Vec::with_capacity(64);
+                        let mut sum = 0u64;
+                        let mut count = 0usize;
+                        b.wait();
+                        loop {
+                            buf.clear();
+                            let n = q.wait_pop_bulk_with_token(&mut ctok, &mut buf, 64);
+                            if n == 0 {
+                                break;
+                            }
+                            for env in buf.drain(..) {
+                                sum = sum.wrapping_add(env.payload[0]);
+                            }
+                            count += n;
+                        }
+                        (count, sum)
+                    })
+                })
+                .collect();
+
+            bar.wait();
+            let t0 = Instant::now();
+            for h in p_handles {
+                h.join().unwrap();
+            }
+            q.close();
+            let mut total_got = 0usize;
+            let mut sum = 0u64;
+            for h in c_handles {
+                let (c, s) = h.join().unwrap();
+                total_got += c;
+                sum = sum.wrapping_add(s);
+            }
+            let elapsed = t0.elapsed();
+            assert_eq!(total_got, actual_total);
+            black_box(sum);
+            (actual_total as f64) / elapsed.as_secs_f64() / 1_000_000.0
+        };
+        let _ = run_once();
+        let mut samples: Vec<f64> = (0..trials).map(|_| run_once()).collect();
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    };
+    println!("  blocking_queue_4p4c_tok64   : {blocking_4p4c_token:>8.2} Mmsg/s");
+    out.push(InfraBenchResult {
+        name: "blocking_queue_4p4c_tok64",
+        median_mops: blocking_4p4c_token,
+    });
+
     out
 }
 

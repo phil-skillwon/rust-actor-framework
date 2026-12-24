@@ -74,7 +74,7 @@ struct SubQueueRecyclePool {
 }
 
 impl SubQueueRecyclePool {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             implicit: FreeList::new(),
             explicit: FreeList::new(),
@@ -204,21 +204,35 @@ struct ConsumerSide<T> {
     has_popped: bool,
 }
 
+/// Zero-sized 64-byte alignment separator for `#[repr(C)]` cache-line boundaries.
+#[repr(align(64))]
+struct Align64;
+
 #[repr(C, align(64))]
 struct MpscSubQueue<T> {
-    // Producer-exclusive cache line
+    // Cache Line 0: Producer-exclusive hot fields (40B)
     tail_idx: AtomicUsize,
     push_state: AtomicU8,
     prod: UnsafeCell<ProducerSide<T>>,
-    // Consumer-exclusive cache line (isolated from producer writes):
+    // Cache Line 1: Consumer-exclusive hot fields + read-only list link (40B, `LF-P2`).
     // `head_idx` is atomic so any thread can safely call `has_items()` / `len_approx()`
     // without data races while the sole consumer updates it with a single store.
-    head_idx: CachePadded<AtomicUsize>,
+    _cons_pad: Align64,
+    head_idx: AtomicUsize,
     cons: UnsafeCell<ConsumerSide<T>>,
-    // Intrusive lock-free producer list link + O(1) recycle / parked-empty state
     next_prod: AtomicPtr<MpscSubQueue<T>>,
+    // Cache Line 2: Cold thread-exit/token reclamation header (isolated from consumer writes)
+    _recycle_pad: Align64,
     recycle_link: RecycleSubLink,
 }
+
+#[cfg(not(loom))]
+const _: () = {
+    assert!(std::mem::offset_of!(MpscSubQueue<()>, head_idx) == 64);
+    assert!(std::mem::offset_of!(MpscSubQueue<()>, next_prod) < 128);
+    assert!(std::mem::offset_of!(MpscSubQueue<()>, recycle_link) == 128);
+    assert!(std::mem::size_of::<MpscSubQueue<()>>() == 192);
+};
 
 struct HashKvp {
     key: AtomicU64,
@@ -313,6 +327,23 @@ struct ConsumerCursor<T> {
 ///
 /// For compile-time-safe single-consumer enforcement, use [`ShardedMpsc::channel`],
 /// which returns `(ShardedMpscSender<T>, ShardedMpscReceiver<T>)`.
+///
+/// # Examples
+///
+/// ```
+/// use raf::lockfree::ShardedMpsc;
+///
+/// let (tx, mut rx) = ShardedMpsc::<u32>::channel();
+/// tx.push(1).unwrap();
+///
+/// let mut dedicated = tx.dedicated_sender();
+/// assert_eq!(dedicated.push_bulk([2, 3, 4]), 3);
+///
+/// let mut got = Vec::new();
+/// assert_eq!(rx.pop_bulk(&mut got, 8), 4);
+/// got.sort_unstable();
+/// assert_eq!(got, vec![1, 2, 3, 4]);
+/// ```
 pub struct ShardedMpsc<T> {
     producer_hash: AtomicPtr<ProducerHash>,
     resize_lock: AtomicBool,
@@ -732,7 +763,6 @@ impl<T> ShardedMpsc<T> {
         if max == 0 {
             return 0;
         }
-        out.reserve(max.min(64));
         let mut total = 0usize;
         while total < max {
             let chunk = (max - total).min(64);
@@ -780,11 +810,6 @@ impl<T> ShardedMpsc<T> {
         unsafe { self.close_and_drain_unchecked_with(|_| {}) }
     }
 
-    /// Returns `true` if at least one producer sub-queue currently holds a
-    /// queued item.
-    ///
-    /// Safe to call from any thread (including Dekker `SeqCst` double-checks
-    /// before parking the consumer).
     /// Single-consumer conditional prefix batch pop (`PERF-05`), inspecting each
     /// ready `&T` in FIFO order within its sub-queue and stopping BEFORE the
     /// first item for which `take(&item)` returns `false`.
@@ -925,6 +950,11 @@ impl<T> ShardedMpsc<T> {
         out_guard.popped
     }
 
+    /// Returns `true` if at least one producer sub-queue currently holds a
+    /// queued item.
+    ///
+    /// Safe to call from any thread (including Dekker `SeqCst` double-checks
+    /// before parking the consumer).
     #[inline]
     pub fn has_items(&self) -> bool {
         let mut p = untag_sub_ptr(self.producer_list_head.load(Ordering::Acquire));
@@ -1100,13 +1130,15 @@ impl<T> ShardedMpsc<T> {
                 local_tail: 0,
                 has_pushed: false,
             }),
-            head_idx: CachePadded::new(AtomicUsize::new(0)),
+            _cons_pad: Align64,
+            head_idx: AtomicUsize::new(0),
             cons: UnsafeCell::new(ConsumerSide {
                 head_block: initial_block,
                 cached_tail: 0,
                 has_popped: false,
             }),
             next_prod: AtomicPtr::new(ptr::null_mut()),
+            _recycle_pad: Align64,
             recycle_link: RecycleSubLink {
                 lifecycle: AtomicUsize::new(LIFE_ACTIVE),
                 is_implicit,
@@ -1284,7 +1316,7 @@ impl<T> ShardedMpsc<T> {
             let cf = &mut *sub.cons.get();
             let mut head = sub.head_idx.load(Ordering::Relaxed);
             let mut avail = cf.cached_tail.wrapping_sub(head);
-            if avail == 0 {
+            if avail < max {
                 let latest_tail = sub.tail_idx.load(Ordering::Acquire);
                 cf.cached_tail = latest_tail;
                 avail = latest_tail.wrapping_sub(head);
@@ -1335,7 +1367,7 @@ impl<T> ShardedMpsc<T> {
             let cf = &mut *sub.cons.get();
             let head = sub.head_idx.load(Ordering::Relaxed);
             let mut avail = cf.cached_tail.wrapping_sub(head);
-            if avail == 0 {
+            if avail < max {
                 let latest_tail = sub.tail_idx.load(Ordering::Acquire);
                 cf.cached_tail = latest_tail;
                 avail = latest_tail.wrapping_sub(head);
@@ -1831,7 +1863,8 @@ impl<T> Drop for ShardedMpscDedicatedSender<T> {
     }
 }
 
-/// Safe single-consumer receiver half of a [`ShardedMpsc::channel`] (`Send`, `!Sync`).
+/// Safe single-consumer receiver half of a [`ShardedMpsc::channel`] (`Send + Sync`;
+/// all dequeue operations require `&mut self`, while `&self` methods are atomic queries).
 pub struct ShardedMpscReceiver<T> {
     queue: Arc<ShardedMpsc<T>>,
 }
@@ -1852,7 +1885,11 @@ impl<T> ShardedMpscReceiver<T> {
         unsafe { self.queue.pop_bulk_unchecked(out, max) }
     }
 
-    /// Returns `true` if at least one producer sub-queue currently holds a queued item.
+    /// Returns `true` if at least one producer sub-queue currently holds a
+    /// queued item.
+    ///
+    /// Safe to call from any thread (including Dekker `SeqCst` double-checks
+    /// before parking the consumer).
     #[inline]
     pub fn has_items(&self) -> bool {
         self.queue.has_items()
@@ -2078,6 +2115,41 @@ mod tests {
             assert_eq!(drops.load(Ordering::Relaxed), 33);
         }
         assert_eq!(drops.load(Ordering::Relaxed), 70);
+    }
+
+    #[test]
+    fn lf_p2_batch_pop_refreshes_tail_when_cached_avail_below_max() {
+        let mut q = ShardedMpsc::<usize>::new();
+        let mut tok = q.producer_token();
+        assert_eq!(tok.push_bulk(0..40), 40);
+
+        // First batch populates `cached_tail = 40` and consumes 30 (`avail = 10`).
+        let mut buf30: [MaybeUninit<usize>; 30] = [const { MaybeUninit::uninit() }; 30];
+        // SAFETY: Single-threaded test holds exclusive consumer access.
+        assert_eq!(unsafe { q.pop_batch_unchecked_into(&mut buf30) }, 30);
+        for (i, slot) in buf30.iter().enumerate() {
+            // SAFETY: `pop_batch_unchecked_into` initialized all 30 slots.
+            assert_eq!(unsafe { slot.assume_init() }, i);
+        }
+
+        // Producer pushes 60 more items (`tail_idx = 100`) while `cached_tail` is still 40.
+        assert_eq!(tok.push_bulk(40..100), 60);
+
+        // Requesting a 32-item batch must refresh `tail_idx` because cached `avail (10) < max (32)`,
+        // returning a full 32-item batch instead of a truncated 10-item micro-batch (`LF-P2`).
+        let mut buf32: [MaybeUninit<usize>; 32] = [const { MaybeUninit::uninit() }; 32];
+        // SAFETY: Single-threaded test holds exclusive consumer access.
+        assert_eq!(unsafe { q.pop_batch_unchecked_into(&mut buf32) }, 32);
+        for (i, slot) in buf32.iter().enumerate() {
+            // SAFETY: `pop_batch_unchecked_into` initialized all 32 slots.
+            assert_eq!(unsafe { slot.assume_init() }, 30 + i);
+        }
+
+        drop(tok);
+        let mut rem = Vec::new();
+        assert_eq!(q.pop_bulk(&mut rem, 100), 38);
+        assert_eq!(rem, (62..100).collect::<Vec<_>>());
+        assert!(q.is_empty());
     }
 }
 

@@ -1115,4 +1115,113 @@ mod tests {
         }
         assert_eq!(drops2.load(Ordering::SeqCst), 48);
     }
+
+    #[test]
+    fn zst_with_drop_and_overaligned_128_roundtrip_miri_safe() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Drop-counted Zero-Sized Type (`size_of == 0`, `needs_drop == true`).
+        static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct TrackedZst;
+        impl Drop for TrackedZst {
+            fn drop(&mut self) {
+                ZST_DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(std::mem::size_of::<TrackedZst>(), 0);
+
+        let before = ZST_DROPS.load(Ordering::Relaxed);
+        {
+            // SpscRing<TrackedZst>
+            let (mut tx, mut rx) = SpscRing::<TrackedZst>::channel(4);
+            assert_eq!(tx.push_bulk((0..4).map(|_| TrackedZst)), 4);
+            assert!(rx.pop().is_some());
+            // Remaining 3 dropped in `SpscRing::drop`.
+        }
+        {
+            // BoundedMpmcRing<TrackedZst>
+            let ring = BoundedMpmcRing::<TrackedZst>::with_capacity(4);
+            for _ in 0..4 {
+                ring.try_push(TrackedZst).unwrap();
+            }
+            assert!(ring.try_pop().is_some());
+            // Remaining 3 dropped in `BoundedMpmcRing::drop`.
+        }
+        {
+            // ShardedMpsc<TrackedZst> across 32-slot block boundary (40 items)
+            let mut q = ShardedMpsc::<TrackedZst>::new();
+            {
+                let mut tok = q.producer_token();
+                assert_eq!(tok.push_bulk((0..40).map(|_| TrackedZst)), 40);
+            }
+            let mut out = Vec::new();
+            assert_eq!(q.pop_bulk(&mut out, 10), 10);
+            drop(out);
+            // Remaining 30 dropped in `ShardedMpsc::drop`.
+        }
+        {
+            // ShardedMpmc<TrackedZst> across 32-slot block boundary (40 items)
+            let q = ShardedMpmc::<TrackedZst>::new();
+            {
+                let mut tok = q.producer_token();
+                assert_eq!(tok.push_bulk((0..40).map(|_| TrackedZst)), 40);
+            }
+            let mut out = Vec::new();
+            assert_eq!(q.try_pop_bulk(&mut out, 10), 10);
+            drop(out);
+            // Remaining 30 dropped in `ShardedMpmc::drop`.
+        }
+        assert_eq!(ZST_DROPS.load(Ordering::Relaxed) - before, 4 + 4 + 40 + 40);
+
+        // 2. Over-aligned type (`align_of == 128`) verifying alignment preservation
+        //    across `Box<[Slot]>`, `MpscBlock`, `MpmcBlock`, and `SpscRing`.
+        #[repr(align(128))]
+        #[derive(Debug, PartialEq, Eq)]
+        struct Aligned128([u64; 16]);
+
+        let make = |v: u64| Aligned128([v; 16]);
+        assert_eq!(std::mem::align_of::<Aligned128>(), 128);
+
+        let (mut spsc_tx, mut spsc_rx) = SpscRing::<Aligned128>::channel(4);
+        spsc_tx.push(make(1)).unwrap();
+        let a = spsc_rx.pop().unwrap();
+        assert_eq!((&a as *const Aligned128 as usize) % 128, 0);
+        assert_eq!(a.0[0], 1);
+
+        let ring = BoundedMpmcRing::<Aligned128>::with_capacity(4);
+        ring.try_push(make(2)).unwrap();
+        let b = ring.try_pop().unwrap();
+        assert_eq!((&b as *const Aligned128 as usize) % 128, 0);
+        assert_eq!(b.0[0], 2);
+
+        let mut mpsc = ShardedMpsc::<Aligned128>::new();
+        mpsc.push(make(3)).unwrap();
+        let c = mpsc.pop().unwrap();
+        assert_eq!((&c as *const Aligned128 as usize) % 128, 0);
+        assert_eq!(c.0[0], 3);
+
+        let mpmc = ShardedMpmc::<Aligned128>::new();
+        mpmc.push(make(4)).unwrap();
+        let d = mpmc.try_pop().unwrap();
+        assert_eq!((&d as *const Aligned128 as usize) % 128, 0);
+        assert_eq!(d.0[0], 4);
+    }
+
+    #[test]
+    fn spsc_ring_capacity_bounds_and_zero_max_bulk() {
+        let (mut tx0, mut rx0) = SpscRing::<u32>::channel(0);
+        let (tx1, _rx1) = SpscRing::<u32>::channel(1);
+        assert_eq!(tx0.capacity(), 2);
+        assert_eq!(tx1.capacity(), 2);
+        tx0.push(42).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(rx0.pop_bulk(&mut out, 0), 0);
+        assert_eq!(rx0.pop(), Some(42));
+    }
+
+    #[test]
+    #[should_panic(expected = "MAX_SPSC_RING_CAPACITY")]
+    fn spsc_ring_capacity_exceeding_max_panics() {
+        let _ = SpscRing::<u8>::with_capacity(MAX_SPSC_RING_CAPACITY + 1);
+    }
 }

@@ -5214,6 +5214,20 @@ mod tests {
             .expect("MB-B1: parked Connecting send_async must wake immediately on promotion")
             .unwrap()
             .unwrap();
+        assert_eq!(
+            cli.remote_manager()
+                .proxy_registry()
+                .connecting_space_slot(srv.node_id())
+                .waiter_count(),
+            0
+        );
+        assert_eq!(
+            cli.remote_manager()
+                .proxy_registry()
+                .connecting_space_slot(srv.node_id())
+                .async_byte_waiter_count(),
+            0
+        );
 
         let deliver_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while received.load(Ordering::Acquire) < 3 && tokio::time::Instant::now() < deliver_deadline

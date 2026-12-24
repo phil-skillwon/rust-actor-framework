@@ -94,6 +94,10 @@ enum HandleState<'c> {
     Done,
 }
 
+#[cfg(feature = "remote")]
+type RemoteReplyDecodeFn<R> =
+    fn(&mut &[u8], &mut crate::codec::DecodeCtx<'_>) -> Result<R, ActorError>;
+
 /// Handle to an in-flight request initiated from a [`crate::BlockingCtx`] or
 /// `ScopedActor`.
 ///
@@ -101,10 +105,49 @@ enum HandleState<'c> {
 /// `&ctx` / `&scoped`, then call `.receive()` on each handle in any order.
 /// Dropping an unconsumed handle immediately cancels its pending slot, timeout
 /// timer, quota reservation, and keepalive.
-#[cfg(feature = "remote")]
-type RemoteReplyDecodeFn<R> =
-    fn(&mut &[u8], &mut crate::codec::DecodeCtx<'_>) -> Result<R, ActorError>;
-
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Add { a: i64, b: i64 }
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.blocking.req_handle")]
+/// enum CalcProto {
+///     #[request(reply = i64)]
+///     Add(Add),
+/// }
+///
+/// struct Calc;
+/// impl Actor for Calc { type Protocol = CalcProto; }
+/// impl CalcProtoHandler for Calc {
+///     fn handle_add(&mut self, _ctx: &mut Context<Self>, msg: Add) -> i64 {
+///         msg.a + msg.b
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let calc = sys.block_on(sys.spawn_ready(Calc)).unwrap();
+/// {
+///     let scoped = sys.scoped();
+///     let h1 = scoped.mail(Add { a: 1, b: 2 }).request(&calc, Duration::from_secs(5));
+///     let h2 = scoped.mail(Add { a: 10, b: 20 }).request(&calc, Duration::from_secs(5));
+///     // Receive handles in any order:
+///     assert_eq!(h2.receive().unwrap(), 30);
+///     assert_eq!(h1.receive().unwrap(), 3);
+/// }
+/// drop(calc);
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 #[must_use = "call .receive() to block for the response"]
 pub struct BlockingRequestHandle<'c, R: Send + 'static> {
     state: HandleState<'c>,
@@ -546,6 +589,49 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
 
 /// Timed mail builder for blocking endpoints returned by
 /// [`BlockingMailBuilder::delay`] or [`BlockingMailBuilder::at`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Echo(u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.blocking.delayed")]
+/// enum EchoProto {
+///     #[request(reply = u32)]
+///     Echo(Echo),
+/// }
+///
+/// struct EchoActor;
+/// impl Actor for EchoActor { type Protocol = EchoProto; }
+/// impl EchoProtoHandler for EchoActor {
+///     fn handle_echo(&mut self, _ctx: &mut Context<Self>, msg: Echo) -> u32 {
+///         msg.0
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let target = sys.block_on(sys.spawn_ready(EchoActor)).unwrap();
+/// {
+///     let scoped = sys.scoped();
+///     let req = scoped
+///         .mail(Echo(77))
+///         .delay(Duration::from_millis(5))
+///         .request(&target, Duration::from_secs(5));
+///     assert_eq!(req.receive().unwrap(), 77);
+/// }
+/// drop(target);
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct BlockingDelayedMailBuilder<'c, M> {
     endpoint: &'c dyn BlockingMailEndpoint,
     priority: Priority,
@@ -591,7 +677,7 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
             return Ok(Scheduled::cancelled());
         };
 
-        let sender_keepalive = if self.weak_self {
+        let sender_keepalive = if self.weak_self || self.endpoint.is_endpoint_closed() {
             None
         } else {
             self.endpoint.acquire_keepalive()
@@ -692,6 +778,24 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
             Err(err) => return BlockingRequestHandle::immediate_err(err),
         };
 
+        // RAII guard ensures `mid` (Scheduled quota, keepalive, and any attached
+        // delivery timer) is rolled back if a custom `Clock::schedule` panics (`BLK-B3`).
+        struct DelayedBlockingSlotGuard<'a> {
+            requester: &'a LocalRequesterCell,
+            mid: Option<MessageId>,
+        }
+        impl Drop for DelayedBlockingSlotGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.mid.take() {
+                    self.requester.cancel(id);
+                }
+            }
+        }
+        let mut slot_guard = DelayedBlockingSlotGuard {
+            requester,
+            mid: Some(mid),
+        };
+
         let priority = self.priority;
         let sender = Some(self.endpoint.sender_addr());
         let clock = sys.clock();
@@ -737,6 +841,7 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
             requester.attach_timeout(mid, timeout_sched);
         }
 
+        let _ = slot_guard.mid.take();
         BlockingRequestHandle::pending(
             self.endpoint,
             mid,

@@ -601,20 +601,6 @@ impl PendingTable {
     }
 
     #[inline]
-    pub(crate) fn take_next_ready_id(&mut self) -> Option<MessageId> {
-        self.ready_ids.pop_front()
-    }
-
-    #[inline]
-    pub(crate) fn push_back_unmatched_ready_ids(&mut self, ids: Vec<MessageId>) {
-        for id in ids {
-            if self.slab.get(id).is_some_and(|s| s.outcome.is_some()) {
-                self.ready_ids.push_back(id);
-            }
-        }
-    }
-
-    #[inline]
     fn release_quota_for_slot(&mut self, slot: &mut PendingSlot) {
         if slot.quota_released {
             return;
@@ -940,34 +926,60 @@ impl PendingTable {
         })
     }
 
-    /// Harvests a slot whose `id` was already popped via [`Self::take_next_ready_id`],
-    /// skipping redundant `O(k)` `remove_ready_id` scans (`GLM-PERF-08`).
-    pub(crate) fn poll_popped_ready_slot(
+    /// Scans `ready_ids` in-place under a single lock and harvests the first
+    /// completed slot matching any ID in `message_ids`, rotating valid unmatched
+    /// ready IDs to the back in O(1) with zero temporary `Vec` allocation (`BLK-P3`).
+    pub(crate) fn take_matching_ready_slot(
         &mut self,
-        id: MessageId,
-        cx: &mut Context<'_>,
-    ) -> PollSlotOutcome {
-        let is_ready = match self.slab.get(id) {
-            Some(slot) => slot.outcome.is_some(),
-            None => return PollSlotOutcome::Cancelled,
-        };
-        if is_ready {
-            let mut slot = self
-                .slab
-                .remove(id)
-                .expect("slot verified present just above");
-            self.release_quota_for_slot(&mut slot);
-            let outcome = slot
-                .outcome
-                .take()
-                .expect("slot outcome verified Some just above");
-            let released = slot.take_resources();
-            return PollSlotOutcome::Ready {
-                outcome,
-                _released: released,
-            };
+        message_ids: &[MessageId],
+    ) -> Option<(usize, PollSlotOutcome)> {
+        if !self.track_ready_ids || self.ready_ids.is_empty() || message_ids.is_empty() {
+            return None;
         }
-        self.poll_slot(id, cx)
+        let initial_len = self.ready_ids.len();
+        for _ in 0..initial_len {
+            let ready_mid = self.ready_ids.pop_front()?;
+            if let Some(idx) = message_ids.iter().position(|&m| m == ready_mid) {
+                let is_ready = match self.slab.get(ready_mid) {
+                    Some(slot) => slot.outcome.is_some(),
+                    None => return Some((idx, PollSlotOutcome::Cancelled)),
+                };
+                if is_ready {
+                    let mut slot = self
+                        .slab
+                        .remove(ready_mid)
+                        .expect("slot verified present just above");
+                    self.release_quota_for_slot(&mut slot);
+                    let outcome = slot
+                        .outcome
+                        .take()
+                        .expect("slot outcome verified Some just above");
+                    let released = slot.take_resources();
+                    if self.slab.len() == 0
+                        && self.ready_ids.capacity() > SLAB_IDLE_SHRINK_THRESHOLD
+                    {
+                        self.ready_ids.clear();
+                        self.ready_ids.shrink_to(SLAB_IDLE_RETAIN_SLOTS);
+                    }
+                    return Some((
+                        idx,
+                        PollSlotOutcome::Ready {
+                            outcome,
+                            _released: released,
+                        },
+                    ));
+                }
+                continue;
+            }
+            if self
+                .slab
+                .get(ready_mid)
+                .is_some_and(|s| s.outcome.is_some())
+            {
+                self.ready_ids.push_back(ready_mid);
+            }
+        }
+        None
     }
 
     /// Polls a pending slot from [`crate::request::future::RequestFuture`].
@@ -1266,6 +1278,69 @@ mod tests {
         drop(permits);
         assert_eq!(sys_quota.active_internal(), 0);
         sys_quota.release(QuotaClass::User);
+        assert_eq!(sys_quota.active_total(), 0);
+    }
+
+    #[test]
+    fn blk_p3_take_matching_ready_slot_rotates_in_place_and_preserves_unmatched_ids_miri_safe() {
+        let sys_quota = Arc::new(SystemPendingQuota::new(64));
+        let mut table = PendingTable::new(32, Arc::clone(&sys_quota));
+        table.enable_ready_queue();
+
+        // Complete 4 background slots so they sit at the front of `ready_ids`.
+        let mut bg = Vec::new();
+        for i in 0..4u32 {
+            let id = table.allocate(QuotaClass::User, None, None).unwrap();
+            let _ = table.complete(id, None, Ok(Box::new(i)));
+            bg.push(id);
+        }
+        // Allocate 3 fan-out slots and complete only the 2nd and 3rd.
+        let f0 = table.allocate(QuotaClass::User, None, None).unwrap();
+        let f1 = table.allocate(QuotaClass::User, None, None).unwrap();
+        let f2 = table.allocate(QuotaClass::User, None, None).unwrap();
+        let _ = table.complete(f1, None, Ok(Box::new(101u32)));
+        let _ = table.complete(f2, None, Ok(Box::new(102u32)));
+
+        // Non-matching subset returns None while preserving all 6 ready IDs.
+        assert!(table.take_matching_ready_slot(&[f0]).is_none());
+
+        // Matching subset harvests `f1` then `f2` via in-place rotation.
+        let (idx1, out1) = table.take_matching_ready_slot(&[f0, f1, f2]).unwrap();
+        assert_eq!(idx1, 1);
+        match out1 {
+            PollSlotOutcome::Ready { outcome, .. } => {
+                assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), 101);
+            }
+            _ => panic!("expected Ready(101)"),
+        }
+        let (idx2, out2) = table.take_matching_ready_slot(&[f0, f2]).unwrap();
+        assert_eq!(idx2, 1);
+        match out2 {
+            PollSlotOutcome::Ready { outcome, .. } => {
+                assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), 102);
+            }
+            _ => panic!("expected Ready(102)"),
+        }
+
+        // Complete `f0` and harvest via `try_take_ready_slot`.
+        let _ = table.complete(f0, None, Ok(Box::new(100u32)));
+        match table.try_take_ready_slot(f0).unwrap() {
+            PollSlotOutcome::Ready { outcome, .. } => {
+                assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), 100);
+            }
+            _ => panic!("expected Ready(100)"),
+        }
+
+        // Every background ready slot MUST still be intact!
+        for (i, id) in bg.into_iter().enumerate() {
+            match table.try_take_ready_slot(id).unwrap() {
+                PollSlotOutcome::Ready { outcome, .. } => {
+                    assert_eq!(*outcome.unwrap().downcast::<u32>().unwrap(), i as u32);
+                }
+                _ => panic!("expected preserved background Ready({i})"),
+            }
+        }
+        assert_eq!(table.stored_len(), 0);
         assert_eq!(sys_quota.active_total(), 0);
     }
 }

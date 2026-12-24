@@ -35,6 +35,8 @@ use crate::runtime::{ActorSystem, DetachedHandle, Scheduled, TaskFailed};
 
 // ── Audited Unsafe Hot-Path #3: Single-Task Zero-Oneshot Requester Cell ──────
 
+pub(crate) type MatchedReadySlot = (usize, Result<Box<dyn Any + Send>, RequestError>);
+
 struct SpinUnlockGuard<'a>(&'a AtomicBool);
 
 impl Drop for SpinUnlockGuard<'_> {
@@ -172,18 +174,6 @@ impl LocalRequesterCell {
     }
 
     #[inline]
-    pub(crate) fn take_next_ready_id(&self) -> Option<MessageId> {
-        self.with_mut(PendingTable::take_next_ready_id)
-    }
-
-    #[inline]
-    pub(crate) fn push_back_unmatched_ready_ids(&self, ids: Vec<MessageId>) {
-        if !ids.is_empty() {
-            self.with_mut(|t| t.push_back_unmatched_ready_ids(ids));
-        }
-    }
-
-    #[inline]
     pub(crate) fn try_reserve_external_user_slot(&self) -> Result<(), RequestError> {
         self.with_mut(PendingTable::try_reserve_external_user_slot)
     }
@@ -304,24 +294,22 @@ impl LocalRequesterCell {
         }
     }
 
-    /// Harvests a ready slot whose `id` was already popped via [`Self::take_next_ready_id`] (`GLM-PERF-08`).
+    /// Scans `ready_ids` in-place under a single lock and harvests the first
+    /// completed slot matching any ID in `message_ids`, dropping released
+    /// resources strictly outside the spinlock (`BLK-P3`).
     #[inline]
-    pub(crate) fn poll_popped_ready_slot(
+    pub(crate) fn take_matching_ready_slot(
         &self,
-        id: MessageId,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<Box<dyn Any + Send>, RequestError>> {
-        let res = self.with_mut(|t| t.poll_popped_ready_slot(id, cx));
+        message_ids: &[MessageId],
+    ) -> Option<MatchedReadySlot> {
+        let (idx, res) = self.with_mut(|t| t.take_matching_ready_slot(message_ids))?;
         match res {
-            PollSlotOutcome::Pending { _replaced_waker } => {
-                drop(_replaced_waker);
-                Poll::Pending
-            }
             PollSlotOutcome::Ready { outcome, _released } => {
                 drop(_released);
-                Poll::Ready(outcome)
+                Some((idx, outcome))
             }
-            PollSlotOutcome::Cancelled => Poll::Ready(Err(RequestError::SystemShutdown)),
+            PollSlotOutcome::Cancelled => Some((idx, Err(RequestError::SystemShutdown))),
+            PollSlotOutcome::Pending { .. } => None,
         }
     }
 

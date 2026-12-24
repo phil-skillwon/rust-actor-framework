@@ -528,6 +528,7 @@ impl<'c, M> DelayedMailBuilder<'c, M> {
             None
         } else {
             self.sender_header
+                .filter(|h| !h.is_closed())
                 .map(LocalWeakHeader::acquire_host_strong_keepalive)
         };
 
@@ -635,6 +636,24 @@ impl<'c, M> DelayedMailBuilder<'c, M> {
             Err(err) => return RequestFuture::immediate_err(err),
         };
 
+        // RAII guard ensures `mid` (Scheduled quota, keepalive, and any attached
+        // delivery timer) is cancelled if a custom `Clock::schedule` panics (`BLK-B3`).
+        struct DelayedReqSlotGuard<'a> {
+            requester: &'a LocalRequesterCell,
+            mid: Option<MessageId>,
+        }
+        impl Drop for DelayedReqSlotGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.mid.take() {
+                    self.requester.cancel(id);
+                }
+            }
+        }
+        let mut slot_guard = DelayedReqSlotGuard {
+            requester,
+            mid: Some(mid),
+        };
+
         let priority = self.priority;
         let sender = self.sender;
         let clock = self.system.clock();
@@ -693,6 +712,7 @@ impl<'c, M> DelayedMailBuilder<'c, M> {
             requester.attach_timeout(mid, timeout_sched);
         }
 
+        let _ = slot_guard.mid.take();
         RequestFuture::pending(
             requester,
             mid,

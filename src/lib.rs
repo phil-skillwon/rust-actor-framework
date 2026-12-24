@@ -168,6 +168,8 @@ pub mod internal {
     pub use crate::mailbox::envelope::Priority;
     #[cfg(loom)]
     pub use crate::mailbox::queue_backend::{SingleConsumerWaker, SingleNotified};
+    #[cfg(loom)]
+    pub use crate::mailbox::waker::BlockingParker;
     pub use crate::runtime::clock::TokioClock;
     #[cfg(loom)]
     pub use crate::runtime::control_block::{DecStrongOutcome, ParkDecision, RefCountCore};

@@ -1,88 +1,246 @@
 //! Unified safe wakeup slot supporting both event-based Tokio actor tasks and
 //! dedicated OS-thread `BlockingActor` / `ScopedActor` waiters.
 
-use std::sync::{Arc, Condvar, Mutex, Weak};
+#[cfg(loom)]
+mod parker_sync {
+    pub(crate) use loom::sync::atomic::{AtomicU8, Ordering};
+    pub(crate) use loom::sync::{Condvar, Mutex};
+}
+
+#[cfg(not(loom))]
+mod parker_sync {
+    pub(crate) use std::sync::atomic::{AtomicU8, Ordering};
+    pub(crate) use std::sync::{Condvar, Mutex};
+}
+
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::mailbox::queue_backend::{SingleConsumerWaker, SingleNotified};
 
-/// Blocking OS-thread parker backed by `Mutex<bool> + Condvar`.
+const PARKER_EMPTY: u8 = 0;
+const PARKER_NOTIFIED: u8 = 1;
+const PARKER_PARKED: u8 = 2;
+
+/// Blocking OS-thread parker backed by a 3-state lock-free atomic state machine
+/// (`EMPTY` / `NOTIFIED` / `PARKED`) with a slow-path `Mutex<()> + Condvar`.
 ///
-/// Immune to lost wakeups and safe against unrelated `thread::unpark` calls.
+/// - `wake()` never locks the mutex unless the consumer is actually `PARKED`.
+/// - `wait()` / `wait_until()` consume an existing `NOTIFIED` permit lock-free.
+/// - Immune to lost wakeups and safe against unrelated `thread::unpark` calls.
 #[derive(Debug)]
-pub(crate) struct BlockingParker {
-    notified: Mutex<bool>,
-    cvar: Condvar,
+pub struct BlockingParker {
+    state: parker_sync::AtomicU8,
+    mu: parker_sync::Mutex<()>,
+    cvar: parker_sync::Condvar,
 }
 
 impl BlockingParker {
+    #[cfg(not(loom))]
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            notified: Mutex::new(false),
-            cvar: Condvar::new(),
+            state: parker_sync::AtomicU8::new(PARKER_EMPTY),
+            mu: parker_sync::Mutex::new(()),
+            cvar: parker_sync::Condvar::new(),
         }
     }
 
+    #[cfg(loom)]
     #[inline]
-    pub(crate) fn wake(&self) {
-        let mut flag = self
-            .notified
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*flag {
-            *flag = true;
+    pub fn new() -> Self {
+        Self {
+            state: parker_sync::AtomicU8::new(PARKER_EMPTY),
+            mu: parker_sync::Mutex::new(()),
+            cvar: parker_sync::Condvar::new(),
+        }
+    }
+
+    /// Publishes a wake permit and wakes a parked consumer thread if present.
+    ///
+    /// Executes an unconditional `SeqCst` swap to preserve full Dekker ordering
+    /// against `wait()` and `clear_permit()`, and touches `self.mu` / `self.cvar`
+    /// strictly when the prior state was `PARKER_PARKED`.
+    #[inline]
+    pub fn wake(&self) {
+        if self
+            .state
+            .swap(PARKER_NOTIFIED, parker_sync::Ordering::SeqCst)
+            == PARKER_PARKED
+        {
+            // Synchronize with `wait()` releasing `self.mu` inside `cvar.wait`,
+            // then drop the lock BEFORE `notify_one()` to avoid waking the
+            // consumer directly into a held mutex lock convoy.
+            {
+                let _guard = self
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
             self.cvar.notify_one();
         }
     }
 
+    /// Clears a stale `PARKER_NOTIFIED` permit strictly BEFORE a Dekker idle
+    /// check (`try_park_or_unreachable_after_drain`) so prior fast responses do
+    /// not trigger a wasted double-park cycle.
+    ///
+    /// Must only be invoked by the single owning consumer thread while active.
+    #[inline]
+    pub fn clear_permit(&self) {
+        if self.state.load(parker_sync::Ordering::Relaxed) == PARKER_NOTIFIED {
+            let _ = self.state.compare_exchange(
+                PARKER_NOTIFIED,
+                PARKER_EMPTY,
+                parker_sync::Ordering::SeqCst,
+                parker_sync::Ordering::Relaxed,
+            );
+        }
+    }
+
     #[allow(dead_code)]
-    pub(crate) fn wait(&self) {
-        let mut flag = self
-            .notified
+    pub fn wait(&self) {
+        if self
+            .state
+            .compare_exchange(
+                PARKER_NOTIFIED,
+                PARKER_EMPTY,
+                parker_sync::Ordering::SeqCst,
+                parker_sync::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
+
+        let mut guard = self
+            .mu
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !*flag {
-            flag = self
+        loop {
+            if self
+                .state
+                .compare_exchange(
+                    PARKER_NOTIFIED,
+                    PARKER_EMPTY,
+                    parker_sync::Ordering::SeqCst,
+                    parker_sync::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
+            }
+            match self.state.compare_exchange(
+                PARKER_EMPTY,
+                PARKER_PARKED,
+                parker_sync::Ordering::SeqCst,
+                parker_sync::Ordering::Acquire,
+            ) {
+                Ok(_) | Err(PARKER_PARKED) => {}
+                Err(PARKER_NOTIFIED) => continue,
+                Err(_) => unreachable!("invalid BlockingParker state"),
+            }
+            guard = self
                 .cvar
-                .wait(flag)
+                .wait(guard)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *flag = false;
     }
 
     /// Waits until woken or `deadline` elapses. Returns `true` if woken, `false`
     /// if the deadline expired without a wake signal.
+    #[cfg(loom)]
     #[allow(dead_code)]
-    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
-        let mut flag = self
-            .notified
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while !*flag {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (guard, timeout_res) = self
-                .cvar
-                .wait_timeout(flag, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            flag = guard;
-            if *flag {
-                break;
-            }
-            if timeout_res.timed_out() {
-                return false;
-            }
-        }
-        *flag = false;
+    pub fn wait_until(&self, _deadline: Instant) -> bool {
+        self.wait();
         true
     }
 
+    #[cfg(loom)]
     #[allow(dead_code)]
-    pub(crate) fn wait_timeout(&self, timeout: Duration) -> bool {
+    pub fn wait_timeout(&self, _timeout: Duration) -> bool {
+        self.wait();
+        true
+    }
+
+    /// Waits until woken or `deadline` elapses. Returns `true` if woken, `false`
+    /// if the deadline expired without a wake signal.
+    #[cfg(not(loom))]
+    #[allow(dead_code)]
+    pub fn wait_until(&self, deadline: Instant) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                PARKER_NOTIFIED,
+                PARKER_EMPTY,
+                parker_sync::Ordering::SeqCst,
+                parker_sync::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return true;
+        }
+
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if self
+                .state
+                .compare_exchange(
+                    PARKER_NOTIFIED,
+                    PARKER_EMPTY,
+                    parker_sync::Ordering::SeqCst,
+                    parker_sync::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return self.state.swap(PARKER_EMPTY, parker_sync::Ordering::SeqCst)
+                    == PARKER_NOTIFIED;
+            }
+            match self.state.compare_exchange(
+                PARKER_EMPTY,
+                PARKER_PARKED,
+                parker_sync::Ordering::SeqCst,
+                parker_sync::Ordering::Acquire,
+            ) {
+                Ok(_) | Err(PARKER_PARKED) => {}
+                Err(PARKER_NOTIFIED) => continue,
+                Err(_) => unreachable!("invalid BlockingParker state"),
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, timeout_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if self
+                .state
+                .compare_exchange(
+                    PARKER_NOTIFIED,
+                    PARKER_EMPTY,
+                    parker_sync::Ordering::SeqCst,
+                    parker_sync::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+            if timeout_res.timed_out() {
+                return self.state.swap(PARKER_EMPTY, parker_sync::Ordering::SeqCst)
+                    == PARKER_NOTIFIED;
+            }
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[allow(dead_code)]
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
         match Instant::now().checked_add(timeout) {
             Some(deadline) => self.wait_until(deadline),
             None => {
@@ -90,6 +248,13 @@ impl BlockingParker {
                 true
             }
         }
+    }
+}
+
+impl Default for BlockingParker {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -155,6 +320,20 @@ impl WakeSlot {
         }
     }
 
+    /// Clears any stale wake permit on a `WakeSlot::Blocking` strictly before
+    /// a Dekker idle check (`BLK-P1`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a `WakeSlot::Async`.
+    #[inline]
+    pub(crate) fn clear_blocking_permit(&self) {
+        match self {
+            Self::Blocking(parker) => parker.clear_permit(),
+            Self::Async(_) => unreachable!("clear_blocking_permit() called on async WakeSlot"),
+        }
+    }
+
     /// Blocks the current OS thread until woken.
     ///
     /// # Panics
@@ -177,5 +356,35 @@ impl WakeSlot {
             Self::Blocking(parker) => parker.wait_until(deadline),
             Self::Async(_) => unreachable!("wait_blocking_until() called on async WakeSlot"),
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_parker_wake_clear_permit_and_timeout_miri_safe() {
+        let parker = Arc::new(BlockingParker::new());
+
+        // Pre-notified permit is consumed lock-free by both `wait` and `wait_until`.
+        parker.wake();
+        parker.wait();
+        parker.wake();
+        assert!(parker.wait_until(Instant::now()));
+
+        // `clear_permit` drops a stale permit without disturbing subsequent wakes.
+        parker.wake();
+        parker.clear_permit();
+        assert!(!parker.wait_until(Instant::now()));
+        assert!(!parker.wait_timeout(Duration::from_millis(1)));
+
+        // Cross-thread wake unblocks a parked waiter cleanly.
+        let p_waker = Arc::clone(&parker);
+        let jh = std::thread::spawn(move || {
+            p_waker.wake();
+        });
+        parker.wait();
+        jh.join().unwrap();
     }
 }

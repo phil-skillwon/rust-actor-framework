@@ -73,12 +73,60 @@ impl<P: Protocol> fmt::Debug for BlockingEvent<P> {
 ///
 /// Naming and lifecycle guarantees:
 /// - `on_start` runs first on the dedicated OS thread; if it returns `Err(err)`,
-///   calls `ctx.quit(...)`, or panics, `run` is skipped and `on_exit` still runs
-///   exactly once.
+///   calls `ctx.quit(...)`, panics, or is killed before finishing, `run` is
+///   skipped and `on_exit` still runs exactly once.
 /// - Once `on_start` returns `Ok(())`, any `spawn_blocking_ready` waiter is
 ///   woken and `run` executes the actor's pull loop.
 /// - Returning normally from `run` without calling `ctx.quit` or receiving
 ///   `BlockingEvent::Stop` terminates with [`ExitReason::Normal`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Double(i64);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.blocking.actor")]
+/// enum WorkerProto {
+///     #[request(reply = i64)]
+///     Double(Double),
+/// }
+///
+/// struct Worker;
+///
+/// impl BlockingActor for Worker {
+///     type Protocol = WorkerProto;
+///
+///     fn run(&mut self, ctx: &mut BlockingCtx<Self>) {
+///         loop {
+///             match ctx.receive() {
+///                 BlockingEvent::Message(WorkerProtoBlockingMessage::Double(req, reply)) => {
+///                     reply.deliver(req.0 * 2);
+///                 }
+///                 BlockingEvent::Stop(_) => break,
+///                 _ => {}
+///             }
+///         }
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let worker = sys
+///     .block_on(sys.spawn_blocking_ready(Worker, BlockingOptions::default()))
+///     .unwrap();
+/// assert_eq!(sync_request(&worker, Double(21), Duration::from_secs(5)).unwrap(), 42);
+/// drop(worker);
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub trait BlockingActor: Send + Sized + 'static {
     /// Static message protocol accepted by this blocking actor.
     type Protocol: Protocol;

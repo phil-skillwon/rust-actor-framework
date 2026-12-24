@@ -610,6 +610,7 @@ impl<'a> AsyncSpaceGuard<'a> {
                 credit_gen,
                 Some(credit_gen).filter(|&g| g != 0),
                 allow_smallest_wake,
+                live_avail.is_some(),
             );
         }
         if rem_frames > 0 && (rem_budget > 0 || !credited_any || live_avail.is_some()) {
@@ -636,11 +637,13 @@ impl<'a> AsyncSpaceGuard<'a> {
         credit_gen: u64,
         filter_failed_gen: Option<u64>,
         allow_smallest_wake: bool,
+        exact_frame_limit: bool,
     ) -> bool {
         let mut last_credited: Option<Arc<ByteWaiterState>> = None;
         let mut fallback_credited: Option<Arc<ByteWaiterState>> = None;
         let mut smallest_uncredited: Option<(usize, Arc<ByteWaiterState>)> = None;
         let mut skipped_larger_peer = false;
+        let mut credited_zero_byte = false;
         arena.for_each(|peer| {
             if skip_self.is_some_and(|me| Arc::ptr_eq(peer, me)) {
                 return true;
@@ -657,9 +660,23 @@ impl<'a> AsyncSpaceGuard<'a> {
                 // release generation; never bounce stale credit back (`R02`).
                 return true;
             }
-            if *rem_frames == 0 {
+            // When `rem_frames` is not an exact live frame count (e.g. drop or
+            // `forward_unused_credit` with `live_avail = None`), stop once the
+            // full byte budget has already been handed to at least one peer so
+            // trailing 0-byte waiters do not wake in a herd (`MB-B8`).
+            if *rem_frames == 0
+                || (!exact_frame_limit && *rem_budget == 0 && last_credited.is_some())
+            {
                 skipped_larger_peer = true;
                 return false;
+            }
+            // Similarly, without an exact live frame count, a 0-byte peer does
+            // not decrement `*rem_budget`; cap speculative 0-byte wakeups to 1
+            // per transfer (conserving any remaining bytes onto it) so a chain
+            // of 0-byte waiters never wakes in a herd (`MB-B8`).
+            if !exact_frame_limit && peer.needed_bytes == 0 && credited_zero_byte {
+                skipped_larger_peer = true;
+                return true;
             }
             if peer.needed_bytes <= *rem_budget {
                 let credit_for_peer = encode_credit(peer.needed_bytes);
@@ -671,6 +688,9 @@ impl<'a> AsyncSpaceGuard<'a> {
                     peer.credit_gen.store(credit_gen, Ordering::Release);
                     *rem_frames = rem_frames.saturating_sub(1);
                     *rem_budget = rem_budget.saturating_sub(peer.needed_bytes);
+                    if peer.needed_bytes == 0 {
+                        credited_zero_byte = true;
+                    }
                     last_credited = Some(Arc::clone(peer));
                     peer.notify.notify_one();
                 } else {
@@ -800,6 +820,7 @@ impl Drop for AsyncSpaceGuard<'_> {
                             credit_gen,
                             None,
                             true,
+                            false,
                         );
                         notify_others = rem_frames > 0 && (rem_budget > 0 || !credited_any);
                     }
@@ -2722,6 +2743,145 @@ mod tests {
                 "MB-B7: cancelling 0B async waiter must wake parked 0B blocking waiter"
             );
             gb0.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+    }
+
+    #[test]
+    fn mb_b8_nonzero_waiter_cancel_does_not_wake_zero_byte_herd_miri_safe() {
+        let slot = super::SpaceWaiterSlot::new();
+
+        // Case 1: `[A1(100B), A2(100B), A3(0B), A4(0B)]` with `notify_bytes_released(1, 100)`.
+        // Cancelling `A1(100B)` transfers the full 100B to `A2(100B)` (`rem_budget == 0`)
+        // and MUST NOT wake trailing 0B waiters `A3`/`A4`!
+        let (f1, w1) = test_waker();
+        let (f2, w2) = test_waker();
+        let (f3, w3) = test_waker();
+        let (f4, w4) = test_waker();
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+        let mut cx3 = Context::from_waker(&w3);
+        let mut cx4 = Context::from_waker(&w4);
+        {
+            let g1 = slot.enter_async_bytes(100);
+            let g2 = slot.enter_async_bytes(100);
+            let g3 = slot.enter_async_bytes(0);
+            let g4 = slot.enter_async_bytes(0);
+            let mut n1 = Box::pin(g1.notified());
+            let mut n2 = Box::pin(g2.notified());
+            let mut n3 = Box::pin(g3.notified());
+            let mut n4 = Box::pin(g4.notified());
+            assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
+            assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
+            assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
+            assert_eq!(n4.as_mut().poll(&mut cx4), Poll::Pending);
+
+            slot.notify_bytes_released(1, 100);
+            assert!(f1.0.load(Ordering::Acquire));
+            drop(n1);
+            drop(g1);
+
+            assert!(f2.0.load(Ordering::Acquire));
+            assert!(
+                !f3.0.load(Ordering::Acquire),
+                "MB-B8: exhausted 100B cancel must not wake trailing 0B waiter A3"
+            );
+            assert!(
+                !f4.0.load(Ordering::Acquire),
+                "MB-B8: exhausted 100B cancel must not wake trailing 0B waiter A4"
+            );
+            g2.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+
+        // Case 2: `[A1(100B), A2(0B), A3(0B), A4(0B)]` with `notify_bytes_released(1, 100)`.
+        // Cancelling `A1(100B)` must wake ONLY `A2(0B)` (conserving the 100B remainder onto `A2`),
+        // not a herd of `A3(0B)` + `A4(0B)`; then cancelling `A2` wakes ONLY `A3(0B)`.
+        let (fa1, wa1) = test_waker();
+        let (fa2, wa2) = test_waker();
+        let (fa3, wa3) = test_waker();
+        let (fa4, wa4) = test_waker();
+        let mut cxa1 = Context::from_waker(&wa1);
+        let mut cxa2 = Context::from_waker(&wa2);
+        let mut cxa3 = Context::from_waker(&wa3);
+        let mut cxa4 = Context::from_waker(&wa4);
+        {
+            let g1 = slot.enter_async_bytes(100);
+            let g2 = slot.enter_async_bytes(0);
+            let g3 = slot.enter_async_bytes(0);
+            let g4 = slot.enter_async_bytes(0);
+            let mut n1 = Box::pin(g1.notified());
+            let mut n2 = Box::pin(g2.notified());
+            let mut n3 = Box::pin(g3.notified());
+            let mut n4 = Box::pin(g4.notified());
+            assert_eq!(n1.as_mut().poll(&mut cxa1), Poll::Pending);
+            assert_eq!(n2.as_mut().poll(&mut cxa2), Poll::Pending);
+            assert_eq!(n3.as_mut().poll(&mut cxa3), Poll::Pending);
+            assert_eq!(n4.as_mut().poll(&mut cxa4), Poll::Pending);
+
+            slot.notify_bytes_released(1, 100);
+            assert!(fa1.0.load(Ordering::Acquire));
+            drop(n1);
+            drop(g1);
+
+            assert!(fa2.0.load(Ordering::Acquire));
+            assert!(
+                !fa3.0.load(Ordering::Acquire),
+                "MB-B8: cancelling 100B waiter must not wake a herd of consecutive 0B peers"
+            );
+            assert!(!fa4.0.load(Ordering::Acquire));
+
+            drop(n2);
+            drop(g2);
+            assert!(fa3.0.load(Ordering::Acquire));
+            assert!(!fa4.0.load(Ordering::Acquire));
+            g3.mark_succeeded();
+        }
+        assert_eq!(slot.waiter_count(), 0);
+
+        // Case 3: Live exact frame count `forward_unused_credit_with_space(2, 100)` with
+        // `[A1(200B), A2(100B), A3(0B), A4(0B)]` wakes BOTH `A2(100B)` (frame 1) AND
+        // `A3(0B)` (frame 2), while leaving `A4(0B)` parked (`rem_frames == 0`).
+        let (fb1, wb1) = test_waker();
+        let (fb2, wb2) = test_waker();
+        let (fb3, wb3) = test_waker();
+        let (fb4, wb4) = test_waker();
+        let mut cxb1 = Context::from_waker(&wb1);
+        let mut cxb2 = Context::from_waker(&wb2);
+        let mut cxb3 = Context::from_waker(&wb3);
+        let mut cxb4 = Context::from_waker(&wb4);
+        {
+            let g1 = slot.enter_async_bytes(200);
+            let g2 = slot.enter_async_bytes(100);
+            let g3 = slot.enter_async_bytes(0);
+            let g4 = slot.enter_async_bytes(0);
+            let mut n2 = Box::pin(g2.notified());
+            let mut n3 = Box::pin(g3.notified());
+            let mut n4 = Box::pin(g4.notified());
+            {
+                let mut n1 = Box::pin(g1.notified());
+                assert_eq!(n1.as_mut().poll(&mut cxb1), Poll::Pending);
+                assert_eq!(n2.as_mut().poll(&mut cxb2), Poll::Pending);
+                assert_eq!(n3.as_mut().poll(&mut cxb3), Poll::Pending);
+                assert_eq!(n4.as_mut().poll(&mut cxb4), Poll::Pending);
+
+                slot.notify_bytes_released(1, 200);
+                assert!(fb1.0.load(Ordering::Acquire));
+                assert!(!fb2.0.load(Ordering::Acquire));
+                assert!(!fb3.0.load(Ordering::Acquire));
+                assert!(!fb4.0.load(Ordering::Acquire));
+                assert_eq!(n1.as_mut().poll(&mut cxb1), Poll::Ready(()));
+            }
+            g1.forward_unused_credit_with_space(2, 100);
+            assert!(fb2.0.load(Ordering::Acquire));
+            assert!(
+                fb3.0.load(Ordering::Acquire),
+                "MB-B8: exact live avail_frames=2 must still wake A3(0B) for the 2nd free frame"
+            );
+            assert!(!fb4.0.load(Ordering::Acquire));
+            g1.mark_succeeded();
+            g2.mark_succeeded();
+            g3.mark_succeeded();
         }
         assert_eq!(slot.waiter_count(), 0);
     }

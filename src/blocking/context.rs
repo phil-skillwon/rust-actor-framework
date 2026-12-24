@@ -944,27 +944,36 @@ impl<A: BlockingActor> BlockingCtx<A> {
     }
 
     /// Processes a single control signal during [`BlockingMailEndpoint::wait_for_any_response`],
-    /// returning `Some(err)` if the wait must abort immediately or `None` if execution continues.
+    /// mutating `ctrl` in-place with zero temporary `VecDeque` allocations.
+    ///
+    /// Returns `Some(err)` if the wait must abort immediately or `None` if execution continues.
     fn handle_control_during_wait(
         &self,
         sig: ControlSignal,
-        defer_out: &mut VecDeque<ControlSignal>,
+        ctrl: &mut BlockingControlState,
     ) -> Option<RequestError> {
         match sig {
             ControlSignal::Kill => {
-                self.record_kill_stop();
+                ctrl.pending_stop = Some(ExitReason::Kill);
+                self.has_pending_stop.set(true);
                 Some(RequestError::SystemShutdown)
             }
             ControlSignal::Unreachable => {
-                self.record_stop_reason(ExitReason::Unreachable);
+                if ctrl.pending_stop.is_none() {
+                    ctrl.pending_stop = Some(ExitReason::Unreachable);
+                    self.has_pending_stop.set(true);
+                }
                 Some(RequestError::SystemShutdown)
             }
             ControlSignal::Quit(reason) => {
-                self.record_stop_reason(reason);
+                if ctrl.pending_stop.is_none() {
+                    ctrl.pending_stop = Some(reason);
+                    self.has_pending_stop.set(true);
+                }
                 Some(RequestError::SystemShutdown)
             }
             ControlSignal::UserShutdown => {
-                self.ctrl.borrow_mut().draining_shutdown = true;
+                ctrl.draining_shutdown = true;
                 self.has_shutdown_or_unreachable.set(true);
                 None
             }
@@ -973,18 +982,23 @@ impl<A: BlockingActor> BlockingCtx<A> {
                     if !self.anchor.header().accept_linked_exit(exit.source) {
                         return None;
                     }
-                    self.record_kill_stop();
+                    ctrl.pending_stop = Some(ExitReason::Kill);
+                    self.has_pending_stop.set(true);
                     return Some(RequestError::SystemShutdown);
                 }
                 if self.trap_exit.get() {
-                    defer_out.push_back(ControlSignal::LinkedExit(exit));
+                    ctrl.deferred_controls
+                        .push_back(ControlSignal::LinkedExit(exit));
                     None
                 } else if !exit.reason.is_normal() {
                     if !self.anchor.header().accept_linked_exit(exit.source) {
                         return None;
                     }
                     let reason = exit.reason;
-                    self.record_stop_reason(reason.clone());
+                    if ctrl.pending_stop.is_none() {
+                        ctrl.pending_stop = Some(reason.clone());
+                        self.has_pending_stop.set(true);
+                    }
                     Some(match reason {
                         ExitReason::Failed(err) => RequestError::Failed(err),
                         other => RequestError::Failed(ActorError::with_message(
@@ -1002,7 +1016,8 @@ impl<A: BlockingActor> BlockingCtx<A> {
                 }
             }
             ControlSignal::NodeDown(id, nd) => {
-                defer_out.push_back(ControlSignal::NodeDown(id, nd));
+                ctrl.deferred_controls
+                    .push_back(ControlSignal::NodeDown(id, nd));
                 None
             }
         }
@@ -1126,29 +1141,32 @@ impl<A: BlockingActor> BlockingMailEndpoint for BlockingCtx<A> {
             return Err(RequestError::SystemShutdown);
         }
 
-        // Scan any pre-existing `deferred_controls` ONCE up front (`BLK-P3`):
-        // `trap_exit` cannot change during `&self` wait, so signals vetted here
-        // never need to be re-taken or re-copied on subsequent loop wakeups.
+        // Scan any pre-existing `deferred_controls` ONCE up front in-place
+        // with zero temporary `VecDeque` allocations (`BLK-P3`): `trap_exit`
+        // cannot change during `&self` wait, so signals vetted here never need
+        // to be re-scanned on subsequent loop wakeups.
         if self.has_deferred_controls.get() {
-            let mut deferred_pending = {
+            let control_abort = {
                 let mut ctrl = self.ctrl.borrow_mut();
-                self.has_deferred_controls.set(false);
-                std::mem::take(&mut ctrl.deferred_controls)
-            };
-            let mut deferred_keep = VecDeque::new();
-            let mut control_abort = None;
-            while let Some(sig) = deferred_pending.pop_front() {
-                if let Some(err) = self.handle_control_during_wait(sig, &mut deferred_keep) {
-                    control_abort = Some(err);
-                    break;
+                let initial_len = ctrl.deferred_controls.len();
+                let mut abort = None;
+                for i in 0..initial_len {
+                    let Some(sig) = ctrl.deferred_controls.pop_front() else {
+                        break;
+                    };
+                    if let Some(err) = self.handle_control_during_wait(sig, &mut ctrl) {
+                        // Rotate remaining unprocessed signals behind the kept
+                        // prefix so FIFO order matches the original queue order.
+                        let remaining = initial_len - 1 - i;
+                        ctrl.deferred_controls.rotate_left(remaining);
+                        abort = Some(err);
+                        break;
+                    }
                 }
-            }
-            if !deferred_keep.is_empty() || !deferred_pending.is_empty() {
-                let mut ctrl = self.ctrl.borrow_mut();
-                ctrl.deferred_controls.extend(deferred_keep);
-                ctrl.deferred_controls.extend(deferred_pending);
-                self.has_deferred_controls.set(true);
-            }
+                self.has_deferred_controls
+                    .set(!ctrl.deferred_controls.is_empty());
+                abort
+            };
             if let Some(err) = control_abort {
                 return Err(err);
             }
@@ -1168,23 +1186,26 @@ impl<A: BlockingActor> BlockingMailEndpoint for BlockingCtx<A> {
             }
 
             if self.anchor.mailbox().has_aux_pending() {
-                let mut newly_deferred = VecDeque::new();
-                let mut control_abort = None;
-                while let Some(sig) = self.anchor.mailbox().pop_control() {
-                    if let Some(err) = self.handle_control_during_wait(sig, &mut newly_deferred) {
-                        control_abort = Some(err);
-                        break;
+                if let Some(first_sig) = self.anchor.mailbox().pop_control() {
+                    let control_abort = {
+                        let mut ctrl = self.ctrl.borrow_mut();
+                        let mut abort = self.handle_control_during_wait(first_sig, &mut ctrl);
+                        if abort.is_none() {
+                            while let Some(sig) = self.anchor.mailbox().pop_control() {
+                                if let Some(err) = self.handle_control_during_wait(sig, &mut ctrl) {
+                                    abort = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if !ctrl.deferred_controls.is_empty() {
+                            self.has_deferred_controls.set(true);
+                        }
+                        abort
+                    };
+                    if let Some(err) = control_abort {
+                        return Err(err);
                     }
-                }
-                if !newly_deferred.is_empty() {
-                    self.ctrl
-                        .borrow_mut()
-                        .deferred_controls
-                        .extend(newly_deferred);
-                    self.has_deferred_controls.set(true);
-                }
-                if let Some(err) = control_abort {
-                    return Err(err);
                 }
 
                 while let Some(resp) = self.anchor.mailbox().pop_response() {
@@ -1616,6 +1637,199 @@ mod tests {
         drop(target_ref);
         drop(target_anchor);
         drop(ctx);
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn blk_p3_wait_for_any_response_rotates_deferred_controls_in_place_fifo_zero_alloc() {
+        use crate::actor::NodeDown;
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        let make_nd = |raw: u64| {
+            ControlSignal::NodeDown(
+                NodeMonitorId::new(raw),
+                NodeDown {
+                    node_id: NodeId(raw),
+                    error: ActorError::new(ErrorCode::NoRouteToReceivingNode),
+                },
+            )
+        };
+        let extract_nd_ids = |ctx: &BlockingCtx<DummyBlocking>| -> Vec<u64> {
+            ctx.ctrl
+                .borrow()
+                .deferred_controls
+                .iter()
+                .map(|sig| match sig {
+                    ControlSignal::NodeDown(id, _) => id.as_u64(),
+                    other => panic!("unexpected deferred signal: {other:?}"),
+                })
+                .collect()
+        };
+
+        // 1. All-kept & partial-drop in-place scan reuses the exact `VecDeque` buffer
+        //    (same capacity & zero reallocation) while preserving FIFO order.
+        let addr1 = sys.allocate_actor_addr();
+        let (strong1, anchor1) =
+            HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                addr1,
+                None,
+                crate::config::MailboxPolicy::StrictFifo,
+                WakeSlot::new_blocking(),
+                (),
+                &sys,
+            );
+        let weak1 = strong1.weak_header();
+        let ctx1 =
+            BlockingCtx::<DummyBlocking>::new(addr1, anchor1, weak1.clone(), sys.internal_view());
+        {
+            let mut ctrl = ctx1.ctrl.borrow_mut();
+            ctrl.deferred_controls.push_back(make_nd(10));
+            ctrl.deferred_controls.push_back(make_nd(20));
+            ctrl.deferred_controls.push_back(make_nd(30));
+            ctx1.has_deferred_controls.set(true);
+        }
+        let cap_before = ctx1.ctrl.borrow().deferred_controls.capacity();
+        let mid1 = ctx1
+            .requester
+            .allocate(crate::request::pending::QuotaClass::User, None, None)
+            .unwrap();
+        ctx1.anchor.mailbox().push_response(ResponseEnvelope::new(
+            mid1,
+            None,
+            Priority::Normal,
+            Ok(Box::new(1u32)),
+        ));
+        let _ = ctx1.wait_for_any_response(&[mid1]).unwrap();
+        assert_eq!(ctx1.ctrl.borrow().deferred_controls.capacity(), cap_before);
+        assert_eq!(extract_nd_ids(&ctx1), vec![10, 20, 30]);
+        assert!(ctx1.has_deferred_controls.get());
+
+        // Partial drop (`Normal` `LinkedExit` under `trap_exit = false`) preserves
+        // surrounding `NodeDown` FIFO order and clears pending accounting.
+        let (peer_s, peer_a) = HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+            sys.allocate_actor_addr(),
+            None,
+            crate::config::MailboxPolicy::StrictFifo,
+            WakeSlot::new_blocking(),
+            (),
+            &sys,
+        );
+        LocalWeakHeader::link_pair(&weak1, &peer_s.weak_header());
+        peer_a.header().notify_terminated(&ExitReason::Normal);
+        let normal_sig = ctx1.anchor.mailbox().pop_control().unwrap();
+        {
+            let mut ctrl = ctx1.ctrl.borrow_mut();
+            ctrl.deferred_controls.clear();
+            ctrl.deferred_controls.push_back(make_nd(1));
+            ctrl.deferred_controls.push_back(normal_sig);
+            ctrl.deferred_controls.push_back(make_nd(2));
+            ctx1.has_deferred_controls.set(true);
+        }
+        let mid2 = ctx1
+            .requester
+            .allocate(crate::request::pending::QuotaClass::User, None, None)
+            .unwrap();
+        ctx1.anchor.mailbox().push_response(ResponseEnvelope::new(
+            mid2,
+            None,
+            Priority::Normal,
+            Ok(Box::new(2u32)),
+        ));
+        let _ = ctx1.wait_for_any_response(&[mid2]).unwrap();
+        assert_eq!(extract_nd_ids(&ctx1), vec![1, 2]);
+        assert_eq!(ctx1.anchor.header().pending_linked_exit_count(), 0);
+
+        // All-consumed (`UserShutdown` only) clears `has_deferred_controls`.
+        {
+            let mut ctrl = ctx1.ctrl.borrow_mut();
+            ctrl.deferred_controls.clear();
+            ctrl.deferred_controls
+                .push_back(ControlSignal::UserShutdown);
+            ctx1.has_deferred_controls.set(true);
+        }
+        let mid3 = ctx1
+            .requester
+            .allocate(crate::request::pending::QuotaClass::User, None, None)
+            .unwrap();
+        ctx1.anchor.mailbox().push_response(ResponseEnvelope::new(
+            mid3,
+            None,
+            Priority::Normal,
+            Ok(Box::new(3u32)),
+        ));
+        let _ = ctx1.wait_for_any_response(&[mid3]).unwrap();
+        assert!(!ctx1.has_deferred_controls.get());
+        assert!(ctx1.ctrl.borrow().deferred_controls.is_empty());
+        drop(peer_s);
+        drop(peer_a);
+        drop(ctx1);
+        drop(strong1);
+
+        // 2. Abort at first, middle, and last positions MUST rotate remaining
+        //    unprocessed items behind kept prefix so FIFO order is exact.
+        for (abort_pos, expected_remaining) in [
+            (0usize, vec![20u64, 30, 40]),
+            (1usize, vec![10u64, 30, 40]),
+            (3usize, vec![10u64, 20, 30]),
+        ] {
+            let addr = sys.allocate_actor_addr();
+            let (strong, anchor) =
+                HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                    addr,
+                    None,
+                    crate::config::MailboxPolicy::StrictFifo,
+                    WakeSlot::new_blocking(),
+                    (),
+                    &sys,
+                );
+            let weak = strong.weak_header();
+            let ctx =
+                BlockingCtx::<DummyBlocking>::new(addr, anchor, weak.clone(), sys.internal_view());
+            let (p_s, p_a) = HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                sys.allocate_actor_addr(),
+                None,
+                crate::config::MailboxPolicy::StrictFifo,
+                WakeSlot::new_blocking(),
+                (),
+                &sys,
+            );
+            LocalWeakHeader::link_pair(&weak, &p_s.weak_header());
+            p_a.header()
+                .notify_terminated(&ExitReason::Failed(ActorError::new(
+                    ErrorCode::InvalidArgument,
+                )));
+            let fail_sig = ctx.anchor.mailbox().pop_control().unwrap();
+            {
+                let mut ctrl = ctx.ctrl.borrow_mut();
+                let mut seq: Vec<ControlSignal> =
+                    [10u64, 20, 30, 40].into_iter().map(make_nd).collect();
+                seq[abort_pos] = fail_sig;
+                ctrl.deferred_controls.extend(seq);
+                ctx.has_deferred_controls.set(true);
+            }
+            let mid = ctx
+                .requester
+                .allocate(crate::request::pending::QuotaClass::User, None, None)
+                .unwrap();
+            let err = ctx.wait_for_any_response(&[mid]).unwrap_err();
+            assert!(matches!(
+                err,
+                RequestError::Failed(ref e) if e.code == ErrorCode::InvalidArgument
+            ));
+            assert_eq!(
+                extract_nd_ids(&ctx),
+                expected_remaining,
+                "in-place rotate_left at abort_pos={abort_pos} must preserve exact FIFO"
+            );
+            assert!(ctx.has_deferred_controls.get());
+            ctx.requester.cancel(mid);
+            drop(p_s);
+            drop(p_a);
+            drop(ctx);
+            drop(strong);
+        }
+
         sys.shutdown_blocking().unwrap();
     }
 }

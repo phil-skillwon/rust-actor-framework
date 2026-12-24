@@ -11,6 +11,20 @@ use crate::remote::{AdvertisedEndpoint, TransportKind};
 
 /// Read-only point-in-time runtime diagnostic snapshot returned by
 /// [`crate::ActorSystem::snapshot`].
+///
+/// # Example
+///
+/// ```
+/// use raf::{ActorSystem, ActorSystemConfig};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let snap = sys.snapshot();
+/// assert_eq!(snap.node_id, sys.node_id());
+/// assert!(!snap.is_shutting_down);
+/// assert_eq!(snap.active_user_actors, 0);
+/// assert_eq!(snap.registered_names, 0);
+/// sys.shutdown_blocking().unwrap();
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemSnapshot {
     /// Local runtime node identity.
@@ -601,10 +615,12 @@ mod tests {
                 for i in 0..8u32 {
                     let _ = anon_mail(Ping(i)).send(&actor);
                 }
-                let _ = sys.spawn_detached(async {});
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                let _ = anon_mail(PanicNow).send(&actor);
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                let detached = sys.spawn_detached(async {});
+                while !detached.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+                anon_mail(PanicNow).send_async(&actor).await.unwrap();
+                sys.wait_actor_done(actor.addr()).await;
                 sys.shutdown().await.unwrap();
             });
         });

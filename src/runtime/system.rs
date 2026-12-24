@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -234,6 +234,11 @@ pub(crate) struct ActorSystemInner {
     /// When this drops from `1 -> 0`, `ActorSystem::drop` triggers non-blocking shutdown.
     external_owners: AtomicUsize,
     shutdown_state: Arc<AtomicU8>,
+    /// Set strictly AFTER Step 5 (`fail_all_pending`, `wake_all_scoped_parkers`,
+    /// `name_table.clear_all`) completes, so callers waiting on `shutdown()` /
+    /// `shutdown_blocking()` / `raf-drop-reaper` never return or retire the
+    /// runtime while Step 5 cleanup is still executing (`RT-B2`).
+    shutdown_completed: AtomicBool,
     shutdown_watch: watch::Sender<bool>,
     shutdown_done: Notify,
     active_actors: Mutex<ActiveActorsTable>,
@@ -328,6 +333,7 @@ impl ActorSystemInner {
             .fail_all_pending(crate::error::RequestError::SystemShutdown);
         self.wake_all_scoped_parkers();
         self.name_table.clear_all();
+        self.shutdown_completed.store(true, Ordering::Release);
         self.actor_unregistered_notify.notify_waiters();
         self.shutdown_done.notify_waiters();
     }
@@ -383,6 +389,7 @@ impl Drop for ActorSystemInner {
         if let Some(ref clk) = self.default_clock {
             clk.stop();
         }
+        self.shutdown_completed.store(true, Ordering::Release);
         // Drop must never block implicitly waiting for actors, and must never
         // drop an Owned Tokio Runtime directly on a Tokio worker thread.
         self.retire_owned_runtime();
@@ -437,6 +444,22 @@ fn retire_runtime_safely(rt: Runtime) {
 
 /// Cloneable async shutdown subscription handle returned by
 /// [`ActorSystem::shutdown_signal`].
+///
+/// # Example
+///
+/// ```
+/// use raf::{ActorSystem, ActorSystemConfig};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let mut sig = sys.shutdown_signal();
+/// assert!(!sig.is_triggered());
+///
+/// sys.block_on(async {
+///     sys.shutdown().await.unwrap();
+///     sig.wait().await;
+///     assert!(sig.is_triggered());
+/// });
+/// ```
 #[derive(Clone, Debug)]
 pub struct ShutdownSignal {
     state: Arc<AtomicU8>,
@@ -477,6 +500,20 @@ impl ShutdownSignal {
 /// - Non-blocking automatic graceful shutdown when the last external
 ///   `ActorSystem` handle is dropped (internal actor/connection views never
 ///   prevent shutdown on drop).
+///
+/// # Example
+///
+/// ```
+/// use raf::{ActorSystem, ActorSystemConfig};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// assert!(sys.is_owned_runtime());
+/// let snap = sys.snapshot();
+/// assert!(!snap.is_shutting_down);
+/// assert_eq!(snap.active_user_actors, 0);
+/// sys.shutdown_blocking().unwrap();
+/// assert!(sys.is_shutting_down());
+/// ```
 pub struct ActorSystem {
     pub(crate) inner: Arc<ActorSystemInner>,
     /// `true` for internal framework views (`Context`, `BlockingCtx`,
@@ -536,7 +573,7 @@ impl ShutdownCompletionGuard {
 
 impl Drop for ShutdownCompletionGuard {
     fn drop(&mut self) {
-        if !self.completed {
+        if !self.completed && !self.inner.shutdown_completed.load(Ordering::Acquire) {
             self.inner.finalize_shutdown_sync();
             if self.retire_owned_on_drop {
                 self.inner.retire_owned_runtime();
@@ -624,15 +661,11 @@ impl Drop for ActorSystem {
                 .name("raf-drop-reaper".to_owned())
                 .spawn(move || {
                     driver_sys.inner.handle.block_on(async {
-                        while driver_sys.inner.shutdown_state.load(Ordering::Acquire)
-                            != SYS_SHUTDOWN
-                        {
+                        while !driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
                             let notified = driver_sys.inner.shutdown_done.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
-                            if driver_sys.inner.shutdown_state.load(Ordering::Acquire)
-                                == SYS_SHUTDOWN
-                            {
+                            if driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
                                 break;
                             }
                             notified.await;
@@ -644,12 +677,18 @@ impl Drop for ActorSystem {
                 log::error!("failed to spawn raf-drop-reaper thread for cancelled shutdown: {err}");
                 let fallback_sys = self.internal_view();
                 self.inner.handle.spawn(async move {
-                    while fallback_sys.inner.shutdown_state.load(Ordering::Acquire) != SYS_SHUTDOWN
+                    while !fallback_sys
+                        .inner
+                        .shutdown_completed
+                        .load(Ordering::Acquire)
                     {
                         let notified = fallback_sys.inner.shutdown_done.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
-                        if fallback_sys.inner.shutdown_state.load(Ordering::Acquire) == SYS_SHUTDOWN
+                        if fallback_sys
+                            .inner
+                            .shutdown_completed
+                            .load(Ordering::Acquire)
                         {
                             break;
                         }
@@ -671,8 +710,15 @@ impl ActorSystem {
     ///   `config.worker_threads` (`Owned` mode).
     pub fn new(config: ActorSystemConfig) -> Result<Self, ActorError> {
         config.validate()?;
+        let (node_id, instance_nonce) = Self::resolve_identity(&config)?;
         if let Ok(handle) = Handle::try_current() {
-            Self::build(handle, RuntimeMode::Attached, config)
+            Self::build(
+                handle,
+                RuntimeMode::Attached,
+                config,
+                node_id,
+                instance_nonce,
+            )
         } else {
             let mut builder = TokioRuntimeBuilder::new_multi_thread();
             builder.enable_all().thread_name("raf-worker");
@@ -686,7 +732,13 @@ impl ActorSystem {
                 )
             })?;
             let handle = rt.handle().clone();
-            Self::build(handle, RuntimeMode::Owned(Mutex::new(Some(rt))), config)
+            Self::build(
+                handle,
+                RuntimeMode::Owned(Mutex::new(Some(rt))),
+                config,
+                node_id,
+                instance_nonce,
+            )
         }
     }
 
@@ -696,14 +748,17 @@ impl ActorSystem {
     /// without shutting down the caller's external Tokio runtime.
     pub fn with_handle(handle: Handle, config: ActorSystemConfig) -> Result<Self, ActorError> {
         config.validate()?;
-        Self::build(handle, RuntimeMode::Attached, config)
+        let (node_id, instance_nonce) = Self::resolve_identity(&config)?;
+        Self::build(
+            handle,
+            RuntimeMode::Attached,
+            config,
+            node_id,
+            instance_nonce,
+        )
     }
 
-    fn build(
-        handle: Handle,
-        runtime_mode: RuntimeMode,
-        config: ActorSystemConfig,
-    ) -> Result<Self, ActorError> {
+    fn resolve_identity(config: &ActorSystemConfig) -> Result<(NodeId, InstanceNonce), ActorError> {
         let (node_id, instance_nonce) = match &config.node_id_generator {
             Some(gen_ref) => (gen_ref.next_node_id(), gen_ref.next_instance_nonce()),
             None => {
@@ -719,7 +774,16 @@ impl ActorSystem {
                 ),
             ));
         }
+        Ok((node_id, instance_nonce))
+    }
 
+    fn build(
+        handle: Handle,
+        runtime_mode: RuntimeMode,
+        config: ActorSystemConfig,
+        node_id: NodeId,
+        instance_nonce: InstanceNonce,
+    ) -> Result<Self, ActorError> {
         let (clock, default_clock): (Arc<dyn Clock>, Option<Arc<ShardedWheelClock>>) =
             match &config.clock {
                 Some(injected) => (Arc::clone(injected), None),
@@ -746,6 +810,7 @@ impl ActorSystem {
                 next_actor_id: AtomicU64::new(ActorId::FIRST_USER_ID),
                 external_owners: AtomicUsize::new(1),
                 shutdown_state: Arc::new(AtomicU8::new(SYS_RUNNING)),
+                shutdown_completed: AtomicBool::new(false),
                 shutdown_watch,
                 shutdown_done: Notify::new(),
                 active_actors: Mutex::new(ActiveActorsTable::default()),
@@ -1771,15 +1836,30 @@ impl ActorSystem {
         if let Some(prev) = table.entries.insert(addr, entry) {
             if prev.is_hidden {
                 table.hidden_count -= 1;
+                self.inner
+                    .active_hidden_count
+                    .store(table.hidden_count, Ordering::Release);
             } else {
                 table.user_count -= 1;
+                self.inner
+                    .active_user_count
+                    .store(table.user_count, Ordering::Release);
             }
             if prev.kind == ActorKind::Blocking {
                 table.snapshot_blocking_count -= 1;
+                self.inner
+                    .snapshot_blocking_count
+                    .store(table.snapshot_blocking_count, Ordering::Release);
             } else if prev.is_hidden {
                 table.snapshot_hidden_count -= 1;
+                self.inner
+                    .snapshot_hidden_count
+                    .store(table.snapshot_hidden_count, Ordering::Release);
             } else {
                 table.snapshot_user_count -= 1;
+                self.inner
+                    .snapshot_user_count
+                    .store(table.snapshot_user_count, Ordering::Release);
             }
         }
         if hidden {
@@ -2162,6 +2242,13 @@ impl ActorSystem {
     /// reaper thread after logical shutdown completes so awaiting
     /// `shutdown().await` on the runtime never panics.
     pub async fn shutdown(&self) -> Result<(), ShutdownError> {
+        let result = self.shutdown_logical().await;
+        // Hand off Owned runtime safely (uses dedicated reaper OS thread if on Tokio worker).
+        self.inner.retire_owned_runtime();
+        result
+    }
+
+    async fn shutdown_logical(&self) -> Result<(), ShutdownError> {
         if self.begin_draining() {
             // Spawn the non-cancellable shutdown driver onto the Tokio runtime
             // so even if this caller's future is dropped/cancelled mid-shutdown,
@@ -2182,22 +2269,20 @@ impl ActorSystem {
             });
         }
 
-        // Wait for completion (pin & enable `notified` BEFORE checking state
-        // so `notify_waiters()` can never be missed between load and await).
-        while self.inner.shutdown_state.load(Ordering::Acquire) != SYS_SHUTDOWN {
+        // Wait until Step 5 cleanup (`fail_all_pending`, `wake_all_scoped_parkers`,
+        // `name_table.clear_all`) has fully completed (`RT-B2`). Pin & enable
+        // `notified` BEFORE checking state so `notify_waiters()` can never be missed.
+        while !self.inner.shutdown_completed.load(Ordering::Acquire) {
             let notified = self.inner.shutdown_done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.inner.shutdown_state.load(Ordering::Acquire) == SYS_SHUTDOWN {
+            if self.inner.shutdown_completed.load(Ordering::Acquire) {
                 break;
             }
             notified.await;
         }
 
-        let result = self.check_remaining_actors();
-        // Hand off Owned runtime safely (uses dedicated reaper OS thread if on Tokio worker).
-        self.inner.retire_owned_runtime();
-        result
+        self.check_remaining_actors()
     }
 
     async fn run_shutdown_driver(&self) {
@@ -2278,6 +2363,7 @@ impl ActorSystem {
             .fail_all_pending(crate::error::RequestError::SystemShutdown);
         self.inner.wake_all_scoped_parkers();
         self.inner.name_table.clear_all();
+        self.inner.shutdown_completed.store(true, Ordering::Release);
 
         self.inner.actor_unregistered_notify.notify_waiters();
         self.inner.shutdown_done.notify_waiters();
@@ -2285,20 +2371,24 @@ impl ActorSystem {
 
     /// Idempotent synchronous graceful shutdown for non-async callers.
     ///
+    /// In `Owned` mode, shuts down the owned Tokio runtime synchronously on the
+    /// calling thread after logical actor shutdown finishes (zero background
+    /// reaper threads spawned).
+    ///
     /// # Panics
     ///
     /// Panics if invoked from inside an active Tokio runtime worker thread
     /// (use `system.shutdown().await` in async contexts).
     pub fn shutdown_blocking(&self) -> Result<(), ShutdownError> {
-        if self.inner.shutdown_state.load(Ordering::Acquire) == SYS_SHUTDOWN {
+        if self.inner.shutdown_completed.load(Ordering::Acquire) {
             self.inner.retire_owned_runtime();
             return self.check_remaining_actors();
         }
-        // Take the Owned runtime AFTER `block_on(self.shutdown())` finishes so
-        // `handle` remains live while `shutdown()` executes, and if `shutdown()`
-        // ran inside `block_on` (a Tokio context), `retire_owned_runtime` safely
-        // hands it off; if still present here on the sync thread, drop it directly.
-        let res = self.inner.handle.block_on(self.shutdown());
+        // Drive logical shutdown inside `block_on` WITHOUT retiring the Owned
+        // runtime there (`RT-B1`): once `block_on` returns on this non-Tokio
+        // caller thread, `retire_owned_runtime()` executes `rt.shutdown_timeout`
+        // synchronously instead of handing it off to a background reaper thread.
+        let res = self.inner.handle.block_on(self.shutdown_logical());
         self.inner.retire_owned_runtime();
         res
     }
@@ -2616,6 +2706,54 @@ impl fmt::Debug for ActorSystem {
 /// both eager construction ([`Self::spawn`] / [`Self::spawn_ready`]) and
 /// two-phase async construction ([`Self::spawn_with`] /
 /// [`Self::spawn_ready_with`]).
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Echo(u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.runtime.spawner")]
+/// enum EchoProto {
+///     #[request(reply = u32)]
+///     Echo(Echo),
+/// }
+///
+/// struct EchoActor;
+/// impl Actor for EchoActor { type Protocol = EchoProto; }
+/// impl EchoProtoHandler for EchoActor {
+///     fn handle_echo(&mut self, _ctx: &mut Context<Self>, msg: Echo) -> u32 {
+///         msg.0
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys
+///         .spawner()
+///         .mailbox_capacity(32)
+///         .spawn_ready(EchoActor)
+///         .await
+///         .unwrap();
+///     let client = sys.async_client();
+///     let reply = client
+///         .mail(Echo(7))
+///         .request(&actor, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(reply, 7);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 #[must_use = "a Spawner does nothing until a terminal spawn method is called"]
 pub struct Spawner<'a> {
     system: &'a ActorSystem,
@@ -3479,5 +3617,364 @@ mod tests {
             sys.reapable_blocking_join_count()
         );
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn rt_b1_owned_shutdown_blocking_retires_runtime_synchronously() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(2),
+            ..ActorSystemConfig::default()
+        })
+        .unwrap();
+        assert!(sys.is_owned_runtime());
+        assert!(sys.inner.has_owned_runtime());
+
+        // Spawn a raw Tokio task outside `DetachedRegistry` / `active_actors`
+        // so ONLY synchronous `Runtime::shutdown_timeout` cancels and drops it.
+        let task_dropped = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&task_dropped);
+        let started = Arc::new(Notify::new());
+        let started_clone = Arc::clone(&started);
+        sys.handle().spawn(async move {
+            let _guard = DropFlag(flag_clone);
+            started_clone.notify_one();
+            std::future::pending::<()>().await;
+        });
+        sys.block_on(started.notified());
+
+        sys.shutdown_blocking().unwrap();
+
+        assert!(
+            !sys.inner.has_owned_runtime(),
+            "RT-B1: Owned Tokio runtime must be retired before shutdown_blocking returns"
+        );
+        assert!(
+            sys.inner.shutdown_completed.load(Ordering::Acquire),
+            "RT-B2: shutdown_completed must be true upon return"
+        );
+        assert!(
+            task_dropped.load(Ordering::Acquire),
+            "RT-B1: owned Tokio runtime must be shut down synchronously (not handed off asynchronously to raf-rt-reaper)"
+        );
+        // Second call must remain idempotent and succeed immediately.
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rt_b2_shutdown_returns_only_after_step5_cleanup_and_guard_is_idempotent() {
+        #[derive(Debug)]
+        struct DummyMsg;
+        #[derive(Debug)]
+        enum DummyProto {
+            Msg(DummyMsg),
+        }
+        impl Protocol for DummyProto {
+            const WIRE_NAME: &'static str = "raf.test.rt_b2.dummy";
+            const PROTOCOL_ID: ProtocolId = crate::protocol::stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: crate::id::ProtocolVersion = crate::id::ProtocolVersion::V1;
+            const CODEC_ID: crate::id::CodecId = crate::id::CodecId::WINCODE_SERDE;
+            type BlockingMessage = Self;
+            fn into_blocking_message(
+                payload: crate::protocol::Payload<Self>,
+                _reply_route: Option<crate::request::promise::RawReplyRoute>,
+            ) -> Self::BlockingMessage {
+                match payload {
+                    crate::protocol::Payload::Owned(v) => v,
+                    crate::protocol::Payload::Shared(_) => DummyProto::Msg(DummyMsg),
+                }
+            }
+        }
+        struct DummyActor;
+        impl Actor for DummyActor {
+            type Protocol = DummyProto;
+        }
+        impl HandlerDispatch for DummyActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: crate::protocol::Payload<Self::Protocol>,
+                _reply_route: Option<crate::request::promise::RawReplyRoute>,
+            ) {
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: crate::protocol::Payload<Self::Protocol>,
+                _reply_route: Option<crate::request::promise::RawReplyRoute>,
+            ) {
+                unreachable!()
+            }
+        }
+
+        // Repeat across multiple rounds with concurrent `shutdown()` callers
+        // to stress the `SYS_SHUTDOWN` -> Step 5 -> `shutdown_completed` fence.
+        for i in 0..8usize {
+            let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let actor = sys.spawn_ready(DummyActor).await.unwrap();
+            sys.register(format!("svc-{i}"), actor).unwrap();
+            assert_eq!(sys.snapshot().registered_names, 1);
+
+            let s1 = sys.clone();
+            let s2 = sys.clone();
+            let (r1, r2) = tokio::join!(s1.shutdown(), s2.shutdown());
+            r1.unwrap();
+            r2.unwrap();
+
+            assert!(sys.inner.shutdown_completed.load(Ordering::Acquire));
+            assert_eq!(
+                sys.snapshot().registered_names,
+                0,
+                "RT-B2: NameTable must be empty before shutdown() returns"
+            );
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            // Dropping an undefused `ShutdownCompletionGuard` after
+            // `shutdown_completed == true` must be a clean no-op.
+            let guard = ShutdownCompletionGuard {
+                inner: Arc::clone(&sys.inner),
+                retire_owned_on_drop: false,
+                completed: false,
+            };
+            drop(guard);
+            assert!(sys.inner.shutdown_completed.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn rt_b5_invalid_identity_rejected_before_building_owned_runtime() {
+        #[derive(Debug)]
+        struct BadIdentityGen {
+            node: NodeId,
+            nonce: InstanceNonce,
+        }
+        impl NodeIdGenerator for BadIdentityGen {
+            fn next_node_id(&self) -> NodeId {
+                self.node
+            }
+            fn next_instance_nonce(&self) -> InstanceNonce {
+                self.nonce
+            }
+        }
+
+        let err_node = ActorSystem::new(ActorSystemConfig {
+            node_id_generator: Some(Arc::new(BadIdentityGen {
+                node: NodeId::INVALID,
+                nonce: InstanceNonce::new(1),
+            })),
+            ..ActorSystemConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err_node.code, ErrorCode::InvalidArgument);
+
+        let err_nonce = ActorSystem::new(ActorSystemConfig {
+            node_id_generator: Some(Arc::new(BadIdentityGen {
+                node: NodeId::new(1),
+                nonce: InstanceNonce::new(0),
+            })),
+            ..ActorSystemConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err_nonce.code, ErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn rt_b5_register_active_actor_replace_syncs_old_category_atomics() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let addr = sys.allocate_actor_addr();
+
+        let mock_entry = |kind: ActorKind, is_hidden: bool| ActiveActorEntry {
+            target: ActiveActorTarget::Mock {
+                send_user_shutdown: Box::new(|| {}),
+                send_kill: Box::new(|| {}),
+            },
+            kind,
+            is_hidden,
+        };
+
+        sys.register_active_actor(addr, mock_entry(ActorKind::Event, false))
+            .unwrap();
+        assert_eq!(sys.active_user_actor_count(), 1);
+        assert_eq!(sys.active_hidden_actor_count(), 0);
+        assert_eq!(sys.snapshot().active_user_actors, 1);
+        assert_eq!(sys.snapshot().active_blocking_actors, 0);
+
+        // Overwrite with a different `(kind, is_hidden)` pair: old category's
+        // atomic counters must immediately drop back to 0.
+        sys.register_active_actor(addr, mock_entry(ActorKind::Blocking, true))
+            .unwrap();
+        assert_eq!(sys.active_user_actor_count(), 0);
+        assert_eq!(sys.active_hidden_actor_count(), 1);
+        assert_eq!(sys.snapshot().active_user_actors, 0);
+        assert_eq!(sys.snapshot().active_hidden_actors, 0);
+        assert_eq!(sys.snapshot().active_blocking_actors, 1);
+
+        sys.unregister_active_actor(addr);
+        assert_eq!(sys.active_actor_count(), 0);
+        assert_eq!(sys.snapshot().active_blocking_actors, 0);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rt_p1_is_system_fully_shutdown_fast_path_and_delegate_lifecycle() {
+        use crate::error::{RequestError, SendError};
+        use crate::id::{CodecId, ProtocolVersion, VariantId};
+        use crate::mailbox::Priority;
+        use crate::protocol::{Payload, RequestMessage, stable_protocol_id};
+        use crate::request::ResponsePromise;
+        use crate::request::promise::{LocalActorReplySink, RawReplyRoute};
+
+        #[derive(Clone, Debug)]
+        struct Echo(u64);
+
+        #[derive(Clone, Debug)]
+        enum DelegateProto {
+            Echo(Echo),
+        }
+
+        impl Protocol for DelegateProto {
+            const WIRE_NAME: &'static str = "raf.test.rt_p1.delegate";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
+            type BlockingMessage = Self;
+            fn into_blocking_message(
+                payload: Payload<Self>,
+                _reply_route: Option<RawReplyRoute>,
+            ) -> Self::BlockingMessage {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(s) => (*s).clone(),
+                }
+            }
+        }
+
+        impl RequestMessage<DelegateProto> for Echo {
+            const VARIANT_ID: VariantId = VariantId::new(1);
+            type Reply = u64;
+            fn into_protocol(self) -> DelegateProto {
+                DelegateProto::Echo(self)
+            }
+        }
+
+        struct Worker;
+        impl Actor for Worker {
+            type Protocol = DelegateProto;
+        }
+        impl HandlerDispatch for Worker {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                payload: Payload<Self::Protocol>,
+                reply_route: Option<RawReplyRoute>,
+            ) {
+                let DelegateProto::Echo(Echo(v)) = payload.as_ref();
+                if let Some(route) = reply_route {
+                    ResponsePromise::<u64>::from_raw_route(Some(route)).deliver(v + 1);
+                }
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<Self::Protocol>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+                unreachable!()
+            }
+        }
+
+        struct Relay(ActorRef<DelegateProto>);
+        impl Actor for Relay {
+            type Protocol = DelegateProto;
+        }
+        impl HandlerDispatch for Relay {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                payload: Payload<Self::Protocol>,
+                reply_route: Option<RawReplyRoute>,
+            ) {
+                let DelegateProto::Echo(Echo(v)) = payload.as_ref();
+                if let Some(route) = reply_route {
+                    let _ = ResponsePromise::<u64>::from_raw_route(Some(route))
+                        .delegate(&self.0, Echo(*v));
+                }
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<Self::Protocol>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+                unreachable!()
+            }
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let worker = sys.spawn_ready(Worker).await.unwrap();
+        let relay = sys.spawn_ready(Relay(worker.clone())).await.unwrap();
+        let hidden = sys
+            .spawner()
+            .options(SpawnOptions {
+                hidden: true,
+                ..SpawnOptions::default()
+            })
+            .spawn_ready(Worker)
+            .await
+            .unwrap();
+
+        let worker_hdr = worker.local_weak_header();
+        let hidden_hdr = hidden.local_weak_header();
+
+        // Fast path while running: both user and hidden actors report false.
+        assert!(!worker_hdr.is_system_fully_shutdown());
+        assert!(!hidden_hdr.is_system_fully_shutdown());
+
+        // Real actor-to-actor delegation succeeds while running.
+        let client = sys.async_client();
+        let ans = client
+            .mail(Echo(41))
+            .request(&relay, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(ans, 42);
+
+        // Hold a raw reply route pointing at `worker` and verify `delegate`
+        // rejects with `SystemShutdown` after full shutdown.
+        let route_before_shutdown = RawReplyRoute::new(LocalActorReplySink::new(
+            worker_hdr.clone(),
+            crate::MessageId::from_raw(1),
+            None,
+            None,
+            Priority::Normal,
+        ));
+        assert!(!route_before_shutdown.is_system_shutting_down());
+
+        sys.shutdown().await.unwrap();
+
+        assert!(
+            worker_hdr.is_system_fully_shutdown(),
+            "RT-P1: user actor must report fully shutdown after SYS_SHUTDOWN"
+        );
+        assert!(
+            hidden_hdr.is_system_fully_shutdown(),
+            "RT-P1: hidden actor must report fully shutdown after SYS_SHUTDOWN"
+        );
+        assert!(route_before_shutdown.is_system_shutting_down());
+
+        let err = ResponsePromise::<u64>::from_raw_route(Some(route_before_shutdown))
+            .delegate(&worker, Echo(99))
+            .unwrap_err();
+        assert_eq!(err, SendError::SystemShutdown);
+        let _ = RequestError::SystemShutdown;
     }
 }

@@ -20,7 +20,7 @@ use std::collections::BinaryHeap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
@@ -188,9 +188,14 @@ struct ShardState {
 }
 
 impl ShardState {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_at(0)
+    }
+
+    fn new_at(current_tick: u64) -> Self {
         Self {
-            current_tick: 0,
+            current_tick,
             live_entries: 0,
             l0_occ: [0; 4],
             l0: vec_to_boxed_array((0..L0_SLOTS).map(|_| Vec::new()).collect()),
@@ -639,8 +644,18 @@ fn vec_to_boxed_array<T, const N: usize>(v: Vec<T>) -> Box<[T; N]> {
 }
 
 struct WheelShard {
-    state: Mutex<ShardState>,
-    cancelled_counter: Arc<crate::runtime::clock::PaddedCancelledCounter>,
+    /// Lazily initialized on the first timer scheduled on this shard (`RT-P2`),
+    /// eliminating 80 eager heap allocations (~199 KiB) on `ActorSystem::new()`.
+    state: Mutex<Option<Box<ShardState>>>,
+    cancelled_counter: OnceLock<Arc<crate::runtime::clock::PaddedCancelledCounter>>,
+}
+
+impl WheelShard {
+    #[inline]
+    fn counter(&self) -> &Arc<crate::runtime::clock::PaddedCancelledCounter> {
+        self.cancelled_counter
+            .get_or_init(|| Arc::new(crate::runtime::clock::PaddedCancelledCounter::new(0)))
+    }
 }
 
 struct ShardedWheelInner {
@@ -671,8 +686,8 @@ impl ShardedWheelClock {
         let epoch = Instant::now();
         let shards = std::array::from_fn(|_| {
             CachePadded(WheelShard {
-                state: Mutex::new(ShardState::new()),
-                cancelled_counter: Arc::new(crate::runtime::clock::PaddedCancelledCounter::new(0)),
+                state: Mutex::new(None),
+                cancelled_counter: OnceLock::new(),
             })
         });
         let inner = Arc::new(ShardedWheelInner {
@@ -697,8 +712,10 @@ impl ShardedWheelClock {
         self.inner.stopped.store(true, Ordering::SeqCst);
         let mut drained = Vec::new();
         for shard in &self.inner.shards {
-            let mut st = shard.0.state.lock().unwrap_or_else(|p| p.into_inner());
-            drained.extend(st.drain_all_and_cancel());
+            let mut guard = shard.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(st) = guard.as_deref_mut() {
+                drained.extend(st.drain_all_and_cancel());
+            }
         }
         self.inner.active_shards.0.store(0, Ordering::Release);
         for slot in drained {
@@ -726,9 +743,25 @@ impl ShardedWheelClock {
                 s.0.state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .live_entries
+                    .as_deref()
+                    .map_or(0, |st| st.live_entries)
             })
             .sum()
+    }
+
+    /// Returns the number of shards that have been lazily initialized (for tests).
+    #[cfg(test)]
+    pub(crate) fn initialized_shard_count(&self) -> usize {
+        self.inner
+            .shards
+            .iter()
+            .filter(|s| {
+                s.0.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+            })
+            .count()
     }
 }
 
@@ -745,17 +778,22 @@ impl Clock for ShardedWheelClock {
 
         let shard_idx = LOCAL_WHEEL_SHARD.with(Cell::get);
         let shard = &self.inner.shards[shard_idx].0;
-        let slot = TimerSlot::new_tracked(action, Arc::clone(&shard.cancelled_counter));
+        let counter = shard.counter();
+        let slot = TimerSlot::new_tracked(action, Arc::clone(counter));
         let raw_tick = deadline_to_tick(self.inner.epoch, deadline);
 
         let effective_tick = {
-            let mut st = shard.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = shard.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.inner.stopped.load(Ordering::Acquire) {
-                drop(st);
+                drop(guard);
                 slot.mark_removed_from_heap();
                 slot.cancel();
                 return Scheduled::cancelled();
             }
+            let st = guard.get_or_insert_with(|| {
+                let now_tick = now_to_tick(self.inner.epoch, Instant::now());
+                Box::new(ShardState::new_at(now_tick))
+            });
             let was_empty = st.live_entries == 0;
             let effective = raw_tick.max(st.current_tick);
             let hint = st.insert_entry(WheelEntry {
@@ -768,7 +806,7 @@ impl Clock for ShardedWheelClock {
                     .0
                     .fetch_or(1u16 << shard_idx, Ordering::SeqCst);
             }
-            st.maybe_compact(&shard.cancelled_counter, Some(hint));
+            st.maybe_compact(counter, Some(hint));
             effective
         };
 
@@ -836,20 +874,28 @@ async fn run_wheel_driver(inner: Arc<ShardedWheelInner>) {
             mask &= mask - 1;
             let shard = &inner.shards[shard_idx].0;
             let next_tick = {
-                let mut st = shard.state.lock().unwrap_or_else(|p| p.into_inner());
-                let next = st.advance_to(
-                    now_tick,
-                    &mut due_actions,
-                    &mut reinsert_buf,
-                    &shard.cancelled_counter,
-                );
-                if st.live_entries == 0 {
+                let mut guard = shard.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(st) = guard.as_deref_mut() {
+                    let next = st.advance_to(
+                        now_tick,
+                        &mut due_actions,
+                        &mut reinsert_buf,
+                        shard.counter(),
+                    );
+                    if st.live_entries == 0 {
+                        inner
+                            .active_shards
+                            .0
+                            .fetch_and(!(1u16 << shard_idx), Ordering::Release);
+                    }
+                    next
+                } else {
                     inner
                         .active_shards
                         .0
                         .fetch_and(!(1u16 << shard_idx), Ordering::Release);
+                    u64::MAX
                 }
-                next
             };
             if next_tick < global_next {
                 global_next = next_tick;
@@ -1081,6 +1127,69 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(fired.load(Ordering::SeqCst));
+        clock.stop();
+    }
+
+    #[tokio::test]
+    async fn rt_p2_sharded_wheel_lazy_shard_init_and_delayed_first_timer() {
+        // 1. Freshly started wheel allocates 0 shards; stopping unused wheel keeps 0.
+        let unused = ShardedWheelClock::start(&Handle::current());
+        assert_eq!(
+            unused.initialized_shard_count(),
+            0,
+            "RT-P2: ShardedWheelClock::start must lazily defer shard allocation"
+        );
+        assert_eq!(unused.raw_total_len(), 0);
+        unused.stop();
+        assert_eq!(unused.initialized_shard_count(), 0);
+
+        // 2. First timer scheduled after wall-clock time elapses initializes only
+        //    the caller's single shard and fires both past and future timers accurately.
+        let clock = ShardedWheelClock::start(&Handle::current());
+        assert_eq!(clock.initialized_shard_count(), 0);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let order = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let fired = Arc::new(AtomicUsize::new(0));
+
+        let o_past = Arc::clone(&order);
+        let f_past = Arc::clone(&fired);
+        let past_dl = clock
+            .now()
+            .checked_sub(Duration::from_millis(2))
+            .unwrap_or_else(|| clock.now());
+        clock.schedule(
+            past_dl,
+            Box::new(move || {
+                o_past.lock().unwrap().push(1);
+                f_past.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let o_fut = Arc::clone(&order);
+        let f_fut = Arc::clone(&fired);
+        let fut_dl = clock.now() + Duration::from_millis(25);
+        clock.schedule(
+            fut_dl,
+            Box::new(move || {
+                assert!(Instant::now() >= fut_dl);
+                o_fut.lock().unwrap().push(2);
+                f_fut.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert_eq!(
+            clock.initialized_shard_count(),
+            1,
+            "RT-P2: single-thread scheduling must initialize strictly 1 shard"
+        );
+
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while fired.load(Ordering::SeqCst) < 2 && Instant::now() < wait_dl {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+        assert_eq!(clock.raw_total_len(), 0);
         clock.stop();
     }
 }

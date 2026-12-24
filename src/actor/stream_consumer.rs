@@ -33,6 +33,11 @@ use crate::runtime::control_block::{AttachmentId, LocalWeakHeader};
 
 type StreamOnDoneFn<P> = Box<dyn FnOnce() -> Option<P> + Send + 'static>;
 
+/// Upper bound on a single puller burst before flushing into `SpscRing` so
+/// large `batch_credits` (e.g. 1,024+) neither double peak memory in `staging`
+/// nor delay first-item delivery to the consuming actor.
+const MAX_PULL_BURST: usize = 64;
+
 struct StreamBridge<P: Protocol> {
     batch_credits: usize,
     in_flight: AtomicUsize,
@@ -108,6 +113,84 @@ impl<P: Protocol> StreamBridge<P> {
 /// detaches the actor termination hook (zero residue on long-lived actors).
 /// Dropping a `StreamSubscription` does **not** cancel the stream; the stream
 /// continues until completion, explicit [`Self::cancel`], or actor exit.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::collections::VecDeque;
+/// use std::pin::Pin;
+/// use std::task::{Context as TaskContext, Poll};
+/// use std::time::Duration;
+/// use futures_core::Stream;
+/// use raf::actor::StreamSubscription;
+/// use raf::prelude::*;
+///
+/// struct VecStream(VecDeque<u32>);
+/// impl Stream for VecStream {
+///     type Item = u32;
+///     fn poll_next(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Option<u32>> {
+///         Poll::Ready(self.0.pop_front())
+///     }
+/// }
+///
+/// #[derive(Clone, Debug)]
+/// struct Sum;
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.stream.sum")]
+/// enum StreamProto {
+///     Item(u32),
+///     Done,
+///     #[request(reply = u32, deferred)]
+///     WaitSum(Sum),
+/// }
+///
+/// struct SumActor {
+///     total: u32,
+///     done: bool,
+///     waiter: Option<ResponsePromise<u32>>,
+///     sub: Option<StreamSubscription>,
+/// }
+/// impl Actor for SumActor {
+///     type Protocol = StreamProto;
+///     async fn on_start(&mut self, ctx: &mut Context<Self>) -> Result<(), ActorError> {
+///         let s = VecStream(VecDeque::from([1, 2, 3, 4]));
+///         self.sub = Some(ctx.consume_stream(s, 4, StreamProto::Item, || Some(StreamProto::Done)));
+///         Ok(())
+///     }
+/// }
+/// impl StreamProtoHandler for SumActor {
+///     fn handle_item(&mut self, _ctx: &mut Context<Self>, v: u32) { self.total += v; }
+///     fn handle_done(&mut self, _ctx: &mut Context<Self>) {
+///         self.done = true;
+///         if let Some(p) = self.waiter.take() { p.deliver(self.total); }
+///     }
+///     fn handle_wait_sum(&mut self, _ctx: &mut Context<Self>, _req: Sum, p: ResponsePromise<u32>) {
+///         if self.done { p.deliver(self.total); } else { self.waiter = Some(p); }
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys
+///         .spawn_ready(SumActor { total: 0, done: false, waiter: None, sub: None })
+///         .await
+///         .unwrap();
+///     let sum = sys
+///         .async_client()
+///         .mail(Sum)
+///         .request(&actor, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(sum, 10);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 #[derive(Clone)]
 pub struct StreamSubscription {
     cancel_fn: Arc<dyn Fn() + Send + Sync>,
@@ -115,6 +198,13 @@ pub struct StreamSubscription {
 }
 
 impl StreamSubscription {
+    fn cancelled() -> Self {
+        Self {
+            cancel_fn: Arc::new(|| {}),
+            cancelled_flag: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     /// Cancels stream consumption immediately (idempotent).
     #[inline]
     pub fn cancel(&self) {
@@ -178,6 +268,13 @@ fn schedule_drain_if_needed<A: Actor>(
 ) -> bool {
     if bridge.is_cancelled() {
         return false;
+    }
+    // Fast read-only check before the `SeqCst` RMW: avoids cross-core write
+    // contention when a drain action is already scheduled (`ACT-P1`). The
+    // caller issues a `SeqCst` fence/store before calling here so this load
+    // pairs with `finish_or_rearm`'s `drain_scheduled.store(false, SeqCst)`.
+    if bridge.drain_scheduled.load(Ordering::SeqCst) {
+        return true;
     }
     if bridge
         .drain_scheduled
@@ -297,6 +394,13 @@ fn finish_or_rearm<A: Actor>(
         {
             hdr.detach_on_terminate(att_id);
         }
+        // Release completed puller `DetachedHandle` on natural EOF so storing
+        // `StreamSubscription` does not pin finished task metadata (`ACT-B3`).
+        let _ = bridge
+            .task_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         consumer.clear();
         let keepalive = bridge.take_keepalive();
         if let Some(f) = done_fn
@@ -327,6 +431,7 @@ fn finish_or_rearm<A: Actor>(
     // Release `drain_scheduled` and Dekker re-check whether the producer pushed
     // new items or set `stream_eof` while we were draining!
     bridge.drain_scheduled.store(false, Ordering::SeqCst);
+    std::sync::atomic::fence(Ordering::SeqCst);
     if !consumer.is_empty() || bridge.stream_eof.load(Ordering::SeqCst) {
         let _ = schedule_drain_if_needed::<A>(weak_actor, bridge, consumer);
     }
@@ -347,6 +452,14 @@ where
     MapItem: FnMut(T) -> A::Protocol + Send + 'static,
     OnDone: FnOnce() -> Option<A::Protocol> + Send + 'static,
 {
+    // If the actor's mailbox is already closed (e.g. called from `on_exit`),
+    // return an immediately cancelled subscription without polling `stream`,
+    // pinning a strong self-ref, or spawning a puller task (`ACT-B3` / `ACT-B4`).
+    let self_hdr = ctx.self_header_weak();
+    if self_hdr.as_ref().is_some_and(|hdr| hdr.is_closed()) {
+        return StreamSubscription::cancelled();
+    }
+
     let credits = batch_credits.max(1);
     let (mut tx, rx) = SpscRing::<A::Protocol>::channel(credits);
     let consumer = ConsumerCell::new(rx);
@@ -368,7 +481,7 @@ where
 
     // Wire automatic cancellation on actor exit (with revocable AttachmentId!).
     let weak_actor = ctx.self_weak();
-    if let Some(hdr) = ctx.self_header_weak() {
+    if let Some(hdr) = self_hdr {
         let bridge_term = Arc::clone(&bridge);
         let consumer_term = Arc::clone(&consumer);
         let att_id = hdr.attach_on_terminate(move |_reason| {
@@ -381,9 +494,10 @@ where
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some((hdr, att_id));
         } else {
-            // Actor already terminated!
+            // Actor already terminated concurrently!
             bridge.cancel();
             consumer.clear();
+            return StreamSubscription::cancelled();
         }
     }
 
@@ -405,12 +519,19 @@ where
             }
         }
 
+        enum BurstOutcome {
+            Items,
+            Eof,
+            Cancelled,
+        }
+
         let mut guard = PullerPanicGuard {
             bridge: Arc::clone(&bridge_task),
             consumer: Arc::clone(&consumer_task),
             completed_cleanly: false,
         };
         let mut stream = pin!(stream);
+        let mut staging: Vec<A::Protocol> = Vec::new();
         loop {
             if bridge_task.is_cancelled() {
                 guard.completed_cleanly = true;
@@ -418,7 +539,8 @@ where
             }
 
             // Demand-driven gate: NEVER poll `stream` when `in_flight >= batch_credits`!
-            while bridge_task.in_flight.load(Ordering::Acquire) >= bridge_task.batch_credits {
+            let mut cur_in_flight = bridge_task.in_flight.load(Ordering::Acquire);
+            while cur_in_flight >= bridge_task.batch_credits {
                 if bridge_task.is_cancelled() {
                     guard.completed_cleanly = true;
                     return;
@@ -430,10 +552,12 @@ where
                     guard.completed_cleanly = true;
                     return;
                 }
-                if bridge_task.in_flight.load(Ordering::Acquire) < bridge_task.batch_credits {
+                cur_in_flight = bridge_task.in_flight.load(Ordering::Acquire);
+                if cur_in_flight < bridge_task.batch_credits {
                     break;
                 }
                 notified.await;
+                cur_in_flight = bridge_task.in_flight.load(Ordering::Acquire);
             }
 
             if bridge_task.is_cancelled() {
@@ -441,47 +565,74 @@ where
                 break;
             }
 
-            // Pull next item from the stream (also waking on cancellation).
-            let next_item = {
+            // Pull a ready burst of up to `budget` items (capped at `MAX_PULL_BURST`
+            // so large `batch_credits` pipeline smoothly without doubling peak
+            // memory), yielding immediately with zero extra latency if `stream`
+            // returns `Pending` after 1+ items, and always keeping `producer_wake`
+            // registered whenever returning `Poll::Pending` (`ACT-B3` / `ACT-P1`).
+            let budget = (bridge_task.batch_credits - cur_in_flight).min(MAX_PULL_BURST);
+            staging.clear();
+            let outcome = {
                 let notified = bridge_task.producer_wake.notified();
                 tokio::pin!(notified);
                 poll_fn(|cx| {
                     if bridge_task.is_cancelled() {
-                        return Poll::Ready(None);
+                        return Poll::Ready(BurstOutcome::Cancelled);
                     }
-                    if let Poll::Ready(opt) = stream.as_mut().poll_next(cx) {
-                        return Poll::Ready(Some(opt));
-                    }
-                    if notified.as_mut().poll(cx).is_ready() {
+                    while staging.len() < budget {
                         if bridge_task.is_cancelled() {
-                            return Poll::Ready(None);
+                            return Poll::Ready(BurstOutcome::Cancelled);
                         }
-                        notified.set(bridge_task.producer_wake.notified());
-                        let _ = notified.as_mut().poll(cx);
-                        if bridge_task.is_cancelled() {
-                            return Poll::Ready(None);
+                        match stream.as_mut().poll_next(cx) {
+                            Poll::Ready(Some(raw)) => {
+                                staging.push(map_item(raw));
+                            }
+                            Poll::Ready(None) => {
+                                return Poll::Ready(BurstOutcome::Eof);
+                            }
+                            Poll::Pending => {
+                                if !staging.is_empty() {
+                                    return Poll::Ready(BurstOutcome::Items);
+                                }
+                                // No items ready yet; ensure `notified` stays
+                                // armed on `producer_wake` before returning `Pending`.
+                                while notified.as_mut().poll(cx).is_ready() {
+                                    if bridge_task.is_cancelled() {
+                                        return Poll::Ready(BurstOutcome::Cancelled);
+                                    }
+                                    notified.set(bridge_task.producer_wake.notified());
+                                }
+                                // Final Dekker check after registering on `producer_wake`:
+                                // `Notify::notify_waiters()` stores no permit if it raced
+                                // before our first `notified.poll(cx)`.
+                                if bridge_task.is_cancelled() {
+                                    return Poll::Ready(BurstOutcome::Cancelled);
+                                }
+                                return Poll::Pending;
+                            }
                         }
                     }
-                    Poll::Pending
+                    Poll::Ready(BurstOutcome::Items)
                 })
                 .await
             };
 
-            let Some(opt_item) = next_item else {
-                // Cancelled while awaiting stream.
-                guard.completed_cleanly = true;
-                break;
-            };
-
-            match opt_item {
-                Some(raw) => {
-                    let mapped = map_item(raw);
-                    // Reserve credit BEFORE pushing into `SpscRing` so an actor
-                    // consuming the item immediately on another thread can never
-                    // underflow `in_flight`!
-                    bridge_task.in_flight.fetch_add(1, Ordering::SeqCst);
-                    if tx.push(mapped).is_err() {
-                        bridge_task.in_flight.fetch_sub(1, Ordering::AcqRel);
+            match outcome {
+                BurstOutcome::Cancelled => {
+                    guard.completed_cleanly = true;
+                    break;
+                }
+                BurstOutcome::Items => {
+                    let n = staging.len();
+                    // Reserve credits BEFORE publishing into `SpscRing` so an
+                    // actor consuming immediately on another thread can never
+                    // underflow `in_flight`.
+                    bridge_task.in_flight.fetch_add(n, Ordering::AcqRel);
+                    let pushed = tx.push_bulk(staging.drain(..));
+                    if pushed < n {
+                        bridge_task
+                            .in_flight
+                            .fetch_sub(n - pushed, Ordering::AcqRel);
                         bridge_task.cancel();
                         guard.completed_cleanly = true;
                         break;
@@ -492,7 +643,20 @@ where
                         break;
                     }
                 }
-                None => {
+                BurstOutcome::Eof => {
+                    let n = staging.len();
+                    if n > 0 {
+                        bridge_task.in_flight.fetch_add(n, Ordering::AcqRel);
+                        let pushed = tx.push_bulk(staging.drain(..));
+                        if pushed < n {
+                            bridge_task
+                                .in_flight
+                                .fetch_sub(n - pushed, Ordering::AcqRel);
+                            bridge_task.cancel();
+                            guard.completed_cleanly = true;
+                            break;
+                        }
+                    }
                     bridge_task.stream_eof.store(true, Ordering::SeqCst);
                     let _ = schedule_drain_if_needed::<A>(&weak_task, &bridge_task, &consumer_task);
                     guard.completed_cleanly = true;
@@ -786,6 +950,61 @@ mod tests {
 
         drop(a1);
         drop(a2);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn act_b3_finish_or_rearm_clears_task_handle_on_natural_eof() {
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+
+        use super::{ConsumerCell, StreamBridge, finish_or_rearm};
+        use crate::lockfree::SpscRing;
+        use crate::runtime::DetachedHandle;
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let actor = sys
+            .spawn_ready(SlowConsumerActor {
+                delay_every_n: 0,
+                consumed: Arc::new(AtomicUsize::new(0)),
+                sum: Arc::new(AtomicUsize::new(0)),
+                done: Arc::new(AtomicBool::new(false)),
+                sub: None,
+            })
+            .await
+            .unwrap();
+
+        let (_tx, rx) = SpscRing::<StreamProto>::channel(4);
+        let consumer = ConsumerCell::new(rx);
+        let dummy_join = tokio::spawn(async {});
+        let dummy_handle = DetachedHandle::new(dummy_join.abort_handle());
+        let _ = dummy_join.await;
+
+        let bridge = Arc::new(StreamBridge::<StreamProto> {
+            batch_credits: 4,
+            in_flight: AtomicUsize::new(0),
+            drain_scheduled: AtomicBool::new(true),
+            stream_eof: AtomicBool::new(true),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            producer_wake: Notify::new(),
+            task_handle: Mutex::new(Some(dummy_handle)),
+            term_attachment: Mutex::new(None),
+            on_done: Mutex::new(None),
+            keepalive: Mutex::new(None),
+        });
+
+        assert!(
+            bridge.task_handle.lock().unwrap().is_some(),
+            "precondition: task_handle must be present before EOF completion"
+        );
+        let mut ctx = Context::<SlowConsumerActor>::__new_test_context();
+        finish_or_rearm::<SlowConsumerActor>(&mut ctx, &actor.downgrade(), &bridge, &consumer);
+        assert!(
+            bridge.task_handle.lock().unwrap().is_none(),
+            "finish_or_rearm must clear task_handle on natural EOF so retained subscriptions do not pin finished handles"
+        );
+
+        drop(actor);
         sys.shutdown().await.unwrap();
     }
 }

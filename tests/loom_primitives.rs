@@ -1012,3 +1012,203 @@ fn loom_blk_p1_blocking_parker_clear_permit_with_dekker_refcount_never_loses_wak
         );
     });
 }
+
+#[test]
+fn loom_lf_b2_free_list_concurrent_fresh_add_and_try_get_acquire_edge() {
+    use loom::cell::UnsafeCell;
+    use raf::internal::{FreeList, FreeListHeader, FreeListNode};
+
+    struct LoomNode {
+        header: FreeListHeader<Self>,
+        payload: UnsafeCell<usize>,
+    }
+
+    // SAFETY: Every `LoomNode` is kept alive in `Arena` until strictly after the
+    // `FreeList` and all threads referencing it have finished.
+    unsafe impl FreeListNode for LoomNode {
+        fn free_list_header(&self) -> &FreeListHeader<Self> {
+            &self.header
+        }
+    }
+
+    // Exhaustive `LF-B2` weak-memory proof against the production `FreeList`:
+    // - Node A starts on the free-list (`payload = 10`).
+    // - Thread 1 initializes a brand-new Node B (`payload = 20`) and pushes it
+    //   via `FreeList::add`.
+    // - Threads 2 & 3 race `FreeList::try_get()`: one may fail the `head` CAS
+    //   on Node A and receive `actual = node_b` via the CAS failure branch.
+    //   With `Ordering::Acquire` on CAS failure (`LF-B2`), dereferencing
+    //   `node_b`'s `FreeListHeader` and non-atomic `UnsafeCell` payload is
+    //   strictly synchronized; with `Ordering::Relaxed`, Loom flags a race.
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    builder.check(|| {
+        let list = Arc::new(FreeList::<LoomNode>::new());
+        let node_a = Box::into_raw(Box::new(LoomNode {
+            header: FreeListHeader::new(),
+            payload: UnsafeCell::new(10),
+        }));
+        // SAFETY: `node_a` is uniquely owned and stays allocated until model end.
+        unsafe { list.add(node_a) };
+
+        let node_b_slot = Arc::new(loom::sync::atomic::AtomicPtr::new(std::ptr::null_mut()));
+
+        let l1 = Arc::clone(&list);
+        let nb = Arc::clone(&node_b_slot);
+        let t1 = thread::spawn(move || {
+            let node_b = Box::into_raw(Box::new(LoomNode {
+                header: FreeListHeader::new(),
+                payload: UnsafeCell::new(20),
+            }));
+            nb.store(node_b, Ordering::Release);
+            // SAFETY: `node_b` is uniquely owned and freed only after all threads join.
+            unsafe { l1.add(node_b) };
+        });
+
+        let l2 = Arc::clone(&list);
+        let t2 = thread::spawn(move || {
+            let p = l2.try_get();
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: Exclusive pop from `FreeList` synchronizes with `add()`.
+                let v = unsafe { (*p).payload.with(|ptr| *ptr) };
+                Some((p as usize, v))
+            }
+        });
+
+        let l3 = Arc::clone(&list);
+        let t3 = thread::spawn(move || {
+            let p = l3.try_get();
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: Exclusive pop from `FreeList` synchronizes with `add()`.
+                let v = unsafe { (*p).payload.with(|ptr| *ptr) };
+                Some((p as usize, v))
+            }
+        });
+
+        t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let r3 = t3.join().unwrap();
+
+        let mut popped = Vec::new();
+        if let Some(x) = r2 {
+            popped.push(x);
+        }
+        if let Some(x) = r3 {
+            popped.push(x);
+        }
+        loop {
+            let p = list.try_get();
+            if p.is_null() {
+                break;
+            }
+            // SAFETY: All threads have joined; exclusive ownership of popped node.
+            let v = unsafe { (*p).payload.with(|ptr| *ptr) };
+            popped.push((p as usize, v));
+        }
+
+        let node_b = node_b_slot.load(Ordering::Acquire);
+        assert_eq!(popped.len(), 2, "must pop both A and B with zero loss");
+        popped.sort_unstable_by_key(|&(_, v)| v);
+        assert_eq!(popped, vec![(node_a as usize, 10), (node_b as usize, 20)]);
+
+        // SAFETY: All threads joined and `list` is drained.
+        unsafe {
+            drop(Box::from_raw(node_a));
+            drop(Box::from_raw(node_b));
+        }
+    });
+}
+
+#[test]
+fn loom_lf_b2_free_list_aba_pop_reinsert_pop_never_corrupts_or_loses_nodes() {
+    use loom::cell::UnsafeCell;
+    use raf::internal::{FreeList, FreeListHeader, FreeListNode};
+
+    struct AbaNode {
+        header: FreeListHeader<Self>,
+        id: UnsafeCell<usize>,
+    }
+
+    // SAFETY: Nodes live until strictly after all threads join.
+    unsafe impl FreeListNode for AbaNode {
+        fn free_list_header(&self) -> &FreeListHeader<Self> {
+            &self.header
+        }
+    }
+
+    // Classic ABA + `SHOULD_BE_ON_FREELIST` handoff proof on production `FreeList`:
+    // Start with `head -> A -> B`. Thread 1 calls `try_get()` while Thread 2
+    // pops A (and optionally B), mutates payload, and re-adds A while Thread 1
+    // may still hold a temporary ref on A!
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(2);
+    builder.check(|| {
+        let list = Arc::new(FreeList::<AbaNode>::new());
+        let node_a = Box::into_raw(Box::new(AbaNode {
+            header: FreeListHeader::new(),
+            id: UnsafeCell::new(1),
+        }));
+        let node_b = Box::into_raw(Box::new(AbaNode {
+            header: FreeListHeader::new(),
+            id: UnsafeCell::new(2),
+        }));
+        // SAFETY: Nodes live until after threads join.
+        unsafe {
+            list.add(node_b);
+            list.add(node_a);
+        }
+
+        let l1 = Arc::clone(&list);
+        let t1 = thread::spawn(move || l1.try_get() as usize);
+
+        let l2 = Arc::clone(&list);
+        let t2 = thread::spawn(move || {
+            let p1 = l2.try_get();
+            if !p1.is_null() {
+                // Mutate payload while exclusively owned, then return to `FreeList`
+                // (potentially triggering `SHOULD_BE_ON_FREELIST` handoff to `t1`).
+                // SAFETY: Exclusive pop guarantees sole ownership until `add()`.
+                unsafe {
+                    (*p1).id.with_mut(|v| *v += 10);
+                    l2.add(p1);
+                }
+            }
+            l2.try_get() as usize
+        });
+
+        let g1 = t1.join().unwrap();
+        let g2 = t2.join().unwrap();
+
+        let mut seen = Vec::new();
+        if g1 != 0 {
+            seen.push(g1);
+        }
+        if g2 != 0 {
+            seen.push(g2);
+        }
+        loop {
+            let p = list.try_get();
+            if p.is_null() {
+                break;
+            }
+            seen.push(p as usize);
+        }
+        seen.sort_unstable();
+        let mut expected = vec![node_a as usize, node_b as usize];
+        expected.sort_unstable();
+        assert_eq!(
+            seen, expected,
+            "ABA + SHOULD_BE_ON_FREELIST handoff must recover every node exactly once"
+        );
+
+        // SAFETY: All threads joined.
+        unsafe {
+            drop(Box::from_raw(node_a));
+            drop(Box::from_raw(node_b));
+        }
+    });
+}

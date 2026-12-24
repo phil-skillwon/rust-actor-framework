@@ -71,7 +71,7 @@ struct SubQueueRecyclePool {
 }
 
 impl SubQueueRecyclePool {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             implicit: FreeList::new(),
             explicit: FreeList::new(),
@@ -260,21 +260,35 @@ struct MpmcProducerState<T> {
     next_block_index_cap: usize,
 }
 
+/// Zero-sized 64-byte alignment separator for `#[repr(C)]` cache-line boundaries.
+#[repr(align(64))]
+struct Align64;
+
 #[repr(C, align(64))]
 struct MpmcSubQueue<T> {
-    // Producer-written hot fields (isolated on Cache Line 0, `G17-PERF-01`)
+    // Cache Line 0: Producer-written hot fields (40B, `G17-PERF-01`)
     tail_idx: AtomicUsize,
     block_index: AtomicPtr<BlockIndexHeader<T>>,
     prod: UnsafeCell<MpmcProducerState<T>>,
     push_state: AtomicU8,
-    // Consumer-contended hot fields (separate cache line from producer!)
-    head_idx: CachePadded<AtomicUsize>,
+    // Cache Line 1: Consumer-contended hot fields + read-only list link (32B, `LF-P3`)
+    _cons_pad: Align64,
+    head_idx: AtomicUsize,
     dequeue_optimistic: AtomicUsize,
     dequeue_overcommit: AtomicUsize,
-    // Intrusive producer list link + thread-exit/token reclamation & close sealing state
     next_prod: AtomicPtr<MpmcSubQueue<T>>,
+    // Cache Line 2: Cold thread-exit/token reclamation header (40B)
+    _recycle_pad: Align64,
     recycle_link: RecycleSubLink,
 }
+
+#[cfg(not(loom))]
+const _: () = {
+    assert!(std::mem::offset_of!(MpmcSubQueue<()>, head_idx) == 64);
+    assert!(std::mem::offset_of!(MpmcSubQueue<()>, next_prod) < 128);
+    assert!(std::mem::offset_of!(MpmcSubQueue<()>, recycle_link) == 128);
+    assert!(std::mem::size_of::<MpmcSubQueue<()>>() == 192);
+};
 
 impl<T> MpmcSubQueue<T> {
     fn new_raw(is_implicit: bool) -> *mut Self {
@@ -286,11 +300,13 @@ impl<T> MpmcSubQueue<T> {
                 tail_block: ptr::null_mut(),
                 next_block_index_cap: INITIAL_BLOCK_INDEX_CAP << 1,
             }),
-            head_idx: CachePadded::new(AtomicUsize::new(0)),
+            _cons_pad: Align64,
+            head_idx: AtomicUsize::new(0),
             dequeue_optimistic: AtomicUsize::new(0),
             dequeue_overcommit: AtomicUsize::new(0),
             next_prod: AtomicPtr::new(ptr::null_mut()),
             push_state: AtomicU8::new(SUB_IDLE),
+            _recycle_pad: Align64,
             recycle_link: RecycleSubLink {
                 lifecycle: AtomicUsize::new(LIFE_ACTIVE),
                 is_implicit,
@@ -518,7 +534,18 @@ impl<T> MpmcSubQueue<T> {
 
     /// Lock-free MPMC bulk dequeue appending up to `max` items into `out`
     /// (`concurrentqueue.h:2809-2908`).
+    #[inline]
     fn dequeue_bulk(&self, parent: &ShardedMpmc<T>, out: &mut Vec<T>, max: usize) -> usize {
+        self.dequeue_bulk_with_reserve(parent, out, max, |v, n| v.reserve(n))
+    }
+
+    fn dequeue_bulk_with_reserve(
+        &self,
+        parent: &ShardedMpmc<T>,
+        out: &mut Vec<T>,
+        max: usize,
+        reserve_fn: impl FnOnce(&mut Vec<T>, usize),
+    ) -> usize {
         if max == 0 {
             return 0;
         }
@@ -543,9 +570,32 @@ impl<T> MpmcSubQueue<T> {
                     self.dequeue_overcommit
                         .fetch_add(desired - actual, Ordering::Release);
                 }
+                // `LF-B4`: Reserve output vector capacity BEFORE claiming
+                // `head_idx` so a capacity-overflow / OOM panic rolls back our
+                // optimistic reservation cleanly without leaking items or
+                // permanently pinning `BlockIndexEntry` slots.
+                struct ReserveRollbackGuard<'a> {
+                    overcommit: &'a AtomicUsize,
+                    actual: usize,
+                    armed: bool,
+                }
+                impl Drop for ReserveRollbackGuard<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.overcommit.fetch_add(self.actual, Ordering::Release);
+                        }
+                    }
+                }
+                let mut reserve_guard = ReserveRollbackGuard {
+                    overcommit: &self.dequeue_overcommit,
+                    actual,
+                    armed: true,
+                };
+                reserve_fn(out, actual);
+                reserve_guard.armed = false;
                 let first_index = self.head_idx.fetch_add(actual, Ordering::AcqRel);
                 let end_all = first_index.wrapping_add(actual);
-                out.reserve(actual);
 
                 // SAFETY: Every index in `first_index..end_all` is initialized
                 // and exclusively owned by this consumer via `head_idx.fetch_add`.
@@ -673,6 +723,22 @@ struct PopHint<T> {
 }
 
 /// Unbounded lock-free sharded MPMC queue faithfully modeled on C++ `concurrentqueue`.
+///
+/// # Examples
+///
+/// ```
+/// use raf::lockfree::ShardedMpmc;
+///
+/// let q = ShardedMpmc::<u32>::new();
+/// let mut ptok = q.producer_token();
+/// let mut ctok = q.consumer_token();
+///
+/// assert_eq!(ptok.push_bulk([10, 20, 30]), 3);
+/// let mut out = Vec::new();
+/// assert_eq!(ctok.try_pop_bulk(&mut out, 8), 3);
+/// assert_eq!(out, vec![10, 20, 30]);
+/// assert!(ctok.try_pop().is_none());
+/// ```
 pub struct ShardedMpmc<T> {
     producer_hash: AtomicPtr<ProducerHash>,
     resize_lock: AtomicBool,
@@ -860,7 +926,8 @@ impl<'q, T> MpmcConsumerToken<'q, T> {
         // SAFETY: `cur_prod` is non-null after `update_after_rotation`.
         let mut count = unsafe { (*self.cur_prod).dequeue_bulk(self.queue, out, max) };
         if count == max {
-            self.items_consumed_from_cur = self.items_consumed_from_cur.saturating_add(max as u32);
+            let add = max.min(u32::MAX as usize) as u32;
+            self.items_consumed_from_cur = self.items_consumed_from_cur.saturating_add(add);
             if self.items_consumed_from_cur >= CONSUMER_ROTATE_QUOTA {
                 self.queue
                     .global_consumer_offset
@@ -868,7 +935,8 @@ impl<'q, T> MpmcConsumerToken<'q, T> {
             }
             return max;
         }
-        self.items_consumed_from_cur = self.items_consumed_from_cur.saturating_add(count as u32);
+        let add = count.min(u32::MAX as usize) as u32;
+        self.items_consumed_from_cur = self.items_consumed_from_cur.saturating_add(add);
         max -= count;
 
         let head = untag_mpmc_sub_ptr(self.queue.producer_list_head.load(Ordering::Acquire));
@@ -893,8 +961,14 @@ impl<'q, T> MpmcConsumerToken<'q, T> {
             let deq = unsafe { (*ptr).dequeue_bulk(self.queue, out, max) };
             count += deq;
             if deq > 0 {
+                let deq_u32 = deq.min(u32::MAX as usize) as u32;
                 self.cur_prod = ptr;
-                self.items_consumed_from_cur = deq as u32;
+                self.items_consumed_from_cur = deq_u32;
+                if self.items_consumed_from_cur >= CONSUMER_ROTATE_QUOTA {
+                    self.queue
+                        .global_consumer_offset
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
             if deq == max {
                 break;
@@ -1651,5 +1725,100 @@ impl<T> Drop for ShardedMpmc<T> {
                 hash = prev;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct DropItem {
+        seq: usize,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropItem {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn lf_b4_dequeue_bulk_reserve_panic_preserves_items_and_overcommit_miri_safe() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let q = ShardedMpmc::<DropItem>::new();
+            let mut ptok = q.producer_token();
+            for seq in 0..70usize {
+                ptok.push(DropItem {
+                    seq,
+                    drops: Arc::clone(&drops),
+                })
+                .unwrap();
+            }
+
+            // Inject a panic inside `out.reserve(actual)` during `dequeue_bulk`:
+            // before `LF-B4`, `head_idx` was already advanced, permanently leaking
+            // the 40 items and pinning their `BlockIndexEntry` slots.
+            let mut out = Vec::new();
+            let sub = ptok.sub;
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `sub` belongs to `q` and lives until `q` drops.
+                unsafe {
+                    (*sub).dequeue_bulk_with_reserve(&q, &mut out, 40, |_, _| {
+                        panic!("simulated Vec::reserve capacity overflow")
+                    })
+                }
+            }));
+            assert!(panic_res.is_err());
+            assert!(out.is_empty());
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+            // Every single item must still be present and consumable in strict FIFO order!
+            let mut ctok = q.consumer_token();
+            let mut drained = Vec::new();
+            while drained.len() < 70 {
+                let n = ctok.try_pop_bulk(&mut drained, 25);
+                assert!(n > 0);
+            }
+            assert!(ctok.try_pop().is_none());
+            let seqs: Vec<usize> = drained.iter().map(|d| d.seq).collect();
+            assert_eq!(seqs, (0..70usize).collect::<Vec<_>>());
+            drop(drained);
+            assert_eq!(drops.load(Ordering::Relaxed), 70);
+
+            // Re-pushing 70 items reuses freed blocks with 0 extra heap allocation growth.
+            let steady_bytes = q.exact_heap_bytes();
+            for seq in 0..70usize {
+                ptok.push(DropItem {
+                    seq,
+                    drops: Arc::clone(&drops),
+                })
+                .unwrap();
+            }
+            assert_eq!(q.exact_heap_bytes(), steady_bytes);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 140);
+    }
+
+    #[test]
+    fn lf_b6_consumer_token_bulk_clamps_large_max_and_rotates() {
+        let q = ShardedMpmc::<(usize, usize)>::new();
+        let mut p0 = q.producer_token();
+        let mut p1 = q.producer_token();
+        let count = (CONSUMER_ROTATE_QUOTA as usize) + 16;
+        assert_eq!(p0.push_bulk((0..count).map(|i| (0, i))), count);
+        assert_eq!(p1.push_bulk((0..count).map(|i| (1, i))), count);
+
+        let mut ctok = q.consumer_token();
+        let mut out = Vec::new();
+        // Passing `usize::MAX` exercises saturating `u32` clamping (`LF-B6`) without truncating.
+        let popped = ctok.try_pop_bulk(&mut out, usize::MAX);
+        assert_eq!(popped, count * 2);
+        assert!(q.global_consumer_offset.load(Ordering::Relaxed) >= 1);
+        assert!(ctok.try_pop().is_none());
     }
 }

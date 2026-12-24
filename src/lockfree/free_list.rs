@@ -5,21 +5,34 @@
 //! Faithfully implements the `FreeList<N>` algorithm from C++ `concurrentqueue.h`
 //! (`REFS_MASK = 0x7FFF_FFFF`, `SHOULD_BE_ON_FREELIST = 0x8000_0000`).
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::ptr;
+#[cfg(not(loom))]
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 const REFS_MASK: u32 = 0x7FFF_FFFF;
 const SHOULD_BE_ON_FREELIST: u32 = 0x8000_0000;
 
 /// Intrusive linkage metadata embedded in any block recycled by [`FreeList`].
-pub(crate) struct FreeListHeader<N> {
+pub struct FreeListHeader<N> {
     refs: AtomicU32,
     next: AtomicPtr<N>,
 }
 
 impl<N> FreeListHeader<N> {
+    #[cfg(not(loom))]
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
+        Self {
+            refs: AtomicU32::new(0),
+            next: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    #[cfg(loom)]
+    #[inline]
+    pub fn new() -> Self {
         Self {
             refs: AtomicU32::new(0),
             next: AtomicPtr::new(ptr::null_mut()),
@@ -33,19 +46,28 @@ impl<N> FreeListHeader<N> {
 /// Implementors must guarantee that every node passed to [`FreeList::add`]
 /// remains valid at a stable heap address until the owning queue (and its
 /// `FreeList`) is dropped.
-pub(crate) unsafe trait FreeListNode: Sized {
+pub unsafe trait FreeListNode: Sized {
     /// Returns a shared reference to the embedded free-list header.
     fn free_list_header(&self) -> &FreeListHeader<Self>;
 }
 
 /// Lock-free ABA-safe intrusive free-list (unordered stack) for block reuse.
-pub(crate) struct FreeList<N: FreeListNode> {
+pub struct FreeList<N: FreeListNode> {
     head: AtomicPtr<N>,
 }
 
 impl<N: FreeListNode> FreeList<N> {
+    #[cfg(not(loom))]
     #[inline]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
+        Self {
+            head: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    #[cfg(loom)]
+    #[inline]
+    pub fn new() -> Self {
         Self {
             head: AtomicPtr::new(ptr::null_mut()),
         }
@@ -59,7 +81,7 @@ impl<N: FreeListNode> FreeList<N> {
     /// - `node` must remain allocated at a valid address until the owning queue
     ///   is dropped.
     #[inline]
-    pub(crate) unsafe fn add(&self, node: *mut N) {
+    pub unsafe fn add(&self, node: *mut N) {
         // SAFETY: Caller guarantees `node` is non-null and remains allocated
         // for the lifetime of this `FreeList`.
         let hdr = unsafe { (*node).free_list_header() };
@@ -72,7 +94,7 @@ impl<N: FreeListNode> FreeList<N> {
     /// Attempts to pop a recycled block from the free-list, returning `null` if
     /// the free-list is currently empty.
     #[inline]
-    pub(crate) fn try_get(&self) -> *mut N {
+    pub fn try_get(&self) -> *mut N {
         let mut head = self.head.load(Ordering::Acquire);
         while !head.is_null() {
             let prev_head = head;
@@ -86,15 +108,20 @@ impl<N: FreeListNode> FreeList<N> {
                     .compare_exchange(refs, refs + 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_err()
             {
+                #[cfg(loom)]
+                loom::thread::yield_now();
                 head = self.head.load(Ordering::Acquire);
                 continue;
             }
 
             // Refcount > 0 pins `head` from being re-inserted while we inspect `next`.
             let next = hdr.next.load(Ordering::Relaxed);
+            // `LF-B2`: Failure ordering MUST be `Acquire` because `actual` may
+            // point to a newly allocated node published via `Release` CAS whose
+            // `FreeListHeader` is dereferenced on the next iteration.
             match self
                 .head
-                .compare_exchange(head, next, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(head, next, Ordering::Acquire, Ordering::Acquire)
             {
                 Ok(_) => {
                     debug_assert_eq!(hdr.refs.load(Ordering::Relaxed) & SHOULD_BE_ON_FREELIST, 0);
@@ -138,6 +165,8 @@ impl<N: FreeListNode> FreeList<N> {
                         .fetch_add(SHOULD_BE_ON_FREELIST.wrapping_sub(1), Ordering::AcqRel)
                         == 1
                     {
+                        #[cfg(loom)]
+                        loom::thread::yield_now();
                         continue;
                     }
                     return;

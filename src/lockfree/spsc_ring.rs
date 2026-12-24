@@ -11,21 +11,48 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::lockfree::{CachePadded, PushError};
 
+struct SpscProducerCursors {
+    tail: AtomicUsize,
+    cached_head: UnsafeCell<usize>,
+}
+
+struct SpscConsumerCursors {
+    head: AtomicUsize,
+    cached_tail: UnsafeCell<usize>,
+}
+
 /// Wait-free bounded SPSC ring buffer with power-of-2 capacity.
 ///
 /// Split into [`SpscProducer`] / [`SpscConsumer`] handles via [`SpscRing::channel`]
 /// or accessed directly when the caller enforces single-producer / single-consumer
 /// discipline externally.
+///
+/// # Examples
+///
+/// ```
+/// use raf::lockfree::{PushError, SpscRing};
+///
+/// let (mut tx, mut rx) = SpscRing::<u32>::channel(4);
+/// assert_eq!(tx.capacity(), 4);
+///
+/// tx.push(10).unwrap();
+/// assert_eq!(tx.push_bulk([20, 30, 40]), 3);
+/// assert_eq!(tx.push(50), Err(PushError::Full(50)));
+///
+/// assert_eq!(rx.pop(), Some(10));
+/// let mut batch = Vec::new();
+/// assert_eq!(rx.pop_bulk(&mut batch, 8), 3);
+/// assert_eq!(batch, vec![20, 30, 40]);
+/// assert!(rx.is_empty());
+/// ```
 pub struct SpscRing<T> {
     mask: usize,
     capacity: usize,
     buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
-    // Producer-exclusive cache line
-    tail: CachePadded<AtomicUsize>,
-    cached_head: CachePadded<UnsafeCell<usize>>,
-    // Consumer-exclusive cache line
-    head: CachePadded<AtomicUsize>,
-    cached_tail: CachePadded<UnsafeCell<usize>>,
+    // Producer-exclusive cache line (`tail` + `cached_head`, `LF-P4`)
+    prod: CachePadded<SpscProducerCursors>,
+    // Consumer-exclusive cache line (`head` + `cached_tail`, `LF-P4`)
+    cons: CachePadded<SpscConsumerCursors>,
 }
 
 // SAFETY: Slots are transferred exclusively from producer to consumer via
@@ -64,10 +91,14 @@ impl<T> SpscRing<T> {
             mask: capacity - 1,
             capacity,
             buffer: vec.into_boxed_slice(),
-            tail: CachePadded::new(AtomicUsize::new(0)),
-            cached_head: CachePadded::new(UnsafeCell::new(0)),
-            head: CachePadded::new(AtomicUsize::new(0)),
-            cached_tail: CachePadded::new(UnsafeCell::new(0)),
+            prod: CachePadded::new(SpscProducerCursors {
+                tail: AtomicUsize::new(0),
+                cached_head: UnsafeCell::new(0),
+            }),
+            cons: CachePadded::new(SpscConsumerCursors {
+                head: AtomicUsize::new(0),
+                cached_tail: UnsafeCell::new(0),
+            }),
         }
     }
 
@@ -94,8 +125,8 @@ impl<T> SpscRing<T> {
     pub fn len(&self) -> usize {
         // Load `head` BEFORE `tail` so concurrent consumer pops cannot produce
         // `head > tail` and wrap to `usize::MAX` on an empty ring.
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.cons.head.load(Ordering::Acquire);
+        let tail = self.prod.tail.load(Ordering::Acquire);
         tail.wrapping_sub(head).min(self.capacity)
     }
 
@@ -118,11 +149,11 @@ impl<T> SpscRing<T> {
     /// `push_bulk_unchecked` concurrently on this ring.
     #[inline]
     pub unsafe fn push_unchecked(&self, item: T) -> Result<(), PushError<T>> {
-        let tail = self.tail.load(Ordering::Relaxed);
+        let tail = self.prod.tail.load(Ordering::Relaxed);
         // SAFETY: Single-producer contract grants exclusive access to `cached_head`.
-        let cached_head = unsafe { &mut *self.cached_head.get() };
+        let cached_head = unsafe { &mut *self.prod.cached_head.get() };
         if tail.wrapping_sub(*cached_head) == self.capacity {
-            *cached_head = self.head.load(Ordering::Acquire);
+            *cached_head = self.cons.head.load(Ordering::Acquire);
             if tail.wrapping_sub(*cached_head) == self.capacity {
                 return Err(PushError::Full(item));
             }
@@ -134,7 +165,9 @@ impl<T> SpscRing<T> {
                 .get()
                 .write(MaybeUninit::new(item));
         }
-        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.prod
+            .tail
+            .store(tail.wrapping_add(1), Ordering::Release);
         Ok(())
     }
 
@@ -147,15 +180,15 @@ impl<T> SpscRing<T> {
     where
         I: IntoIterator<Item = T>,
     {
-        let start_tail = self.tail.load(Ordering::Relaxed);
+        let start_tail = self.prod.tail.load(Ordering::Relaxed);
         let tail = start_tail;
         // SAFETY: Single-producer contract grants exclusive access to `cached_head`.
-        let cached_head = unsafe { &mut *self.cached_head.get() };
+        let cached_head = unsafe { &mut *self.prod.cached_head.get() };
         let mut avail = self
             .capacity
             .saturating_sub(tail.wrapping_sub(*cached_head));
         if avail == 0 {
-            *cached_head = self.head.load(Ordering::Acquire);
+            *cached_head = self.cons.head.load(Ordering::Acquire);
             avail = self
                 .capacity
                 .saturating_sub(tail.wrapping_sub(*cached_head));
@@ -178,7 +211,7 @@ impl<T> SpscRing<T> {
         }
 
         let mut guard = BulkPublishGuard {
-            tail_atomic: &self.tail,
+            tail_atomic: &self.prod.tail,
             tail,
             published_tail: start_tail,
         };
@@ -188,9 +221,9 @@ impl<T> SpscRing<T> {
             if in_window == avail {
                 // Publish progress and refresh `head` BEFORE pulling the next
                 // item so a saturated ring never drops an unpushed element.
-                self.tail.store(guard.tail, Ordering::Release);
+                self.prod.tail.store(guard.tail, Ordering::Release);
                 guard.published_tail = guard.tail;
-                *cached_head = self.head.load(Ordering::Acquire);
+                *cached_head = self.cons.head.load(Ordering::Acquire);
                 avail = self
                     .capacity
                     .saturating_sub(guard.tail.wrapping_sub(*cached_head));
@@ -224,11 +257,11 @@ impl<T> SpscRing<T> {
     /// `pop_bulk_unchecked` concurrently on this ring.
     #[inline]
     pub unsafe fn pop_unchecked(&self) -> Option<T> {
-        let head = self.head.load(Ordering::Relaxed);
+        let head = self.cons.head.load(Ordering::Relaxed);
         // SAFETY: Single-consumer contract grants exclusive access to `cached_tail`.
-        let cached_tail = unsafe { &mut *self.cached_tail.get() };
+        let cached_tail = unsafe { &mut *self.cons.cached_tail.get() };
         if head == *cached_tail {
-            *cached_tail = self.tail.load(Ordering::Acquire);
+            *cached_tail = self.prod.tail.load(Ordering::Acquire);
             if head == *cached_tail {
                 return None;
             }
@@ -237,7 +270,9 @@ impl<T> SpscRing<T> {
         // `head & mask` was initialized by the producer and won't be overwritten
         // until we advance `head` with Release.
         let val = unsafe { self.buffer[head & self.mask].get().read().assume_init() };
-        self.head.store(head.wrapping_add(1), Ordering::Release);
+        self.cons
+            .head
+            .store(head.wrapping_add(1), Ordering::Release);
         Some(val)
     }
 
@@ -249,12 +284,12 @@ impl<T> SpscRing<T> {
         if max == 0 {
             return 0;
         }
-        let mut head = self.head.load(Ordering::Relaxed);
+        let mut head = self.cons.head.load(Ordering::Relaxed);
         // SAFETY: Single-consumer contract grants exclusive access to `cached_tail`.
-        let cached_tail = unsafe { &mut *self.cached_tail.get() };
+        let cached_tail = unsafe { &mut *self.cons.cached_tail.get() };
         let mut avail = cached_tail.wrapping_sub(head);
         if avail < max {
-            *cached_tail = self.tail.load(Ordering::Acquire);
+            *cached_tail = self.prod.tail.load(Ordering::Acquire);
             avail = cached_tail.wrapping_sub(head);
             if avail == 0 {
                 return 0;
@@ -269,15 +304,15 @@ impl<T> SpscRing<T> {
             out.push(val);
             head = head.wrapping_add(1);
         }
-        self.head.store(head, Ordering::Release);
+        self.cons.head.store(head, Ordering::Release);
         take
     }
 }
 
 impl<T> Drop for SpscRing<T> {
     fn drop(&mut self) {
-        let mut head = *self.head.get_mut();
-        let tail = *self.tail.get_mut();
+        let mut head = *self.cons.head.get_mut();
+        let tail = *self.prod.tail.get_mut();
         while head != tail {
             // SAFETY: Unique `&mut self` guarantees no concurrent threads; all
             // slots in `head..tail` are initialized and dropped exactly once.

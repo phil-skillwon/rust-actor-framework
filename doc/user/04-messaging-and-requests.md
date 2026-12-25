@@ -139,7 +139,7 @@ For market-data distribution or configuration push, deep-copying a `1 KiB` paylo
 1. Mark a variant with `#[broadcast]`, for example `#[broadcast] MarketSnapshot(OrderBook)`.
 2. An event actor receives a read-only borrowed `&OrderBook` in `fn handle_market_snapshot(&mut self, ctx: &mut Context<Self>, msg: &OrderBook)`. A `BlockingActor` receives `Shared<OrderBook>`, which implements `Deref<Target = OrderBook>` without an additional boxed copy.
 3. Choose a distribution topology:
-   - **`Multicaster<P>`**: Embedded in a publisher actor, with subscription management, `push_msg_from(ctx, msg)`, and `BroadcastReport { accepted, full, closed }`. Remote subscribers can share a single encoded payload through segmented, vectored writes.
+   - **`Multicaster<P>`**: Embedded in a publisher actor, with subscription management, `push_msg_from(ctx, msg)`, and `BroadcastReport { accepted, mailbox_full, closed, encode_failed }`. Remote subscribers can share a single encoded payload through segmented, vectored writes.
    - **`BroadcastActor<P>`**: A standalone topic actor accepting `BroadcastMessage::Subscribe(member)`, `Unsubscribe(addr)`, and `BroadcastMessage::publish_msg(payload)`.
 
 > **Lifecycle note**: Multicast subscriptions hold strong `ActorRef<P>` references. Terminated subscribers are removed through lifecycle hooks or later pushes, but an idle live subscriber remains referenced. Call `unsubscribe(addr)` or have the subscriber call `ctx.quit(ExitReason::Normal)` when it should terminate.

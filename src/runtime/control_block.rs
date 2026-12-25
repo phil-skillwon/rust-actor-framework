@@ -1112,7 +1112,7 @@ impl ControlBlockHeader {
     ///
     /// Returns `true` if the callback was still registered and removed.
     pub(crate) fn detach_on_terminate(&self, id: AttachmentId) -> bool {
-        if id.is_none() {
+        if id.is_none() || self.phase() == ActorPhase::Terminated {
             return false;
         }
         let removed = {

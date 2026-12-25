@@ -95,6 +95,26 @@ impl DeadTracker {
         }
     }
 
+    /// Reconciles a batch of removed undetached slots under a single mutex
+    /// acquisition and a single atomic decrement (`MC-P3`).
+    fn on_undetached_slots_removed_batch(&self, slot_ids: &[u64]) {
+        if slot_ids.is_empty() {
+            return;
+        }
+        let mut st = self.sync.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dec = 0usize;
+        for &slot_id in slot_ids {
+            if st.fired_unclaimed.remove(&slot_id) {
+                dec += 1;
+            } else {
+                st.cancelled_in_flight.insert(slot_id);
+            }
+        }
+        if dec > 0 {
+            self.dead_count.fetch_sub(dec, Ordering::Release);
+        }
+    }
+
     #[inline]
     fn dead_count(&self) -> usize {
         self.dead_count.load(Ordering::Acquire)
@@ -114,6 +134,71 @@ impl DeadTracker {
     }
 }
 
+/// Zero-allocation stack batcher amortizing `DeadTracker::sync` lock and
+/// `dead_count` atomic updates across bulk dead-member compaction (`MC-P3`).
+/// Auto-flushes on drop so `dead_count` remains accurate even on unwind.
+struct UndetachedBatch<'a> {
+    tracker: Option<&'a DeadTracker>,
+    buf: [u64; 64],
+    len: usize,
+}
+
+impl<'a> UndetachedBatch<'a> {
+    #[inline]
+    const fn new(tracker: Option<&'a DeadTracker>) -> Self {
+        Self {
+            tracker,
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, slot_id: u64) {
+        if self.tracker.is_none() {
+            return;
+        }
+        self.buf[self.len] = slot_id;
+        self.len += 1;
+        if self.len == self.buf.len() {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            if let Some(tracker) = self.tracker {
+                tracker.on_undetached_slots_removed_batch(&self.buf[..self.len]);
+            }
+            self.len = 0;
+        }
+    }
+}
+
+impl Drop for UndetachedBatch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[inline]
+fn swap_remove_slot_parts<P: Protocol>(
+    members: &mut Vec<MemberSlot<P>>,
+    index: &mut Option<HashMap<ActorAddr, usize>>,
+    pos: usize,
+) -> MemberSlot<P> {
+    let removed = members.swap_remove(pos);
+    if let Some(map) = index.as_mut() {
+        map.remove(&removed.addr);
+        if pos < members.len() {
+            map.insert(members[pos].addr, pos);
+        }
+    }
+    removed
+}
+
 /// Subscriber count threshold above which `Multicaster` lazily builds an
 /// `O(1)` address-to-slot index map, avoiding `O(N^2)` subscribe/unsubscribe
 /// churn while keeping small groups (`<= 16`) zero-overhead and `const fn new()`.
@@ -129,6 +214,71 @@ const INDEX_DEMOTE_THRESHOLD: usize = INDEX_PROMOTE_THRESHOLD / 2;
 ///
 /// Can live inside any `Actor`, `BlockingActor`, or ordinary non-actor Rust
 /// struct without adding an extra actor hop.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::sync::{Arc, Mutex};
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct PriceTick(u64);
+///
+/// #[derive(Debug)]
+/// struct GetCount;
+///
+/// #[derive(Debug, Protocol)]
+/// #[protocol(name = "doc.multicaster.ticks")]
+/// enum TickProto {
+///     #[broadcast]
+///     Tick(PriceTick),
+///     #[request(reply = usize)]
+///     GetCount(GetCount),
+/// }
+///
+/// struct Listener(Arc<Mutex<Vec<u64>>>);
+/// impl Actor for Listener { type Protocol = TickProto; }
+/// impl TickProtoHandler for Listener {
+///     fn handle_tick(&mut self, _ctx: &mut Context<Self>, msg: &PriceTick) {
+///         self.0.lock().unwrap().push(msg.0);
+///     }
+///     fn handle_get_count(&mut self, _ctx: &mut Context<Self>, _msg: GetCount) -> usize {
+///         self.0.lock().unwrap().len()
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// }).unwrap();
+/// sys.block_on(async {
+///     let log = Arc::new(Mutex::new(Vec::new()));
+///     let sub = sys.spawn_ready(Listener(Arc::clone(&log))).await.unwrap();
+///
+///     let mut mc = Multicaster::<TickProto>::new();
+///     assert!(mc.subscribe(sub.clone()));
+///     let report = mc.push_msg(PriceTick(42));
+///     assert_eq!(report.accepted, 1);
+///
+///     let count = sys
+///         .async_client()
+///         .mail(GetCount)
+///         .request(&sub, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(count, 1);
+///     assert_eq!(*log.lock().unwrap(), vec![42]);
+///     assert!(mc.unsubscribe(sub.addr()));
+///     assert!(mc.is_empty());
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct Multicaster<P: Protocol> {
     members: Vec<MemberSlot<P>>,
     index: Option<HashMap<ActorAddr, usize>>,
@@ -167,14 +317,7 @@ impl<P: Protocol> Multicaster<P> {
     /// Removes `members[pos]` via `swap_remove` and keeps `self.index` consistent in O(1).
     #[inline]
     fn swap_remove_slot(&mut self, pos: usize) -> MemberSlot<P> {
-        let removed = self.members.swap_remove(pos);
-        if let Some(ref mut map) = self.index {
-            map.remove(&removed.addr);
-            if pos < self.members.len() {
-                map.insert(self.members[pos].addr, pos);
-            }
-        }
-        removed
+        swap_remove_slot_parts(&mut self.members, &mut self.index, pos)
     }
 
     /// Removes `members[pos]`, revokes its termination hook, and reconciles
@@ -248,24 +391,27 @@ impl<P: Protocol> Multicaster<P> {
 
         let slot_id = self.next_slot_id;
         self.next_slot_id = self.next_slot_id.wrapping_add(1).max(1);
-        let tracker = Arc::clone(
+        let tracker_for_cb = Arc::clone(
             self.dead_tracker
                 .get_or_insert_with(|| Arc::new(DeadTracker::new())),
         );
-        let tracker_for_cb = Arc::clone(&tracker);
         let attachment_id = member.attach_on_terminate(move |_| {
             tracker_for_cb.on_member_terminated(slot_id);
         });
         if attachment_id.is_none() {
             // `attach_on_terminate` ran the callback synchronously before
             // returning `AttachmentId::NONE`; reclaim the recorded slot.
-            tracker.on_undetached_slot_removed(slot_id);
+            if let Some(ref tracker) = self.dead_tracker {
+                tracker.on_undetached_slot_removed(slot_id);
+            }
             return false;
         }
         // Reject actors that entered `on_exit` (`CLOSED_BIT` set) concurrently
         // right before `attach_on_terminate` (`G1`).
         if member.is_closed() {
-            if !member.detach_on_terminate(attachment_id) {
+            if !member.detach_on_terminate(attachment_id)
+                && let Some(ref tracker) = self.dead_tracker
+            {
                 tracker.on_undetached_slot_removed(slot_id);
             }
             return false;
@@ -302,17 +448,40 @@ impl<P: Protocol> Multicaster<P> {
 
     /// Immediately compacts all closed/terminated subscribers out of this
     /// multicaster, releasing their strong references and shrinking excess
-    /// buffer capacity, returning the number of pruned slots (`GP4`).
+    /// buffer capacity, returning the number of pruned slots (`GP4`, `MC-P3`).
     pub fn prune(&mut self) -> usize {
+        if self.members.is_empty() {
+            return 0;
+        }
+        let dead = self
+            .dead_tracker
+            .as_ref()
+            .map_or(0usize, |t| t.dead_count());
+        // When at least half the table is already dead, drop the auxiliary
+        // index up front to avoid `2 * dead` per-slot HashMap churn during
+        // `swap_remove`, then rebuild once if enough live members survive (`MC-P3`).
+        let dropped_index = self.index.is_some() && dead.saturating_mul(2) >= self.members.len();
+        if dropped_index {
+            self.index = None;
+        }
         let mut pruned = 0usize;
-        let mut i = 0;
-        while i < self.members.len() {
-            if self.members[i].actor.is_closed() {
-                let _ = self.remove_slot_and_detach(i);
-                pruned += 1;
-            } else {
-                i += 1;
+        {
+            let mut batch = UndetachedBatch::new(self.dead_tracker.as_deref());
+            let mut i = 0;
+            while i < self.members.len() {
+                if self.members[i].actor.is_closed() {
+                    let removed = swap_remove_slot_parts(&mut self.members, &mut self.index, i);
+                    if !removed.actor.detach_on_terminate(removed.attachment_id) {
+                        batch.push(removed.slot_id);
+                    }
+                    pruned += 1;
+                } else {
+                    i += 1;
+                }
             }
+        }
+        if dropped_index && self.members.len() >= INDEX_PROMOTE_THRESHOLD {
+            self.ensure_index();
         }
         if pruned > 0 {
             self.maybe_shrink();
@@ -384,6 +553,18 @@ impl<P: Protocol> Multicaster<P> {
         msg: B,
     ) -> BroadcastReport {
         self.push_from_blocking(ctx, msg.into_shared_protocol())
+    }
+
+    /// Broadcasts a `#[broadcast]`-typed message at [`Priority::High`] from
+    /// inside a `BlockingActor`, recording `sender = Some(ctx.self_addr())` and
+    /// `broadcaster = Some(ctx.self_addr())` (`MC-API-1`).
+    #[inline]
+    pub fn push_msg_urgent_from_blocking<A: BlockingActor, B: BroadcastPayload<P>>(
+        &mut self,
+        ctx: &BlockingCtx<A>,
+        msg: B,
+    ) -> BroadcastReport {
+        self.push_urgent_from_blocking(ctx, msg.into_shared_protocol())
     }
 
     /// Broadcasts a pre-wrapped `Arc<P>` outside an actor context
@@ -493,7 +674,7 @@ impl<P: Protocol> Multicaster<P> {
         enum CachedRemoteEntry {
             Encoded {
                 variant_id: crate::id::VariantId,
-                body: bytes::Bytes,
+                body: crate::remote::proxy::PreencodedBroadcastBody,
             },
             CodecFailed,
         }
@@ -534,136 +715,179 @@ impl<P: Protocol> Multicaster<P> {
         // callbacks have fired (`GP1`); if a member closed mid-flight,
         // `push_envelope` / `encode_broadcast_body` / `send_preencoded_one_way`
         // still detects it immediately and evicts the slot cleanly.
-        let has_dead = self
+        let dead = self
             .dead_tracker
             .as_ref()
-            .is_some_and(|t| t.dead_count() > 0);
+            .map_or(0usize, |t| t.dead_count());
+        let has_dead = dead > 0;
+        let dropped_index = self.index.is_some() && dead.saturating_mul(2) >= self.members.len();
+        if dropped_index {
+            self.index = None;
+        }
         let mut msg = Some(msg);
-        let mut i = 0;
-        while i < self.members.len() {
-            if has_dead && self.members[i].actor.is_closed() {
-                report.closed += 1;
-                let _ = self.remove_slot_and_detach(i);
-                continue;
-            }
-
-            #[cfg(feature = "remote")]
-            if let Some(proxy) = self.members[i].actor.remote_proxy() {
-                let sys_key = proxy.local_system_key();
-                if remote_cache.get(sys_key).is_none() {
-                    let has_broadcaster = origin.broadcaster().is_some();
-                    let has_source_node =
-                        sender.is_some_and(|s| s.node_id != proxy.local_node_id());
-                    let msg_ref = msg.as_ref().expect("broadcast Arc still owned");
-                    match proxy.encode_broadcast_body(msg_ref, has_broadcaster, has_source_node) {
-                        Ok((variant_id, body)) => {
-                            remote_cache
-                                .insert(sys_key, CachedRemoteEntry::Encoded { variant_id, body });
-                        }
-                        Err(crate::remote::proxy::RemoteEncodeError::Codec(_err)) => {
-                            remote_cache.insert(sys_key, CachedRemoteEntry::CodecFailed);
-                        }
-                        Err(crate::remote::proxy::RemoteEncodeError::Send(send_err)) => {
-                            match send_err {
-                                SendError::MailboxFull | SendError::WriteQueueFull => {
-                                    report.mailbox_full += 1;
-                                    i += 1;
-                                }
-                                SendError::ActorStopped
-                                | SendError::ProxyUnreachable
-                                | SendError::ActorUnpublished
-                                | SendError::NoRouteToReceivingNode
-                                | SendError::SystemShutdown => {
-                                    report.closed += 1;
-                                    let _ = self.remove_slot_and_detach(i);
-                                }
-                            }
-                            continue;
-                        }
+        {
+            let mut batch = UndetachedBatch::new(self.dead_tracker.as_deref());
+            let mut i = 0;
+            while i < self.members.len() {
+                if has_dead && self.members[i].actor.is_closed() {
+                    report.closed += 1;
+                    let removed = swap_remove_slot_parts(&mut self.members, &mut self.index, i);
+                    if !removed.actor.detach_on_terminate(removed.attachment_id) {
+                        batch.push(removed.slot_id);
                     }
+                    continue;
                 }
 
-                let send_res = match remote_cache
-                    .get(sys_key)
-                    .expect("cache entry inserted above")
-                {
-                    CachedRemoteEntry::Encoded { variant_id, body } => {
-                        proxy.send_preencoded_one_way(sender, origin, priority, *variant_id, body)
+                #[cfg(feature = "remote")]
+                if let Some(proxy) = self.members[i].actor.remote_proxy() {
+                    let sys_key = proxy.local_system_key();
+                    if remote_cache.get(sys_key).is_none() {
+                        let has_broadcaster = origin.broadcaster().is_some();
+                        let has_source_node =
+                            sender.is_some_and(|s| s.node_id != proxy.local_node_id());
+                        let msg_ref = msg.as_ref().expect("broadcast Arc still owned");
+                        match proxy.encode_broadcast_body(msg_ref, has_broadcaster, has_source_node)
+                        {
+                            Ok((variant_id, body)) => {
+                                remote_cache.insert(
+                                    sys_key,
+                                    CachedRemoteEntry::Encoded { variant_id, body },
+                                );
+                            }
+                            Err(crate::remote::proxy::RemoteEncodeError::Codec(_err)) => {
+                                remote_cache.insert(sys_key, CachedRemoteEntry::CodecFailed);
+                            }
+                            Err(crate::remote::proxy::RemoteEncodeError::Send(send_err)) => {
+                                match send_err {
+                                    SendError::MailboxFull | SendError::WriteQueueFull => {
+                                        report.mailbox_full += 1;
+                                        i += 1;
+                                    }
+                                    SendError::ActorStopped
+                                    | SendError::ProxyUnreachable
+                                    | SendError::ActorUnpublished
+                                    | SendError::NoRouteToReceivingNode
+                                    | SendError::SystemShutdown => {
+                                        report.closed += 1;
+                                        let removed = swap_remove_slot_parts(
+                                            &mut self.members,
+                                            &mut self.index,
+                                            i,
+                                        );
+                                        if !removed.actor.detach_on_terminate(removed.attachment_id)
+                                        {
+                                            batch.push(removed.slot_id);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     }
-                    CachedRemoteEntry::CodecFailed => {
-                        // Codec failure (e.g. FrameTooLarge or unpublished ActorRef):
-                        // do NOT evict healthy remote subscribers from the group, and
-                        // report accurately under `encode_failed` rather than `mailbox_full`.
-                        report.encode_failed += 1;
-                        i += 1;
-                        continue;
-                    }
-                };
 
-                match send_res {
-                    Ok(()) => {
+                    let send_res = match remote_cache
+                        .get(sys_key)
+                        .expect("cache entry inserted above")
+                    {
+                        CachedRemoteEntry::Encoded { variant_id, body } => proxy
+                            .send_preencoded_one_way(sender, origin, priority, *variant_id, body),
+                        CachedRemoteEntry::CodecFailed => {
+                            // Even when payload encoding already failed for this
+                            // ActorSystem, still evict and count proxies that are
+                            // already closed or whose system has shut down (`MC-B2`).
+                            if proxy.is_closed() || proxy.is_system_shutdown() {
+                                report.closed += 1;
+                                let removed =
+                                    swap_remove_slot_parts(&mut self.members, &mut self.index, i);
+                                if !removed.actor.detach_on_terminate(removed.attachment_id) {
+                                    batch.push(removed.slot_id);
+                                }
+                                continue;
+                            }
+                            // Codec failure (e.g. FrameTooLarge or unpublished ActorRef):
+                            // do NOT evict healthy remote subscribers from the group, and
+                            // report accurately under `encode_failed` rather than `mailbox_full`.
+                            report.encode_failed += 1;
+                            i += 1;
+                            continue;
+                        }
+                    };
+
+                    match send_res {
+                        Ok(()) => {
+                            report.accepted += 1;
+                            i += 1;
+                        }
+                        Err(crate::remote::proxy::RemoteEncodeError::Codec(_)) => {
+                            report.encode_failed += 1;
+                            i += 1;
+                        }
+                        Err(crate::remote::proxy::RemoteEncodeError::Send(
+                            SendError::MailboxFull | SendError::WriteQueueFull,
+                        )) => {
+                            report.mailbox_full += 1;
+                            i += 1;
+                        }
+                        Err(crate::remote::proxy::RemoteEncodeError::Send(
+                            SendError::ActorStopped
+                            | SendError::ProxyUnreachable
+                            | SendError::ActorUnpublished
+                            | SendError::NoRouteToReceivingNode
+                            | SendError::SystemShutdown,
+                        )) => {
+                            report.closed += 1;
+                            let removed =
+                                swap_remove_slot_parts(&mut self.members, &mut self.index, i);
+                            if !removed.actor.detach_on_terminate(removed.attachment_id) {
+                                batch.push(removed.slot_id);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let target_addr = self.members[i].addr;
+                // Move the original `Arc<P>` directly into the final local slot to
+                // avoid an unnecessary `Arc::clone` + `Arc::drop` atomic RMW pair (`GP5`).
+                let shared = if i + 1 == self.members.len() {
+                    msg.take().expect("broadcast Arc still owned")
+                } else {
+                    Arc::clone(msg.as_ref().expect("broadcast Arc still owned"))
+                };
+                let env = Envelope::one_way(sender, priority, origin, Payload::Shared(shared));
+
+                match self.members[i].actor.push_envelope(env) {
+                    Ok(_) => {
                         report.accepted += 1;
                         i += 1;
                     }
-                    Err(crate::remote::proxy::RemoteEncodeError::Codec(_)) => {
-                        report.encode_failed += 1;
-                        i += 1;
-                    }
-                    Err(crate::remote::proxy::RemoteEncodeError::Send(
-                        SendError::MailboxFull | SendError::WriteQueueFull,
-                    )) => {
+                    Err((SendError::MailboxFull | SendError::WriteQueueFull, undelivered)) => {
                         report.mailbox_full += 1;
+                        undelivered.discard_on_close(target_addr);
                         i += 1;
                     }
-                    Err(crate::remote::proxy::RemoteEncodeError::Send(
+                    Err((
                         SendError::ActorStopped
                         | SendError::ProxyUnreachable
                         | SendError::ActorUnpublished
                         | SendError::NoRouteToReceivingNode
                         | SendError::SystemShutdown,
+                        undelivered,
                     )) => {
                         report.closed += 1;
-                        let _ = self.remove_slot_and_detach(i);
+                        undelivered.discard_on_close(target_addr);
+                        let removed = swap_remove_slot_parts(&mut self.members, &mut self.index, i);
+                        if !removed.actor.detach_on_terminate(removed.attachment_id) {
+                            batch.push(removed.slot_id);
+                        }
                     }
-                }
-                continue;
-            }
-
-            let target_addr = self.members[i].addr;
-            // Move the original `Arc<P>` directly into the final local slot to
-            // avoid an unnecessary `Arc::clone` + `Arc::drop` atomic RMW pair (`GP5`).
-            let shared = if i + 1 == self.members.len() {
-                msg.take().expect("broadcast Arc still owned")
-            } else {
-                Arc::clone(msg.as_ref().expect("broadcast Arc still owned"))
-            };
-            let env = Envelope::one_way(sender, priority, origin, Payload::Shared(shared));
-
-            match self.members[i].actor.push_envelope(env) {
-                Ok(_) => {
-                    report.accepted += 1;
-                    i += 1;
-                }
-                Err((SendError::MailboxFull | SendError::WriteQueueFull, undelivered)) => {
-                    report.mailbox_full += 1;
-                    undelivered.discard_on_close(target_addr);
-                    i += 1;
-                }
-                Err((
-                    SendError::ActorStopped
-                    | SendError::ProxyUnreachable
-                    | SendError::ActorUnpublished
-                    | SendError::NoRouteToReceivingNode
-                    | SendError::SystemShutdown,
-                    undelivered,
-                )) => {
-                    report.closed += 1;
-                    undelivered.discard_on_close(target_addr);
-                    let _ = self.remove_slot_and_detach(i);
                 }
             }
         }
 
+        if dropped_index && self.members.len() >= INDEX_PROMOTE_THRESHOLD {
+            self.ensure_index();
+        }
         if report.closed > 0 {
             self.maybe_shrink();
         }
@@ -937,5 +1161,352 @@ mod tests {
                 "BUG-03: cancelled_in_flight must drain cleanly once delayed callback runs"
             );
         }
+    }
+
+    #[test]
+    fn mc_p3_batch_prune_and_push_compact_rebuild_and_demote_index_with_in_flight_callbacks() {
+        use std::sync::mpsc;
+
+        // 1. 200 dead + 20 live: `prune()` drops the auxiliary index up front,
+        //    batch-reconciles DeadTracker (crossing multiple 64-slot batches),
+        //    rebuilds the index because 20 >= INDEX_PROMOTE_THRESHOLD, and keeps
+        //    in-flight callbacks race-free.
+        let mut mc = Multicaster::<McProto>::new();
+        let mut live_anchors = Vec::with_capacity(20);
+        let mut live_refs = Vec::with_capacity(20);
+        for i in 0..20u64 {
+            let addr = ActorAddr::new(NodeId(1), ActorId(500 + i));
+            let (strong, anchor) =
+                HostAnchor::<McProto, ()>::allocate(addr, None, WakeSlot::new_async(), ());
+            let r = ActorRef::from_local(strong);
+            assert!(mc.subscribe(r.clone()));
+            live_anchors.push(anchor);
+            live_refs.push(r);
+        }
+
+        let mut dead_anchors = Vec::with_capacity(200);
+        for i in 0..200u64 {
+            let addr = ActorAddr::new(NodeId(1), ActorId(600 + i));
+            let (strong, anchor) =
+                HostAnchor::<McProto, ()>::allocate(addr, None, WakeSlot::new_async(), ());
+            let r = ActorRef::from_local(strong);
+            assert!(mc.subscribe(r));
+            dead_anchors.push(anchor);
+        }
+
+        // One extra dying actor whose `on_terminate` callback is paused in flight.
+        let addr_inflight = ActorAddr::new(NodeId(1), ActorId(999));
+        let (strong_inf, anchor_inf) =
+            HostAnchor::<McProto, ()>::allocate(addr_inflight, None, WakeSlot::new_async(), ());
+        let ref_inf = ActorRef::from_local(strong_inf);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let _barrier = ref_inf.attach_on_terminate(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        assert!(mc.subscribe(ref_inf));
+        assert_eq!(mc.len(), 221);
+        assert!(mc.index.is_some());
+
+        for a in &dead_anchors {
+            a.header().mark_closed();
+            a.header()
+                .notify_terminated(&crate::error::ExitReason::Normal);
+        }
+        let inf_thread = std::thread::spawn(move || {
+            anchor_inf.header().mark_closed();
+            anchor_inf
+                .header()
+                .notify_terminated(&crate::error::ExitReason::Normal);
+        });
+        entered_rx.recv().unwrap();
+
+        assert_eq!(mc.prune(), 201);
+        assert_eq!(mc.len(), 20);
+        assert_eq!(mc.members.len(), 20);
+        assert!(
+            mc.index.is_some(),
+            "MC-P3: index must be rebuilt when >= INDEX_PROMOTE_THRESHOLD live members remain"
+        );
+        for r in &live_refs {
+            assert!(mc.find_slot(r.addr()).is_some());
+        }
+
+        release_tx.send(()).unwrap();
+        inf_thread.join().unwrap();
+
+        let tracker = Arc::clone(mc.dead_tracker.as_ref().expect("tracker present"));
+        assert_eq!(tracker.dead_count(), 0);
+        {
+            let st = tracker.sync.lock().unwrap();
+            assert!(st.fired_unclaimed.is_empty());
+            assert!(st.cancelled_in_flight.is_empty());
+        }
+
+        // 2. Kill 16 of the 20 remaining live members and verify `push()` compacts
+        //    all 16 in batch, demotes `index` (4 <= 8), and delivers to the 4 survivors.
+        for a in live_anchors.iter().take(16) {
+            a.header().mark_closed();
+            a.header()
+                .notify_terminated(&crate::error::ExitReason::Normal);
+        }
+        let rep = mc.push(Arc::new(McProto::Tick));
+        assert_eq!(rep.closed, 16);
+        assert_eq!(rep.accepted, 4);
+        assert_eq!(mc.len(), 4);
+        assert!(mc.index.is_none());
+        assert_eq!(tracker.dead_count(), 0);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn mc_b2_and_mc_b3_codec_failed_evicts_closed_proxy_and_detached_body_enforces_overhead() {
+        use bytes::Bytes;
+        use std::sync::mpsc;
+
+        use crate::codec::{DecodeCtx, EncodeCtx, RemoteProtocol, WireDecode, WireEncode};
+        use crate::config::ActorSystemConfig;
+        use crate::error::{ActorError, ErrorCode, ExitReason};
+        use crate::id::{ExportGeneration, ProtocolId, ProtocolVersion, VariantId};
+        use crate::remote::proxy::{PreencodedBroadcastBody, RemoteEncodeError};
+        use crate::runtime::ActorSystem;
+
+        #[derive(Clone, Debug)]
+        struct BytesProto(Bytes);
+
+        impl Protocol for BytesProto {
+            const WIRE_NAME: &'static str = "raf.test.mc_b2_b3.bytes";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(s) => (*s).clone(),
+                }
+            }
+            fn is_broadcast_variant(&self) -> bool {
+                true
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut bytes::BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+            fn remote_wire_encode_plan(&self) -> crate::codec::WireEncodePlan {
+                <Self as RemoteProtocol>::encode_plan(self)
+            }
+        }
+
+        impl RemoteProtocol for BytesProto {
+            fn encode_plan(msg: &Self) -> crate::codec::WireEncodePlan {
+                msg.0.wire_encode_plan()
+            }
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut bytes::BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                if Bytes::MAY_DETACH_TAIL && ctx.can_detach_tail() {
+                    msg.0.wire_encode_tail(dst, ctx)?;
+                } else {
+                    msg.0.wire_encode(dst, ctx)?;
+                }
+                ctx.check_frame_budget(dst)?;
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                _vid: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self(Bytes::wire_decode(src, ctx)?))
+            }
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            max_frame_size: 20_480, // 20 KiB
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mk_connecting_proxy = |actor_id: u64| {
+            let wire = crate::codec::WireActorRef {
+                addr: ActorAddr::new(NodeId::new(99_001), ActorId::new(actor_id)),
+                protocol_id: BytesProto::PROTOCOL_ID,
+                export_gen: ExportGeneration::INITIAL,
+                endpoint: crate::AdvertisedEndpoint::tcp("127.0.0.1:9".parse().unwrap()),
+                advertised_host: None,
+            };
+            sys.remote_manager()
+                .proxy_registry()
+                .get_or_create_connecting_proxy::<BytesProto>(
+                    &sys,
+                    wire,
+                    BytesProto::encode_variant,
+                )
+                .unwrap()
+                .0
+        };
+
+        // 1. MC-B3 + MC-P1: verify exact overhead cap (20_480 - 46 = 20_434 max body)
+        //    and zero-copy Detached encoding for >= 16 KiB Bytes.
+        let p_probe = mk_connecting_proxy(1);
+        let rp_probe = p_probe.remote_proxy().expect("remote proxy");
+
+        // 16 KiB Bytes -> body = 4 + 16_384 = 16_388 <= 20_434 -> Detached!
+        let big = Bytes::from(vec![0xABu8; 16 * 1024]);
+        let (vid, body) = rp_probe
+            .encode_broadcast_body(&BytesProto(big.clone()), false, false)
+            .ok()
+            .expect("16 KiB detached broadcast must succeed");
+        assert_eq!(vid, VariantId::new(1));
+        match body {
+            PreencodedBroadcastBody::Detached { prefix, tail } => {
+                assert_eq!(prefix.as_ref(), &(16 * 1024u32).to_le_bytes());
+                assert_eq!(tail.as_ptr(), big.as_ptr(), "MC-P1: tail must be zero-copy");
+            }
+            PreencodedBroadcastBody::Contiguous(_) => {
+                panic!("MC-P1: >= 16 KiB trailing Bytes must use Detached broadcast body");
+            }
+        }
+
+        // Exact boundary: 20_480 - 46 (direct no broadcaster/no source_node) - 4 (len) = 20_430.
+        assert!(
+            rp_probe
+                .encode_broadcast_body(&BytesProto(Bytes::from(vec![0u8; 20_430])), false, false)
+                .is_ok()
+        );
+        // +1 byte (20_431): total wire = 20_481 > 20_480, even though body (20_435) < 20_480!
+        match rp_probe.encode_broadcast_body(
+            &BytesProto(Bytes::from(vec![0u8; 20_431])),
+            false,
+            false,
+        ) {
+            Err(RemoteEncodeError::Codec(err)) => assert_eq!(err.code, ErrorCode::FrameTooLarge),
+            _ => panic!("MC-B3: must reject body exceeding max_frame_size - wire_overhead"),
+        }
+        // With broadcaster (+16 B) and source_node (+8 B): max data = 20_430 - 24 = 20_406.
+        assert!(
+            rp_probe
+                .encode_broadcast_body(&BytesProto(Bytes::from(vec![0u8; 20_406])), true, true)
+                .is_ok()
+        );
+        assert!(matches!(
+            rp_probe.encode_broadcast_body(&BytesProto(Bytes::from(vec![0u8; 20_407])), true, true),
+            Err(RemoteEncodeError::Codec(err)) if err.code == ErrorCode::FrameTooLarge
+        ));
+
+        // 2. MC-B2: when `CodecFailed` is cached on `sys_key`, a subsequent closed
+        //    proxy whose `on_terminate` callback is still in flight (`has_dead == false`)
+        //    MUST be counted under `report.closed` and evicted, NOT `report.encode_failed`!
+        let p_live = mk_connecting_proxy(10);
+        let p_dying = mk_connecting_proxy(11);
+        let pcb_dying = p_dying.try_remote_pcb().expect("remote pcb");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let _barrier = p_dying.attach_on_terminate(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+
+        let mut mc = Multicaster::<BytesProto>::new();
+        assert!(mc.subscribe(p_live));
+        assert!(mc.subscribe(p_dying));
+        assert_eq!(mc.len(), 2);
+
+        // Terminate `p_dying` on a background thread so `closed_fast == true` while
+        // `Multicaster`'s `on_terminate` callback is blocked (`dead_count == 0`, `has_dead == false`).
+        let term_thread = std::thread::spawn(move || {
+            pcb_dying.terminate(ExitReason::RemoteLinkUnreachable);
+        });
+        entered_rx.recv().unwrap();
+
+        let rep = mc.push(Arc::new(BytesProto(Bytes::from(vec![0xFFu8; 21_000]))));
+        assert_eq!(
+            rep,
+            BroadcastReport {
+                accepted: 0,
+                mailbox_full: 0,
+                closed: 1,
+                encode_failed: 1,
+            },
+            "MC-B2: closed second proxy under cached CodecFailed must be evicted and counted as closed"
+        );
+        assert_eq!(mc.len(), 1);
+
+        release_tx.send(()).unwrap();
+        term_thread.join().unwrap();
+
+        assert_eq!(mc.len(), 1);
+        // 3. MC-P1: verify a `Connecting` proxy accepts a >= 16 KiB Detached broadcast
+        //    cleanly (flattening into its pre-connect queue without error).
+        let rep_conn_detached = mc.push(Arc::new(BytesProto(Bytes::from(vec![0x55u8; 16 * 1024]))));
+        assert_eq!(rep_conn_detached.accepted, 1);
+        assert_eq!(rep_conn_detached.encode_failed, 0);
+
+        let tracker = mc.dead_tracker.as_ref().expect("tracker present");
+        assert_eq!(tracker.dead_count(), 0);
+        {
+            let st = tracker.sync.lock().unwrap();
+            assert!(st.fired_unclaimed.is_empty());
+            assert!(st.cancelled_in_flight.is_empty());
+        }
+
+        drop(mc);
+        drop(p_probe);
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn mc_b1_indirect_next_hop_never_returns_direct_connection() {
+        use crate::DeterministicIdentityGenerator;
+        use crate::config::{ActorSystemConfig, ConnectConfig, ListenConfig};
+        use crate::id::ApplicationId;
+        use crate::runtime::ActorSystem;
+
+        let mk = |nid: u64, nonce: u64| {
+            ActorSystem::new(ActorSystemConfig {
+                application_id: ApplicationId::new(0x710B),
+                worker_threads: Some(1),
+                allow_indirect_routing: true,
+                node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let node_a = mk(961, 9610);
+        let node_b = mk(962, 9620);
+        let ep_b = node_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        node_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+
+        // Direct connection exists: `get_routed_next_hop_connection` returns it,
+        // while `get_indirect_next_hop_connection` MUST return `None` so callers
+        // never wrap a direct peer send in `ReservedRouted (0xFF)` (`MC-B1`).
+        assert!(
+            node_a
+                .remote_manager()
+                .get_routed_next_hop_connection(&node_a, node_b.node_id())
+                .is_some()
+        );
+        assert!(
+            node_a
+                .remote_manager()
+                .get_indirect_next_hop_connection(&node_a, node_b.node_id())
+                .is_none()
+        );
+
+        node_a.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
     }
 }

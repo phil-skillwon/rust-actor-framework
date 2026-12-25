@@ -616,12 +616,13 @@ impl WireFrame {
         )
     }
 
-    /// Encodes ONLY the compact `OneWay` wire frame header + metadata (`<= 70` B)
-    /// for zero-copy segmented broadcast fan-out (`S3P-10`), setting `FrameHeader::payload_len`
-    /// to cover both the metadata prefix and the shared `payload_len` body slice.
+    /// Encodes `[8 B FrameHeader][OneWay metadata header][optional inline_bytes]`
+    /// in a single exact-capacity pass without `FrameEncodeGuard` or backpatching
+    /// (`S3P-10`, `MC-P1`, `MC-P2`), setting `FrameHeader::payload_len` to cover
+    /// the metadata prefix plus `total_payload_len` (`inline_bytes.len() + detached_len`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_one_way_segmented_header(
-        ctx: &mut EncodeCtx<'_>,
+    pub(crate) fn encode_one_way_preencoded(
+        max_frame_size: usize,
         source_actor: Option<ActorId>,
         source_node: Option<NodeId>,
         dest_actor: ActorId,
@@ -632,7 +633,8 @@ impl WireFrame {
         priority: Priority,
         broadcaster: Option<ActorAddr>,
         variant_id: VariantId,
-        payload_len: usize,
+        total_payload_len: usize,
+        inline_bytes: &[u8],
     ) -> Result<Bytes, ActorError> {
         let mut flags = 0u8;
         if priority.is_high() {
@@ -654,12 +656,12 @@ impl WireFrame {
         let bc_len = if broadcaster.is_some() { 16 } else { 0 };
         let meta_len: usize = fixed_hdr_len + bc_len;
         let body_len = meta_len
-            .checked_add(payload_len)
+            .checked_add(total_payload_len)
             .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?;
         let total_len = FRAME_HEADER_LEN
             .checked_add(body_len)
             .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?;
-        let effective_limit = ctx.max_frame_bytes().min(HARD_MAX_FRAME_SIZE);
+        let effective_limit = max_frame_size.min(HARD_MAX_FRAME_SIZE);
         if total_len > effective_limit {
             return Err(ActorError::with_message(
                 ErrorCode::FrameTooLarge,
@@ -668,10 +670,11 @@ impl WireFrame {
         }
         let body_len_u32 =
             u32::try_from(body_len).map_err(|_| ActorError::new(ErrorCode::FrameTooLarge))?;
-        let mut dst = BytesMut::with_capacity(FRAME_HEADER_LEN + meta_len);
+        let exact_buf_len = FRAME_HEADER_LEN + meta_len + inline_bytes.len();
+        let mut dst = BytesMut::with_capacity(exact_buf_len);
         let hdr = FrameHeader::new(FrameKind::OneWay, flags, body_len_u32);
-        dst.extend_from_slice(&hdr.to_bytes());
-        wire_buf::write_fixed_with(&mut dst, fixed_hdr_len, |w| {
+        wire_buf::write_fixed_with(&mut dst, exact_buf_len, |w| {
+            w.put_fixed(&hdr.to_bytes());
             w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
             if let Some(sn) = eff_source_node {
                 w.put_u64_le(sn.as_u64());
@@ -682,20 +685,23 @@ impl WireFrame {
             w.put_u32_le(protocol_version.as_u32());
             w.put_u16_le(codec_id.as_u16());
             w.put_u32_le(variant_id.as_u32());
+            if let Some(bc) = broadcaster {
+                bc.wire_encode_fixed(w);
+            }
+            if !inline_bytes.is_empty() {
+                w.put_bytes(inline_bytes);
+            }
         });
-        if let Some(bc) = broadcaster {
-            bc.wire_encode(&mut dst, ctx)?;
-        }
         Ok(dst.freeze())
     }
 
-    /// Encodes `[31 B outer Routed header][inner OneWay metadata header]` into a
-    /// single exact-sized `Bytes` buffer (and optionally appends `inline_payload`
-    /// for `< 1 KiB` frames), eliminating intermediate buffer allocations and
-    /// copies on multi-hop routed broadcast fan-out (`GP3`, `G4`).
+    /// Encodes `[31 B outer Routed header][inner OneWay metadata header][optional inline_bytes]`
+    /// into a single exact-sized `Bytes` buffer, supporting both `< 1 KiB` inline
+    /// frames, `>= 1 KiB` segmented contiguous bodies, and zero-copy detached-tail
+    /// prefixes (`GP3`, `G4`, `MC-P1`, `MC-P2`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_routed_one_way_preencoded(
-        ctx: &mut EncodeCtx<'_>,
+        max_frame_size: usize,
         origin_node: NodeId,
         final_node: NodeId,
         hop_ttl: u8,
@@ -709,8 +715,8 @@ impl WireFrame {
         priority: Priority,
         broadcaster: Option<ActorAddr>,
         variant_id: VariantId,
-        payload_len: usize,
-        inline_payload: Option<&[u8]>,
+        total_payload_len: usize,
+        inline_bytes: &[u8],
     ) -> Result<Bytes, ActorError> {
         let mut flags = 0u8;
         if priority.is_high() {
@@ -732,7 +738,7 @@ impl WireFrame {
         let bc_len = if broadcaster.is_some() { 16 } else { 0 };
         let meta_len: usize = fixed_hdr_len + bc_len;
         let inner_body_len = meta_len
-            .checked_add(payload_len)
+            .checked_add(total_payload_len)
             .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?;
         let outer_hdr = Self::encode_routed_outer_header(
             origin_node,
@@ -741,13 +747,12 @@ impl WireFrame {
             FrameKind::OneWay,
             flags,
             inner_body_len,
-            ctx.max_frame_bytes(),
+            max_frame_size,
         )?;
-        let inline_len = inline_payload.map_or(0, <[u8]>::len);
-        let mut dst =
-            BytesMut::with_capacity(Self::ROUTED_OUTER_HEADER_LEN + meta_len + inline_len);
-        dst.extend_from_slice(&outer_hdr);
-        wire_buf::write_fixed_with(&mut dst, fixed_hdr_len, |w| {
+        let exact_buf_len = Self::ROUTED_OUTER_HEADER_LEN + meta_len + inline_bytes.len();
+        let mut dst = BytesMut::with_capacity(exact_buf_len);
+        wire_buf::write_fixed_with(&mut dst, exact_buf_len, |w| {
+            w.put_fixed(&outer_hdr);
             w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
             if let Some(sn) = eff_source_node {
                 w.put_u64_le(sn.as_u64());
@@ -758,13 +763,13 @@ impl WireFrame {
             w.put_u32_le(protocol_version.as_u32());
             w.put_u16_le(codec_id.as_u16());
             w.put_u32_le(variant_id.as_u32());
+            if let Some(bc) = broadcaster {
+                bc.wire_encode_fixed(w);
+            }
+            if !inline_bytes.is_empty() {
+                w.put_bytes(inline_bytes);
+            }
         });
-        if let Some(bc) = broadcaster {
-            bc.wire_encode(&mut dst, ctx)?;
-        }
-        if let Some(body) = inline_payload {
-            dst.extend_from_slice(body);
-        }
         Ok(dst.freeze())
     }
 

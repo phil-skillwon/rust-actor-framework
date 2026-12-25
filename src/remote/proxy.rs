@@ -29,6 +29,23 @@ use crate::remote::frame::{ROUTED_ENVELOPE_HEADER_LEN, ResponseErrFrame, WireFra
 /// broadcasts enqueue `OutboundFrame::Segmented { header, payload }` to share
 /// the pre-encoded payload `Bytes` across `N` remote connections with zero `memcpy`.
 const SEGMENTED_BROADCAST_THRESHOLD: usize = 1024;
+
+/// Maximum prefix byte length eligible for zero-copy detached-tail broadcast
+/// fan-out (`MC-P1`): keeps per-subscriber header copies tiny while eliminating
+/// full `16 KiB`–`1 MB` payload heap allocation and `memcpy` in
+/// `encode_broadcast_body`.
+const MAX_DETACHED_BROADCAST_PREFIX: usize = 512;
+
+/// Pre-encoded broadcast message body cached once per local `ActorSystem`
+/// across all remote proxy subscribers in `Multicaster::push_internal`.
+pub(crate) enum PreencodedBroadcastBody {
+    /// Complete contiguous encoded body (`< 1 KiB` inlined per subscriber, or
+    /// `>= 1 KiB` shared via `OutboundFrame::Segmented`).
+    Contiguous(Bytes),
+    /// Tiny encoded prefix plus zero-copy detached trailing `Bytes` (`>= 16 KiB`),
+    /// avoiding a full payload allocation and `memcpy` during broadcast fan-out (`MC-P1`).
+    Detached { prefix: Bytes, tail: Bytes },
+}
 use crate::request::MessageId;
 use crate::request::promise::ReplySink;
 use crate::runtime::ActorSystem;
@@ -1237,22 +1254,22 @@ impl ProxyControlBlock {
         }
     }
 
-    /// Sends a pre-encoded one-way variant body (`variant_id` + `payload_bytes`)
     /// Enqueues a pre-encoded one-way payload body onto this proxy without
     /// re-serializing the message payload (used by `Multicaster` single-encode
     /// remote broadcast fan-out).
     ///
-    /// Preserves exact [`RemoteEncodeError::Codec`] vs [`RemoteEncodeError::Send`]
-    /// so `FrameTooLarge` (including `+23 B` multi-hop `Routed` frames) is
-    /// reported under `encode_failed` rather than `mailbox_full` or evicting
-    /// healthy subscribers (`G4`, `GP3`).
+    /// Uses a single `ready_conn.read()` on steady-state `Ready` connections for
+    /// both `< 1 KiB` contiguous and `>= 1 KiB` / detached-tail segmented frames
+    /// (`MC-P1`, `MC-P2`), never emits `ReservedRouted` on a direct connection
+    /// (`MC-B1`), and preserves exact [`RemoteEncodeError::Codec`] vs
+    /// [`RemoteEncodeError::Send`] reporting (`G4`, `GP3`).
     pub(crate) fn send_preencoded_one_way(
         &self,
         sender: Option<ActorAddr>,
         origin: MessageOrigin,
         priority: Priority,
         variant_id: VariantId,
-        payload_bytes: &Bytes,
+        payload: &PreencodedBroadcastBody,
     ) -> Result<(), RemoteEncodeError> {
         if self.system.is_fully_shutdown() {
             return Err(RemoteEncodeError::Send(SendError::SystemShutdown));
@@ -1269,38 +1286,86 @@ impl ProxyControlBlock {
         let sender_node =
             sender.and_then(|a| (a.node_id != self.system.node_id()).then_some(a.node_id));
         let broadcaster = origin.broadcaster();
-        let has_sn = sender_actor.is_some() && sender_node.is_some();
-        let exact_hdr_len = crate::remote::frame::FRAME_HEADER_LEN
-            + if has_sn { 46 } else { 38 }
-            + if broadcaster.is_some() { 16 } else { 0 };
-        let use_segmented = payload_bytes.len() >= SEGMENTED_BROADCAST_THRESHOLD;
+        let max_frame_size = self.system.config().max_frame_size;
 
-        // `S3P-10` zero-copy segmented broadcast fast path for `>= 1 KiB` payloads
-        // on steady-state direct `Ready` connections.
-        if use_segmented {
+        let build_direct_frame = || -> Result<OutboundFrame, RemoteEncodeError> {
+            match payload {
+                PreencodedBroadcastBody::Detached { prefix, tail } => {
+                    let total_len = prefix.len().saturating_add(tail.len());
+                    let header = WireFrame::encode_one_way_preencoded(
+                        max_frame_size,
+                        sender_actor,
+                        sender_node,
+                        self.addr.actor_id,
+                        self.export_gen,
+                        self.protocol_id,
+                        self.protocol_version,
+                        self.codec_id,
+                        priority,
+                        broadcaster,
+                        variant_id,
+                        total_len,
+                        prefix.as_ref(),
+                    )
+                    .map_err(RemoteEncodeError::Codec)?;
+                    Ok(OutboundFrame::Segmented {
+                        header,
+                        payload: tail.clone(),
+                    })
+                }
+                PreencodedBroadcastBody::Contiguous(body)
+                    if body.len() >= SEGMENTED_BROADCAST_THRESHOLD =>
+                {
+                    let header = WireFrame::encode_one_way_preencoded(
+                        max_frame_size,
+                        sender_actor,
+                        sender_node,
+                        self.addr.actor_id,
+                        self.export_gen,
+                        self.protocol_id,
+                        self.protocol_version,
+                        self.codec_id,
+                        priority,
+                        broadcaster,
+                        variant_id,
+                        body.len(),
+                        &[],
+                    )
+                    .map_err(RemoteEncodeError::Codec)?;
+                    Ok(OutboundFrame::Segmented {
+                        header,
+                        payload: body.clone(),
+                    })
+                }
+                PreencodedBroadcastBody::Contiguous(body) => {
+                    let bytes = WireFrame::encode_one_way_preencoded(
+                        max_frame_size,
+                        sender_actor,
+                        sender_node,
+                        self.addr.actor_id,
+                        self.export_gen,
+                        self.protocol_id,
+                        self.protocol_version,
+                        self.codec_id,
+                        priority,
+                        broadcaster,
+                        variant_id,
+                        body.len(),
+                        body.as_ref(),
+                    )
+                    .map_err(RemoteEncodeError::Codec)?;
+                    Ok(OutboundFrame::Contiguous(bytes))
+                }
+            }
+        };
+
+        // Hot steady-state path (`MC-P2`): single `ready_conn.read()` covers ALL
+        // payload sizes and detached-tail frames on `Ready` connections.
+        {
             let guard = self.ready_conn.read().unwrap_or_else(|p| p.into_inner());
             if let Some(ref conn) = *guard {
-                let mut enc = EncodeCtx::new(&self.system);
-                let header = WireFrame::encode_one_way_segmented_header(
-                    &mut enc,
-                    sender_actor,
-                    sender_node,
-                    self.addr.actor_id,
-                    self.export_gen,
-                    self.protocol_id,
-                    self.protocol_version,
-                    self.codec_id,
-                    priority,
-                    broadcaster,
-                    variant_id,
-                    payload_bytes.len(),
-                )
-                .map_err(RemoteEncodeError::Codec)?;
-                let seg = OutboundFrame::Segmented {
-                    header,
-                    payload: payload_bytes.clone(),
-                };
-                return match conn.try_send_business_frame_or_return(seg, priority) {
+                let frame = build_direct_frame()?;
+                return match conn.try_send_business_frame_or_return(frame, priority) {
                     Ok(()) => Ok(()),
                     Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
                         let expected_nonce = conn.peer_nonce();
@@ -1334,19 +1399,32 @@ impl ProxyControlBlock {
             }
         }
 
-        // Single-allocation `Routed` fast path (`GP3`, `G4`) for ALL payload sizes:
-        // avoids 3x header allocation on `>= 1 KiB`, avoids 1 MiB copy before failing
-        // on missing route, and reports `+23 B` routed `FrameTooLarge` accurately as
-        // `RemoteEncodeError::Codec` rather than `WriteQueueFull`.
-        let is_routed = self
-            .ready_conn
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_none()
-            && matches!(
-                self.state.lock().unwrap_or_else(|p| p.into_inner()).conn,
-                ProxyConnState::Routed
-            );
+        // Cold path: `Routed`, `Connecting`, `Closed`, or raced right into `Ready`.
+        let send_on_conn = |conn: &ConnectionHandle, frame: OutboundFrame| match conn
+            .try_send_business_frame_or_return(frame, priority)
+        {
+            Ok(()) => Ok(()),
+            Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                if let Some(next) = self
+                    .system
+                    .remote_manager()
+                    .get_connection_for_nonce(conn.peer_node_id(), conn.peer_nonce())
+                    && next.attempt_id() != conn.attempt_id()
+                    && !next.is_writes_retired()
+                {
+                    next.try_send_business_frame_or_return(returned, priority)
+                        .map_err(|(e, _)| RemoteEncodeError::Send(e))
+                } else {
+                    Err(RemoteEncodeError::Send(SendError::ProxyUnreachable))
+                }
+            }
+            Err((e, _)) => Err(RemoteEncodeError::Send(e)),
+        };
+
+        let is_routed = matches!(
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).conn,
+            ProxyConnState::Routed
+        );
         if is_routed {
             if !self.system.config().allow_indirect_routing {
                 return Err(RemoteEncodeError::Send(SendError::NoRouteToReceivingNode));
@@ -1358,10 +1436,38 @@ impl ProxyControlBlock {
                 .get_connection(self.addr.node_id)
                 && !direct_conn.is_closed()
             {
-                let mut enc = EncodeCtx::new(&self.system);
-                let frame = if use_segmented {
-                    let header = WireFrame::encode_one_way_segmented_header(
-                        &mut enc,
+                let frame = build_direct_frame()?;
+                return send_on_conn(&direct_conn, frame);
+            }
+
+            // Strictly resolve an indirect next-hop (`next_hop != target_node`)
+            // so a concurrent direct-connect race can never wrap a frame in
+            // `ReservedRouted` over a direct link (`MC-B1`).
+            let Some(relay_conn) = self
+                .system
+                .remote_manager()
+                .get_indirect_next_hop_connection(&self.system, self.addr.node_id)
+            else {
+                if let Some(direct_conn) = self
+                    .system
+                    .remote_manager()
+                    .get_connection(self.addr.node_id)
+                    && !direct_conn.is_closed()
+                {
+                    let frame = build_direct_frame()?;
+                    return send_on_conn(&direct_conn, frame);
+                }
+                return Err(RemoteEncodeError::Send(SendError::NoRouteToReceivingNode));
+            };
+
+            let max_hops = self.system.config().max_route_hops;
+            let frame = match payload {
+                PreencodedBroadcastBody::Detached { prefix, tail } => {
+                    let header = WireFrame::encode_routed_one_way_preencoded(
+                        max_frame_size,
+                        self.system.node_id(),
+                        self.addr.node_id,
+                        max_hops,
                         sender_actor,
                         sender_node,
                         self.addr.actor_id,
@@ -1372,18 +1478,23 @@ impl ProxyControlBlock {
                         priority,
                         broadcaster,
                         variant_id,
-                        payload_bytes.len(),
+                        prefix.len().saturating_add(tail.len()),
+                        prefix.as_ref(),
                     )
                     .map_err(RemoteEncodeError::Codec)?;
                     OutboundFrame::Segmented {
                         header,
-                        payload: payload_bytes.clone(),
+                        payload: tail.clone(),
                     }
-                } else {
-                    let mut wire_buf = BytesMut::with_capacity(exact_hdr_len + payload_bytes.len());
-                    WireFrame::encode_one_way_in_place(
-                        &mut wire_buf,
-                        &mut enc,
+                }
+                PreencodedBroadcastBody::Contiguous(body)
+                    if body.len() >= SEGMENTED_BROADCAST_THRESHOLD =>
+                {
+                    let header = WireFrame::encode_routed_one_way_preencoded(
+                        max_frame_size,
+                        self.system.node_id(),
+                        self.addr.node_id,
+                        max_hops,
                         sender_actor,
                         sender_node,
                         self.addr.actor_id,
@@ -1393,133 +1504,47 @@ impl ProxyControlBlock {
                         self.codec_id,
                         priority,
                         broadcaster,
-                        |dst, _ctx| {
-                            dst.extend_from_slice(payload_bytes);
-                            Ok(variant_id)
-                        },
+                        variant_id,
+                        body.len(),
+                        &[],
                     )
                     .map_err(RemoteEncodeError::Codec)?;
-                    OutboundFrame::Contiguous(wire_buf.freeze())
-                };
-                return match direct_conn.try_send_business_frame_or_return(frame, priority) {
-                    Ok(()) => Ok(()),
-                    Err((SendError::ProxyUnreachable, returned))
-                        if direct_conn.is_writes_retired() =>
-                    {
-                        if let Some(next) = self.system.remote_manager().get_connection_for_nonce(
-                            direct_conn.peer_node_id(),
-                            direct_conn.peer_nonce(),
-                        ) && next.attempt_id() != direct_conn.attempt_id()
-                            && !next.is_writes_retired()
-                        {
-                            next.try_send_business_frame_or_return(returned, priority)
-                                .map_err(|(e, _)| RemoteEncodeError::Send(e))
-                        } else {
-                            Err(RemoteEncodeError::Send(SendError::ProxyUnreachable))
-                        }
-                    }
-                    Err((e, _)) => Err(RemoteEncodeError::Send(e)),
-                };
-            }
-
-            let Some(relay_conn) = self
-                .system
-                .remote_manager()
-                .get_routed_next_hop_connection(&self.system, self.addr.node_id)
-            else {
-                return Err(RemoteEncodeError::Send(SendError::NoRouteToReceivingNode));
-            };
-            let mut enc = EncodeCtx::new(&self.system);
-            let frame = if use_segmented {
-                let header = WireFrame::encode_routed_one_way_preencoded(
-                    &mut enc,
-                    self.system.node_id(),
-                    self.addr.node_id,
-                    self.system.config().max_route_hops,
-                    sender_actor,
-                    sender_node,
-                    self.addr.actor_id,
-                    self.export_gen,
-                    self.protocol_id,
-                    self.protocol_version,
-                    self.codec_id,
-                    priority,
-                    broadcaster,
-                    variant_id,
-                    payload_bytes.len(),
-                    None,
-                )
-                .map_err(RemoteEncodeError::Codec)?;
-                OutboundFrame::Segmented {
-                    header,
-                    payload: payload_bytes.clone(),
-                }
-            } else {
-                let bytes = WireFrame::encode_routed_one_way_preencoded(
-                    &mut enc,
-                    self.system.node_id(),
-                    self.addr.node_id,
-                    self.system.config().max_route_hops,
-                    sender_actor,
-                    sender_node,
-                    self.addr.actor_id,
-                    self.export_gen,
-                    self.protocol_id,
-                    self.protocol_version,
-                    self.codec_id,
-                    priority,
-                    broadcaster,
-                    variant_id,
-                    payload_bytes.len(),
-                    Some(payload_bytes.as_ref()),
-                )
-                .map_err(RemoteEncodeError::Codec)?;
-                OutboundFrame::Contiguous(bytes)
-            };
-            return match relay_conn.try_send_business_frame_or_return(frame, priority) {
-                Ok(()) => Ok(()),
-                Err((SendError::ProxyUnreachable, returned)) if relay_conn.is_writes_retired() => {
-                    if let Some(replacement) =
-                        self.system.remote_manager().get_connection_for_nonce(
-                            relay_conn.peer_node_id(),
-                            relay_conn.peer_nonce(),
-                        )
-                        && replacement.attempt_id() != relay_conn.attempt_id()
-                        && !replacement.is_writes_retired()
-                    {
-                        replacement
-                            .try_send_business_frame_or_return(returned, priority)
-                            .map_err(|(e, _)| RemoteEncodeError::Send(e))
-                    } else {
-                        Err(RemoteEncodeError::Send(SendError::ProxyUnreachable))
+                    OutboundFrame::Segmented {
+                        header,
+                        payload: body.clone(),
                     }
                 }
-                Err((e, _)) => Err(RemoteEncodeError::Send(e)),
+                PreencodedBroadcastBody::Contiguous(body) => {
+                    let bytes = WireFrame::encode_routed_one_way_preencoded(
+                        max_frame_size,
+                        self.system.node_id(),
+                        self.addr.node_id,
+                        max_hops,
+                        sender_actor,
+                        sender_node,
+                        self.addr.actor_id,
+                        self.export_gen,
+                        self.protocol_id,
+                        self.protocol_version,
+                        self.codec_id,
+                        priority,
+                        broadcaster,
+                        variant_id,
+                        body.len(),
+                        body.as_ref(),
+                    )
+                    .map_err(RemoteEncodeError::Codec)?;
+                    OutboundFrame::Contiguous(bytes)
+                }
             };
+            return send_on_conn(&relay_conn, frame);
         }
 
-        // Exact-sized contiguous frame for `< 1 KiB` Ready or `Connecting` proxies (`GP3`).
-        let mut wire_buf = BytesMut::with_capacity(exact_hdr_len + payload_bytes.len());
-        let mut enc = EncodeCtx::new(&self.system);
-        WireFrame::encode_one_way_in_place(
-            &mut wire_buf,
-            &mut enc,
-            sender_actor,
-            sender_node,
-            self.addr.actor_id,
-            self.export_gen,
-            self.protocol_id,
-            self.protocol_version,
-            self.codec_id,
-            priority,
-            broadcaster,
-            |dst, _ctx| {
-                dst.extend_from_slice(payload_bytes);
-                Ok(variant_id)
-            },
-        )
-        .map_err(RemoteEncodeError::Codec)?;
-        self.send_business_frame(priority, OutboundFrame::Contiguous(wire_buf.freeze()), None)
+        // `Connecting`, `Closed`, or raced right into `Ready`: `send_business_frame`
+        // preserves `OutboundFrame::Segmented` on `Ready` and flattens only if
+        // buffered into `Connecting`.
+        let frame = build_direct_frame()?;
+        self.send_business_frame(priority, frame, None)
             .map_err(RemoteEncodeError::Send)
     }
 
@@ -1739,7 +1764,7 @@ impl ProxyControlBlock {
     /// Revokes a previously attached termination callback by [`AttachmentId`],
     /// dropping the detached closure strictly outside `self.state`.
     pub(crate) fn detach_on_terminate(&self, id: AttachmentId) -> bool {
-        if id.is_none() {
+        if id.is_none() || self.closed_fast.load(Ordering::Acquire) {
             return false;
         }
         let removed = {
@@ -2069,6 +2094,11 @@ impl<P: Protocol> RemoteProxyRef<P> {
     }
 
     #[inline]
+    pub(crate) fn is_system_shutdown(&self) -> bool {
+        self.token.as_pcb().system().is_fully_shutdown()
+    }
+
+    #[inline]
     pub(crate) fn pcb(&self) -> Arc<ProxyControlBlock> {
         self.token.clone_pcb_arc()
     }
@@ -2178,15 +2208,17 @@ impl<P: Protocol> RemoteProxyRef<P> {
         self.token.as_pcb().system().identity_key()
     }
 
-    /// Encodes a broadcast protocol message payload body ONCE into `(VariantId, Bytes)`
-    /// for zero-reserialization fan-out across multiple remote proxies, validating
-    /// exact `OneWay` wire frame size against `max_frame_size` upfront.
+    /// Encodes a broadcast protocol message payload body ONCE into
+    /// `(VariantId, PreencodedBroadcastBody)` for zero-reserialization fan-out
+    /// across multiple remote proxies, enforcing exact `OneWay` wire overhead
+    /// BEFORE allocating/copying payload bytes (`MC-B3`) and detaching trailing
+    /// `>= 16 KiB` `Bytes` zero-copy when the prefix is small (`MC-P1`).
     pub(crate) fn encode_broadcast_body(
         &self,
         msg: &P,
         has_broadcaster: bool,
         has_source_node: bool,
-    ) -> Result<(VariantId, Bytes), RemoteEncodeError> {
+    ) -> Result<(VariantId, PreencodedBroadcastBody), RemoteEncodeError> {
         let pcb = self.token.as_pcb();
         if pcb.system().is_fully_shutdown() {
             return Err(RemoteEncodeError::Send(SendError::SystemShutdown));
@@ -2199,26 +2231,6 @@ impl<P: Protocol> RemoteProxyRef<P> {
                 &reason,
             )));
         }
-        let plan = msg.remote_wire_encode_plan();
-        let effective_limit = pcb
-            .system()
-            .config()
-            .max_frame_size
-            .min(crate::constants::HARD_MAX_FRAME_SIZE);
-        let init_cap = plan
-            .full_contiguous_hint()
-            .filter(|&hint| hint <= effective_limit)
-            .unwrap_or(128);
-        let mut body_buf = BytesMut::with_capacity(init_cap);
-        let mut enc =
-            EncodeCtx::new(pcb.system()).with_planned_wincode_size(plan.exact_wincode_size);
-        let variant_id = (self.encode_fn)(msg, &mut body_buf, &mut enc).map_err(|err| {
-            log::warn!(
-                "failed to encode remote broadcast message for `{}`: {err}",
-                P::WIRE_NAME
-            );
-            RemoteEncodeError::Codec(err)
-        })?;
         // Exact OneWay frame overhead:
         // 8 (FrameHeader) + 8 (source_actor) + [8 (source_node)] + 8 (dest_actor)
         // + 4 (export_gen) + 8 (protocol_id) + 4 (protocol_version) + 2 (codec_id)
@@ -2227,7 +2239,73 @@ impl<P: Protocol> RemoteProxyRef<P> {
             + 38
             + if has_source_node { 8 } else { 0 }
             + if has_broadcaster { 16 } else { 0 };
-        let total_wire_len = body_buf.len().saturating_add(wire_overhead);
+        let effective_limit = pcb
+            .system()
+            .config()
+            .max_frame_size
+            .min(crate::constants::HARD_MAX_FRAME_SIZE);
+        let max_body_bytes = effective_limit.saturating_sub(wire_overhead);
+
+        let plan = msg.remote_wire_encode_plan();
+        let allow_detach = plan.detached_tail_len > 0
+            && plan
+                .contiguous_hint
+                .is_some_and(|hint| hint <= MAX_DETACHED_BROADCAST_PREFIX);
+        let init_cap = if allow_detach {
+            plan.contiguous_hint
+                .filter(|&hint| hint <= max_body_bytes)
+                .unwrap_or(64)
+        } else {
+            plan.full_contiguous_hint()
+                .filter(|&hint| hint <= max_body_bytes)
+                .unwrap_or(128)
+        };
+        let mut body_buf = BytesMut::with_capacity(init_cap);
+        let mut base_enc = EncodeCtx::new(pcb.system())
+            .with_max_frame_bytes(max_body_bytes)
+            .with_planned_wincode_size(plan.exact_wincode_size);
+        let mut detached = None;
+        let variant_id = {
+            let mut enc = base_enc.for_frame(0, allow_detach.then_some(&mut detached));
+            (self.encode_fn)(msg, &mut body_buf, &mut enc)
+        }
+        .map_err(|err| {
+            log::warn!(
+                "failed to encode remote broadcast message for `{}`: {err}",
+                P::WIRE_NAME
+            );
+            RemoteEncodeError::Codec(err)
+        })?;
+
+        let (body, logical_body_len) = match detached {
+            Some((tail, end_pos)) => {
+                if body_buf.len() != end_pos {
+                    let err = ActorError::with_message(
+                        ErrorCode::SerializationFailed,
+                        "unexpected bytes after a detached broadcast payload",
+                    );
+                    log::warn!(
+                        "failed to encode remote broadcast message for `{}`: {err}",
+                        P::WIRE_NAME
+                    );
+                    return Err(RemoteEncodeError::Codec(err));
+                }
+                let total_body = body_buf.len().saturating_add(tail.len());
+                (
+                    PreencodedBroadcastBody::Detached {
+                        prefix: body_buf.freeze(),
+                        tail,
+                    },
+                    total_body,
+                )
+            }
+            None => {
+                let len = body_buf.len();
+                (PreencodedBroadcastBody::Contiguous(body_buf.freeze()), len)
+            }
+        };
+
+        let total_wire_len = logical_body_len.saturating_add(wire_overhead);
         if total_wire_len > effective_limit {
             let err = ActorError::with_message(
                 ErrorCode::FrameTooLarge,
@@ -2241,7 +2319,7 @@ impl<P: Protocol> RemoteProxyRef<P> {
             );
             return Err(RemoteEncodeError::Codec(err));
         }
-        Ok((variant_id, body_buf.freeze()))
+        Ok((variant_id, body))
     }
 
     /// Sends a pre-encoded one-way broadcast body through this proxy.
@@ -2252,15 +2330,11 @@ impl<P: Protocol> RemoteProxyRef<P> {
         origin: MessageOrigin,
         priority: Priority,
         variant_id: VariantId,
-        payload_bytes: &Bytes,
+        payload: &PreencodedBroadcastBody,
     ) -> Result<(), RemoteEncodeError> {
-        self.token.as_pcb().send_preencoded_one_way(
-            sender,
-            origin,
-            priority,
-            variant_id,
-            payload_bytes,
-        )
+        self.token
+            .as_pcb()
+            .send_preencoded_one_way(sender, origin, priority, variant_id, payload)
     }
 
     /// Encodes a one-way `envelope` once and awaits remote write-queue capacity

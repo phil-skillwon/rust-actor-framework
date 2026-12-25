@@ -57,6 +57,7 @@ struct FeedSubscriber {
     ticks: Arc<Mutex<Vec<ObservedTick>>>,
     exited: Option<Arc<AtomicBool>>,
     exit_notify: Option<Arc<Notify>>,
+    gate_entered: Option<Arc<Notify>>,
 }
 
 impl Actor for FeedSubscriber {
@@ -91,6 +92,9 @@ impl FeedProtoHandler for FeedSubscriber {
     }
 
     async fn handle_block_on_gate(&mut self, _ctx: &mut Context<Self>, msg: BlockOnGate) {
+        if let Some(ref entered) = self.gate_entered {
+            entered.notify_one();
+        }
         let _ = msg.0.await;
     }
 
@@ -193,6 +197,7 @@ async fn two_tier_registry_name_table_aliases_keepalive_and_weak_endpoint_direct
             ticks: Arc::new(Mutex::new(Vec::new())),
             exited: Some(Arc::clone(&exited)),
             exit_notify: Some(Arc::clone(&exit_notify)),
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -203,6 +208,7 @@ async fn two_tier_registry_name_table_aliases_keepalive_and_weak_endpoint_direct
             ticks: Arc::new(Mutex::new(Vec::new())),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -312,6 +318,7 @@ async fn multicaster_strong_keepalive_lazy_compaction_backpressure_and_broadcast
             ticks: Arc::clone(&t1),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -322,18 +329,21 @@ async fn multicaster_strong_keepalive_lazy_compaction_backpressure_and_broadcast
             ticks: Arc::clone(&t2),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
 
     // Bounded capacity=1 subscriber to verify MailboxFull skipping without blocking healthy peers!
     let t_full = Arc::new(Mutex::new(Vec::new()));
+    let full_gate_entered = Arc::new(Notify::new());
     let s_full = sys
         .spawn_ready_with_capacity(
             FeedSubscriber {
                 ticks: Arc::clone(&t_full),
                 exited: None,
                 exit_notify: None,
+                gate_entered: Some(Arc::clone(&full_gate_entered)),
             },
             Some(1),
         )
@@ -341,7 +351,8 @@ async fn multicaster_strong_keepalive_lazy_compaction_backpressure_and_broadcast
         .unwrap();
     let (gate_tx, gate_rx) = oneshot::channel();
     anon_mail(BlockOnGate(gate_rx)).send(&s_full).unwrap();
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Deterministically wait until `s_full` has dequeued `BlockOnGate` before filling its 1-slot inbox.
+    full_gate_entered.notified().await;
     // Fill its 1-slot mailbox
     anon_mail(MarketTick {
         symbol: "FILLER".to_owned(),
@@ -445,6 +456,7 @@ async fn multicaster_strong_keepalive_lazy_compaction_backpressure_and_broadcast
             ticks: Arc::clone(&t_embed),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -525,6 +537,7 @@ async fn broadcast_actor_group_ref_protocol_id_derivation_and_sender_broadcaster
             ticks: Arc::clone(&ev_ticks),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -621,6 +634,7 @@ async fn g2_broadcast_actor_and_multicaster_propagate_urgent_priority_and_blocki
             ticks: Arc::clone(&paused_ticks),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -630,6 +644,7 @@ async fn g2_broadcast_actor_and_multicaster_propagate_urgent_priority_and_blocki
             ticks: Arc::clone(&obs_ticks),
             exited: None,
             exit_notify: None,
+            gate_entered: None,
         })
         .await
         .unwrap();
@@ -811,6 +826,99 @@ async fn g2_broadcast_actor_and_multicaster_propagate_urgent_priority_and_blocki
 
     drop(mc);
     drop(paused_sub);
+
+    // 3. `MC-API-1`: `Multicaster::push_msg_urgent_from_blocking` sets sender,
+    //    broadcaster, and Priority::High so urgent blocking broadcasts preempt Normal.
+    let blk_ticks = Arc::new(Mutex::new(Vec::new()));
+    let blk_gate_entered = Arc::new(Notify::new());
+    let blk_sub = sys
+        .spawn_ready(FeedSubscriber {
+            ticks: Arc::clone(&blk_ticks),
+            exited: None,
+            exit_notify: None,
+            gate_entered: Some(Arc::clone(&blk_gate_entered)),
+        })
+        .await
+        .unwrap();
+    let (blk_gate_tx, blk_gate_rx) = oneshot::channel();
+    client
+        .mail(BlockOnGate(blk_gate_rx))
+        .send(&blk_sub)
+        .unwrap();
+    blk_gate_entered.notified().await;
+
+    let (done_tx, done_rx) = oneshot::channel();
+    struct BlockingBroadcaster {
+        sub: ActorRef<FeedProto>,
+        done_tx: Option<oneshot::Sender<(ActorAddr, BroadcastReport, BroadcastReport)>>,
+    }
+    impl BlockingActor for BlockingBroadcaster {
+        type Protocol = OtherProto;
+        fn run(&mut self, ctx: &mut BlockingCtx<Self>) {
+            let mut mc = Multicaster::<FeedProto>::new();
+            assert!(mc.subscribe(self.sub.clone()));
+            let r_norm = mc.push_msg_from_blocking(
+                ctx,
+                MarketTick {
+                    symbol: "BLK_NORMAL".to_owned(),
+                    price_cents: 1,
+                },
+            );
+            let r_urg = mc.push_msg_urgent_from_blocking(
+                ctx,
+                MarketTick {
+                    symbol: "BLK_URGENT".to_owned(),
+                    price_cents: 2,
+                },
+            );
+            if let Some(tx) = self.done_tx.take() {
+                let _ = tx.send((ctx.self_addr(), r_norm, r_urg));
+            }
+            ctx.quit(ExitReason::Normal);
+        }
+    }
+    let _blk_pub = sys
+        .spawn_blocking_ready(
+            BlockingBroadcaster {
+                sub: blk_sub.clone(),
+                done_tx: Some(done_tx),
+            },
+            BlockingOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (blk_addr, r_norm, r_urg) = done_rx.await.unwrap();
+    assert_eq!(r_norm.accepted, 1);
+    assert_eq!(r_urg.accepted, 1);
+
+    blk_gate_tx.send(()).unwrap();
+    while client
+        .mail(GetReceivedCount)
+        .request(&blk_sub, Duration::from_secs(5))
+        .await
+        .unwrap()
+        < 2
+    {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *blk_ticks.lock().unwrap(),
+        vec![
+            ObservedTick {
+                symbol: "BLK_URGENT".to_owned(),
+                price_cents: 2,
+                sender: Some(blk_addr),
+                broadcaster: Some(blk_addr),
+            },
+            ObservedTick {
+                symbol: "BLK_NORMAL".to_owned(),
+                price_cents: 1,
+                sender: Some(blk_addr),
+                broadcaster: Some(blk_addr),
+            },
+        ]
+    );
+
     sys.shutdown().await.unwrap();
 }
 
@@ -1013,7 +1121,6 @@ mod s45_remote_multicast {
                 .send(&group)
                 .unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
 
         S45_ENCODE_CALLS.store(0, Ordering::SeqCst);
         anon_mail(BroadcastMessage::Publish(Arc::new(
@@ -1426,5 +1533,267 @@ mod s45_remote_multicast {
         drop(cli_a);
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
+    }
+
+    #[derive(Clone, Debug, Protocol)]
+    #[protocol(
+        name = "raf.test.mc_p1.wincode_bytes",
+        version = 1,
+        remote,
+        codec = "wincode"
+    )]
+    enum WincodeBytesProto {
+        #[broadcast]
+        Chunk(bytes::Bytes),
+    }
+
+    struct WincodeBytesSub {
+        tx: tokio::sync::mpsc::UnboundedSender<(usize, u8, u8, Option<ActorAddr>)>,
+    }
+
+    impl Actor for WincodeBytesSub {
+        type Protocol = WincodeBytesProto;
+    }
+
+    impl WincodeBytesProtoHandler for WincodeBytesSub {
+        fn handle_chunk(&mut self, ctx: &mut Context<Self>, msg: &bytes::Bytes) {
+            let first = msg.first().copied().unwrap_or(0);
+            let last = msg.last().copied().unwrap_or(0);
+            let _ = self.tx.send((msg.len(), first, last, ctx.broadcaster()));
+        }
+    }
+
+    #[tokio::test]
+    async fn mc_p1_and_mc_b1_detached_tail_broadcast_ready_routed_direct_upgrade_and_wincode() {
+        let mk_sys = |node_id: u64, nonce: u64| {
+            ActorSystem::new(ActorSystemConfig {
+                application_id: raf::ApplicationId::new(0x7101),
+                // Fits 16 KiB + 8B prefix + 46B direct OneWay (16_438 <= 16_450)
+                // and 32 KiB on the standard test below via a larger limit?
+                // Use 40 KiB here so 32 KiB works on both direct & routed,
+                // then test exact +23B boundary with a 40_900B payload!
+                max_frame_size: 40_960,
+                allow_indirect_routing: true,
+                max_route_hops: 4,
+                node_id_generator: Some(
+                    DeterministicIdentityGenerator::new(node_id, nonce).into_arc(),
+                ),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let node_a = mk_sys(951, 9510);
+        let node_b = mk_sys(952, 9520);
+        let node_c = mk_sys(953, 9530);
+
+        let ep_b = node_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_c = node_c
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        // Linear topology: A <-> B <-> C (no direct A <-> C yet).
+        node_b.connect(ConnectConfig::tcp(ep_c.addr)).await.unwrap();
+        node_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+        node_a
+            .add_route(node_c.node_id(), node_b.node_id())
+            .unwrap();
+        node_c
+            .add_route(node_a.node_id(), node_b.node_id())
+            .unwrap();
+
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_c, mut rx_c) = tokio::sync::mpsc::unbounded_channel();
+        let sub_b = node_b.spawn_ready(SizedSub { tx: tx_b }).await.unwrap();
+        let sub_c = node_c.spawn_ready(SizedSub { tx: tx_c }).await.unwrap();
+        node_b
+            .publish_named("sized_b", sub_b.clone(), ep_b)
+            .await
+            .unwrap();
+        node_c
+            .publish_named("sized_c", sub_c.clone(), ep_c)
+            .await
+            .unwrap();
+
+        let proxy_b = node_a
+            .remote_lookup::<SizedBcastProto>(node_b.node_id(), "sized_b")
+            .await
+            .unwrap();
+        let proxy_c = node_a
+            .remote_lookup::<SizedBcastProto>(node_c.node_id(), "sized_c")
+            .await
+            .unwrap();
+
+        let mut mc = Multicaster::<SizedBcastProto>::new();
+        assert!(mc.subscribe(proxy_b));
+        assert!(mc.subscribe(proxy_c));
+
+        // 1. Detached 32 KiB Bytes (`raf_binary`) succeeds on BOTH Ready (B) and Routed (C).
+        let rep_32k = mc.push_msg(SizedPayload {
+            tag: 71,
+            data: bytes::Bytes::from(vec![0x5Au8; 32 * 1024]),
+        });
+        assert_eq!(rep_32k.accepted, 2);
+        assert_eq!(rep_32k.encode_failed, 0);
+        let gb = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let gc = tokio::time::timeout(Duration::from_secs(3), rx_c.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((gb.0, gb.1), (71, 32 * 1024));
+        assert_eq!((gc.0, gc.1), (71, 32 * 1024));
+
+        // 2. Exact +23B Routed boundary on a Detached payload (>= 16 KiB):
+        //    Direct total = 46 + 8 + 40_900 = 40_954 <= 40_960 (OK!)
+        //    Routed total = 31 + 38 + 8 + 40_900 = 40_977 > 40_960 (FrameTooLarge!)
+        let rep_edge = mc.push_msg(SizedPayload {
+            tag: 72,
+            data: bytes::Bytes::from(vec![0x33u8; 40_900]),
+        });
+        assert_eq!(rep_edge.accepted, 1);
+        assert_eq!(rep_edge.encode_failed, 1);
+        assert_eq!(
+            mc.len(),
+            2,
+            "detached FrameTooLarge must not evict routed C"
+        );
+        let gb2 = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((gb2.0, gb2.1), (72, 40_900));
+
+        // 3. MC-B1: establish direct connection A <-> C and verify broadcasts
+        //    over `proxy_c` never emit `ReservedRouted` onto the direct link!
+        node_a.connect(ConnectConfig::tcp(ep_c.addr)).await.unwrap();
+        let rep_after_direct = mc.push_msg(SizedPayload {
+            tag: 73,
+            data: bytes::Bytes::from(vec![0x77u8; 40_900]),
+        });
+        assert_eq!(
+            rep_after_direct.accepted, 2,
+            "MC-B1: once direct A<->C link is up, 40_900B payload must fit direct framing and not be dropped by RPF"
+        );
+        let gb3 = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let gc3 = tokio::time::timeout(Duration::from_secs(3), rx_c.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((gb3.0, gb3.1), (73, 40_900));
+        assert_eq!((gc3.0, gc3.1), (73, 40_900));
+
+        // 4. `codec = "wincode"` detached-tail (>= 16 KiB Bytes) through BOTH
+        //    `Multicaster` AND remote `BroadcastActor` (`BroadcastMessage::Publish`)!
+        let (wtx_b, mut wrx_b) = tokio::sync::mpsc::unbounded_channel();
+        let (wtx_c, mut wrx_c) = tokio::sync::mpsc::unbounded_channel();
+        let wsub_b = node_b
+            .spawn_ready(WincodeBytesSub { tx: wtx_b })
+            .await
+            .unwrap();
+        let wsub_c = node_c
+            .spawn_ready(WincodeBytesSub { tx: wtx_c })
+            .await
+            .unwrap();
+        node_b
+            .publish_named("wsub_b", wsub_b.clone(), ep_b)
+            .await
+            .unwrap();
+        node_c
+            .publish_named("wsub_c", wsub_c.clone(), ep_c)
+            .await
+            .unwrap();
+
+        let wgroup_b = node_b
+            .spawn_ready(BroadcastActor::<WincodeBytesProto>::new())
+            .await
+            .unwrap();
+        let wgroup_b_addr = wgroup_b.addr();
+        node_b
+            .publish_named("wgroup_b", wgroup_b, ep_b)
+            .await
+            .unwrap();
+
+        let wp_b = node_a
+            .remote_lookup::<WincodeBytesProto>(node_b.node_id(), "wsub_b")
+            .await
+            .unwrap();
+        let wp_c = node_a
+            .remote_lookup::<WincodeBytesProto>(node_c.node_id(), "wsub_c")
+            .await
+            .unwrap();
+        let mut wmc = Multicaster::<WincodeBytesProto>::new();
+        assert!(wmc.subscribe(wp_b.clone()));
+        assert!(wmc.subscribe(wp_c.clone()));
+
+        let mut raw = vec![0x42u8; 24 * 1024];
+        raw[0] = 0x11;
+        *raw.last_mut().unwrap() = 0x99;
+        let payload = bytes::Bytes::from(raw);
+        let wrep = wmc.push_msg(payload.clone());
+        assert_eq!(wrep.accepted, 2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), wrx_b.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (24 * 1024, 0x11, 0x99, None)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), wrx_c.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (24 * 1024, 0x11, 0x99, None)
+        );
+
+        // Publish through remote `BroadcastActor<WincodeBytesProto>` (Subscribe + Publish detached tail).
+        let remote_wgroup = node_a
+            .remote_lookup::<BroadcastMessage<WincodeBytesProto>>(node_b.node_id(), "wgroup_b")
+            .await
+            .unwrap();
+        let cli_a = node_a.async_client();
+        cli_a
+            .mail(BroadcastMessage::Subscribe(wp_b))
+            .send(&remote_wgroup)
+            .unwrap();
+        cli_a
+            .mail(BroadcastMessage::Subscribe(wp_c))
+            .send(&remote_wgroup)
+            .unwrap();
+        cli_a
+            .mail(BroadcastMessage::publish_msg(payload))
+            .send(&remote_wgroup)
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), wrx_b.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (24 * 1024, 0x11, 0x99, Some(wgroup_b_addr))
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), wrx_c.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (24 * 1024, 0x11, 0x99, Some(wgroup_b_addr))
+        );
+
+        drop(wmc);
+        drop(mc);
+        drop(remote_wgroup);
+        drop(cli_a);
+        node_a.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
+        node_c.shutdown().await.unwrap();
     }
 }

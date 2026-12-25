@@ -2153,6 +2153,16 @@ mod tests {
             .await;
         assert_eq!(cancelled_res, Err(RequestError::BrokenPromise));
 
+        // 1b. Normalized `ResponsePromise::from_raw_route(Some(RawReplyRoute::empty()))`
+        //     must NOT falsely report `SendError::SystemShutdown` on a live system (`REQ-B5`).
+        let empty_promise =
+            ResponsePromise::<u32>::from_raw_route(Some(super::RawReplyRoute::empty()));
+        assert!(!empty_promise.has_route());
+        let empty_sched = empty_promise
+            .delegate_delayed(&math, Double(1), Duration::from_secs(5))
+            .expect("empty route delegate_delayed must return Ok(Scheduled::cancelled())");
+        assert!(empty_sched.is_cancelled());
+
         // 2. Pending `delegate_delayed` timers torn down by `ActorSystem::shutdown()`
         //    (`SYS_SHUTDOWN` + `clk.stop()`) MUST resolve with `SystemShutdown`,
         //    NOT bogus `BrokenPromise` (`REQ-B4`) across both `AsyncClient` and `ScopedActor`.

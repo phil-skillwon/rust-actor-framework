@@ -347,34 +347,41 @@ impl DormantReplyRoute {
 /// # fn main() {}
 /// ```
 pub struct ResponsePromise<R: Send + 'static> {
-    route: Option<RawReplyRoute>,
+    route: RawReplyRoute,
     _marker: PhantomData<fn(R)>,
 }
+
+const _: () = assert!(
+    std::mem::size_of::<ResponsePromise<()>>() == std::mem::size_of::<RawReplyRoute>(),
+    "ResponsePromise must reuse RawReplyRoute's niche instead of double-wrapping Option",
+);
 
 impl<R: Send + 'static> ResponsePromise<R> {
     /// Constructs a `ResponsePromise` from an optional [`RawReplyRoute`].
     ///
-    /// Passing `None` produces a safe no-op promise (used when a request enum
-    /// variant was accidentally dispatched through a one-way path).
+    /// Passing `None` or an empty [`RawReplyRoute`] produces a safe no-op
+    /// promise (`has_route() == false`), normalizing unstashed no-op request
+    /// envelopes identically (`REQ-B5`).
     #[inline]
     pub fn from_raw_route(route: Option<RawReplyRoute>) -> Self {
         Self {
-            route,
+            route: route.unwrap_or_else(RawReplyRoute::empty),
             _marker: PhantomData,
         }
     }
 
-    /// Extracts the underlying [`RawReplyRoute`] without triggering `BrokenPromise`,
-    /// transferring reply ownership into a [`crate::Stash`] envelope.
+    /// Extracts the underlying active [`RawReplyRoute`] without triggering
+    /// `BrokenPromise`, transferring reply ownership into a [`crate::Stash`]
+    /// envelope.
     #[inline]
     pub(crate) fn into_raw_route(mut self) -> Option<RawReplyRoute> {
-        self.route.take()
+        self.route.take_active()
     }
 
     /// Completes the request with `value`.
     #[inline]
     pub fn deliver(mut self, value: R) {
-        if let Some(route) = self.route.take() {
+        if let Some(route) = self.route.take_active() {
             route.deliver(value);
         }
     }
@@ -383,7 +390,7 @@ impl<R: Send + 'static> ResponsePromise<R> {
     /// requester as `Err(RequestError::Failed(error))`.
     #[inline]
     pub fn fail(mut self, error: ActorError) {
-        if let Some(route) = self.route.take() {
+        if let Some(route) = self.route.take_active() {
             route.fail_request(RequestError::Failed(error));
         }
     }
@@ -427,7 +434,7 @@ impl<R: Send + 'static> ResponsePromise<R> {
         M2: Send + 'static,
         T: RequestTarget<M2, Reply = R>,
     {
-        let Some(route) = self.route.take() else {
+        let Some(route) = self.route.take_active() else {
             return target
                 .try_push_request(
                     None,
@@ -466,7 +473,7 @@ impl<R: Send + 'static> ResponsePromise<R> {
         M2: Send + 'static,
         T: RequestTarget<M2, Reply = R>,
     {
-        let Some(route) = self.route.take() else {
+        let Some(route) = self.route.take_active() else {
             return Ok(Scheduled::cancelled());
         };
 
@@ -481,11 +488,12 @@ impl<R: Send + 'static> ResponsePromise<R> {
         };
 
         let priority = route.priority();
-        let strong_target = target.clone();
 
-        // Wrap `route` in a dedicated guard inside the timer closure so:
-        // - explicit `Scheduled::cancel()` while the system is running bounces
-        //   `RequestError::BrokenPromise` (rather than `ReceiverDown`);
+        // Wrap `route` in a dedicated guard BEFORE cloning `target` or
+        // scheduling so:
+        // - explicit `Scheduled::cancel()` while the system is running (or an
+        //   unexpected unwind before dispatch) bounces `BrokenPromise` rather
+        //   than `ReceiverDown`;
         // - `ActorSystem::shutdown()` Step 5 (`SYS_SHUTDOWN` -> `clk.stop()`)
         //   bounces `RequestError::SystemShutdown` instead of bogus
         //   `BrokenPromise` (`REQ-B4`).
@@ -504,6 +512,7 @@ impl<R: Send + 'static> ResponsePromise<R> {
             }
         }
         let mut pending_guard = DelayedDelegateGuard { route: Some(route) };
+        let strong_target = target.clone();
         let Some(deadline) = clock.now().checked_add(delay) else {
             // Delay overflows `Instant`; drop `pending_guard` (bouncing
             // `BrokenPromise` cleanly to the requester) and return cancelled.
@@ -527,13 +536,13 @@ impl<R: Send + 'static> ResponsePromise<R> {
     /// Returns `true` if this promise carries an active reply route.
     #[inline]
     pub fn has_route(&self) -> bool {
-        self.route.is_some()
+        self.route.sink.is_some()
     }
 }
 
 impl<R: Send + 'static> Drop for ResponsePromise<R> {
     fn drop(&mut self) {
-        if let Some(route) = self.route.take() {
+        if let Some(route) = self.route.take_active() {
             route.fail_request(RequestError::BrokenPromise);
         }
     }
@@ -542,7 +551,7 @@ impl<R: Send + 'static> Drop for ResponsePromise<R> {
 impl<R: Send + 'static> fmt::Debug for ResponsePromise<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResponsePromise")
-            .field("active", &self.route.is_some())
+            .field("active", &self.route.sink.is_some())
             .finish()
     }
 }
@@ -693,5 +702,28 @@ const fn request_error_to_diagnostic_send_error(err: &RequestError) -> SendError
         RequestError::ActorUnpublished => SendError::ActorUnpublished,
         RequestError::NoRouteToReceivingNode => SendError::NoRouteToReceivingNode,
         RequestError::SystemShutdown => SendError::SystemShutdown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn req_b5_empty_raw_reply_route_normalizes_in_response_promise_miri_safe() {
+        assert_eq!(
+            std::mem::size_of::<ResponsePromise<u64>>(),
+            std::mem::size_of::<RawReplyRoute>()
+        );
+        let p_none = ResponsePromise::<u64>::from_raw_route(None);
+        assert!(!p_none.has_route());
+        assert!(p_none.into_raw_route().is_none());
+
+        // `Stash::stash_request` wraps no-op promises in `RawReplyRoute::empty()`.
+        // Constructing a `ResponsePromise` from `Some(RawReplyRoute::empty())`
+        // must normalize to an inert promise (`has_route() == false`).
+        let p_empty = ResponsePromise::<u64>::from_raw_route(Some(RawReplyRoute::empty()));
+        assert!(!p_empty.has_route());
+        assert!(p_empty.into_raw_route().is_none());
     }
 }

@@ -116,6 +116,26 @@ async fn read_handshake_frame(
     }
 }
 
+fn remaining_handshake_budget(
+    deadline: Option<tokio::time::Instant>,
+    total_timeout: Duration,
+    phase: &str,
+) -> Result<Duration, ActorError> {
+    match deadline {
+        Some(d) => {
+            let rem = d.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(ActorError::with_message(
+                    ErrorCode::ConnectionTimeout,
+                    format!("RAF handshake {phase} timed out after {total_timeout:?}"),
+                ));
+            }
+            Ok(rem)
+        }
+        None => Ok(total_timeout),
+    }
+}
+
 fn validate_peer_handshake(
     local: &LocalHandshakeIdentity,
     peer: HandshakeFrame,
@@ -139,6 +159,18 @@ fn validate_peer_handshake(
             ),
         ));
     }
+    if peer.node_id == NodeId::INVALID {
+        return Err(ActorError::with_message(
+            ErrorCode::ProtocolMismatch,
+            "peer handshake carried invalid NodeId(0)",
+        ));
+    }
+    if peer.instance_nonce.as_u64() == 0 {
+        return Err(ActorError::with_message(
+            ErrorCode::ProtocolMismatch,
+            "peer handshake carried invalid InstanceNonce(0)",
+        ));
+    }
     if peer.node_id == local.node_id {
         if peer.instance_nonce == local.instance_nonce {
             return Ok(HandshakeOutcome::SelfConnect);
@@ -151,11 +183,17 @@ fn validate_peer_handshake(
             ),
         ));
     }
+    // Strip unroutable/forbidden peer advertised endpoints (`0.0.0.0`, `::`,
+    // `::ffff:0.0.0.0`, multicast, broadcast, or port 0) so untrusted handshakes
+    // can never pollute peer routing tables (`REM-B2`).
+    let peer_advertised = peer
+        .advertised_endpoint
+        .filter(|ep| ep.addr.port() != 0 && !crate::remote::dns::is_forbidden_ip(ep.addr.ip()));
     Ok(HandshakeOutcome::Peer(VerifiedPeerHandshake {
         peer_node_id: peer.node_id,
         peer_nonce: peer.instance_nonce,
         peer_attempt_id: peer.attempt_id,
-        peer_advertised: peer.advertised_endpoint,
+        peer_advertised,
         decoder,
     }))
 }
@@ -167,6 +205,7 @@ pub(crate) async fn perform_client_handshake(
     sys: &ActorSystem,
     timeout: Duration,
 ) -> Result<HandshakeOutcome, ActorError> {
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
     let client_frame = WireFrame::ClientHandshake(HandshakeFrame {
         wire_version: WIRE_PROTOCOL_VERSION,
         application_id: local.application_id,
@@ -175,15 +214,18 @@ pub(crate) async fn perform_client_handshake(
         attempt_id: local.attempt_id,
         advertised_endpoint: local.advertised_endpoint,
     });
-    write_handshake_frame(stream, &client_frame, sys, timeout).await?;
+    let write_budget = remaining_handshake_budget(deadline, timeout, "write")?;
+    write_handshake_frame(stream, &client_frame, sys, write_budget).await?;
 
-    let mut decoder = FrameDecoder::new(MAX_HANDSHAKE_FRAME_SIZE);
+    let handshake_limit = MAX_HANDSHAKE_FRAME_SIZE.min(sys.config().max_frame_size);
+    let mut decoder = FrameDecoder::new(handshake_limit);
+    let read_budget = remaining_handshake_budget(deadline, timeout, "read")?;
     let peer = read_handshake_frame(
         stream,
         &mut decoder,
         FrameKind::ServerHandshake,
         sys,
-        timeout,
+        read_budget,
     )
     .await?;
 
@@ -198,18 +240,22 @@ pub(crate) async fn perform_server_handshake(
     sys: &ActorSystem,
     timeout: Duration,
 ) -> Result<HandshakeOutcome, ActorError> {
-    let mut decoder = FrameDecoder::new(MAX_HANDSHAKE_FRAME_SIZE);
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    let handshake_limit = MAX_HANDSHAKE_FRAME_SIZE.min(sys.config().max_frame_size);
+    let mut decoder = FrameDecoder::new(handshake_limit);
+    let read_budget = remaining_handshake_budget(deadline, timeout, "read")?;
     let peer = read_handshake_frame(
         stream,
         &mut decoder,
         FrameKind::ClientHandshake,
         sys,
-        timeout,
+        read_budget,
     )
     .await?;
 
     // Always reply with ServerHandshake so the client receives structured identity
-    // (enabling clean ApplicationIdMismatch / NodeIdCollision / SelfConnect diagnosis).
+    // (enabling clean ApplicationIdMismatch / NodeIdCollision / SelfConnect diagnosis),
+    // bounded by the single shared handshake deadline (`REM-B13`).
     let server_frame = WireFrame::ServerHandshake(HandshakeFrame {
         wire_version: WIRE_PROTOCOL_VERSION,
         application_id: local.application_id,
@@ -218,7 +264,10 @@ pub(crate) async fn perform_server_handshake(
         attempt_id: local.attempt_id,
         advertised_endpoint: local.advertised_endpoint,
     });
-    let write_res = write_handshake_frame(stream, &server_frame, sys, timeout).await;
+    let write_res = match remaining_handshake_budget(deadline, timeout, "write") {
+        Ok(write_budget) => write_handshake_frame(stream, &server_frame, sys, write_budget).await,
+        Err(err) => Err(err),
+    };
 
     let upgraded = upgrade_decoder_limit(decoder, sys.config().max_frame_size);
     let outcome = validate_peer_handshake(&local, peer, upgraded)?;
@@ -232,4 +281,165 @@ pub(crate) async fn perform_server_handshake(
 fn upgrade_decoder_limit(mut decoder: FrameDecoder, max_frame_size: usize) -> FrameDecoder {
     decoder.set_max_frame_size(max_frame_size);
     decoder
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Instant;
+
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::config::ActorSystemConfig;
+    use crate::remote::frame::FrameHeader;
+    use crate::remote::transport::{bind_tcp_listener, configure_tcp_stream, connect_tcp};
+
+    fn local_identity() -> LocalHandshakeIdentity {
+        LocalHandshakeIdentity {
+            application_id: ApplicationId::new(0x1234),
+            node_id: NodeId::new(100),
+            instance_nonce: InstanceNonce::new(1001),
+            attempt_id: 1,
+            advertised_endpoint: None,
+        }
+    }
+
+    #[test]
+    fn rem_b2_validate_peer_handshake_rejects_zero_identity_and_sanitizes_advertised() {
+        let local = local_identity();
+
+        // 1. NodeId::INVALID rejected as ProtocolMismatch.
+        let bad_node = HandshakeFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            application_id: local.application_id,
+            node_id: NodeId::INVALID,
+            instance_nonce: InstanceNonce::new(2002),
+            attempt_id: 2,
+            advertised_endpoint: None,
+        };
+        assert_eq!(
+            validate_peer_handshake(&local, bad_node, FrameDecoder::new(4096))
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+
+        // 2. InstanceNonce(0) rejected as ProtocolMismatch.
+        let bad_nonce = HandshakeFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            application_id: local.application_id,
+            node_id: NodeId::new(200),
+            instance_nonce: InstanceNonce::new(0),
+            attempt_id: 2,
+            advertised_endpoint: None,
+        };
+        assert_eq!(
+            validate_peer_handshake(&local, bad_nonce, FrameDecoder::new(4096))
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+
+        // 3. Unroutable / port-0 / IPv4-mapped unspecified advertised endpoints are stripped.
+        for bad_addr in [
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "[::ffff:0.0.0.0]:9000",
+            "224.0.0.1:9000",
+            "255.255.255.255:9000",
+            "127.0.0.1:0",
+        ] {
+            let peer = HandshakeFrame {
+                wire_version: WIRE_PROTOCOL_VERSION,
+                application_id: local.application_id,
+                node_id: NodeId::new(200),
+                instance_nonce: InstanceNonce::new(2002),
+                attempt_id: 2,
+                advertised_endpoint: Some(AdvertisedEndpoint::tcp(bad_addr.parse().unwrap())),
+            };
+            match validate_peer_handshake(&local, peer, FrameDecoder::new(4096)).unwrap() {
+                HandshakeOutcome::Peer(verified) => {
+                    assert!(
+                        verified.peer_advertised.is_none(),
+                        "expected `{bad_addr}` to be stripped from peer_advertised"
+                    );
+                }
+                HandshakeOutcome::SelfConnect => panic!("unexpected SelfConnect"),
+            }
+        }
+
+        // 4. Valid routable advertised endpoint is preserved.
+        let valid_ep = AdvertisedEndpoint::tcp("127.0.0.1:9000".parse().unwrap());
+        let good_peer = HandshakeFrame {
+            wire_version: WIRE_PROTOCOL_VERSION,
+            application_id: local.application_id,
+            node_id: NodeId::new(200),
+            instance_nonce: InstanceNonce::new(2002),
+            attempt_id: 2,
+            advertised_endpoint: Some(valid_ep),
+        };
+        match validate_peer_handshake(&local, good_peer, FrameDecoder::new(4096)).unwrap() {
+            HandshakeOutcome::Peer(verified) => {
+                assert_eq!(verified.peer_advertised, Some(valid_ep));
+            }
+            HandshakeOutcome::SelfConnect => panic!("unexpected SelfConnect"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rem_b13_handshake_enforces_shared_deadline_and_tighter_max_frame_size() {
+        let sys = ActorSystem::new(ActorSystemConfig {
+            max_frame_size: 4096,
+            ..Default::default()
+        })
+        .unwrap();
+        let local = local_identity();
+
+        // 1. Server handshake enforces `max_frame_size < 64 KiB` immediately on header.
+        let listener =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_sys = sys.clone();
+        let srv_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            configure_tcp_stream(&tcp).unwrap();
+            let mut stream = TransportStream::Plain(tcp);
+            perform_server_handshake(&mut stream, local, &srv_sys, Duration::from_secs(2)).await
+        });
+        let mut cli = connect_tcp(addr, Duration::from_secs(2)).await.unwrap();
+        let oversized_hdr = FrameHeader::new(FrameKind::ClientHandshake, 0, 5000);
+        cli.write_all(&oversized_hdr.to_bytes()).await.unwrap();
+        let err = srv_task.await.unwrap().err().unwrap();
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+        drop(cli);
+
+        // 2. Client handshake shares a single deadline across write + read.
+        let listener2 =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let hold_task = tokio::spawn(async move {
+            let (_sock, _) = listener2.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        });
+        let cli_tcp = connect_tcp(addr2, Duration::from_secs(2)).await.unwrap();
+        let mut cli_stream = TransportStream::Plain(cli_tcp);
+        let t0 = Instant::now();
+        let timeout_err =
+            perform_client_handshake(&mut cli_stream, local, &sys, Duration::from_millis(120))
+                .await
+                .err()
+                .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(timeout_err.code, ErrorCode::ConnectionTimeout);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "handshake exceeded single shared deadline: {elapsed:?}"
+        );
+        hold_task.abort();
+
+        sys.shutdown().await.unwrap();
+    }
 }

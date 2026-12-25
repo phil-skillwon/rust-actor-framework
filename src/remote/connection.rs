@@ -184,8 +184,8 @@ pub(crate) struct ConnectionHandle {
     max_control_bytes: usize,
     queued_frames: CachePadded<AtomicUsize>,
     queued_bytes: CachePadded<AtomicUsize>,
-    control_queued_frames: AtomicUsize,
-    control_queued_bytes: AtomicUsize,
+    control_queued_frames: CachePadded<AtomicUsize>,
+    control_queued_bytes: CachePadded<AtomicUsize>,
     control_queue: ConcurrentQueue<OutboundFrame>,
     /// Control frames awaiting explicit `write_all` + `flush` confirmation
     /// (used by `SpawnServ` A+ `ResponsePending` 10s write timeout).
@@ -196,7 +196,11 @@ pub(crate) struct ConnectionHandle {
     /// Lazily initialized on first `Priority::Normal` business frame (`S3P-12`) so
     /// idle / inbound-only connections stay under ~4 KiB RSS.
     normal_queue: OnceLock<OutboundBusinessQueue>,
-    writer_wake: Notify,
+    /// Dekker sleep flag paired with `has_outbound() || is_closed() || is_retired_and_quiescent()`
+    /// so concurrent producers skip `writer_wake.notify_one()` RMW contention
+    /// while `run_writer_loop` is actively draining (`REM-P2`).
+    writer_sleeping: CachePadded<AtomicBool>,
+    writer_wake: CachePadded<Notify>,
     write_space: SpaceWaiterSlot,
     /// Bit-packed `(CONN_CLOSED_BIT | CONN_RETIRED_BIT | active_enqueuers)`:
     /// producers atomically enter via `AcqRel` CAS (rejected once retired or
@@ -259,13 +263,14 @@ impl ConnectionHandle {
                 .max(16 * 1024 * 1024),
             queued_frames: CachePadded::new(AtomicUsize::new(0)),
             queued_bytes: CachePadded::new(AtomicUsize::new(0)),
-            control_queued_frames: AtomicUsize::new(0),
-            control_queued_bytes: AtomicUsize::new(0),
+            control_queued_frames: CachePadded::new(AtomicUsize::new(0)),
+            control_queued_bytes: CachePadded::new(AtomicUsize::new(0)),
             control_queue: ConcurrentQueue::unbounded(),
             confirmed_control_queue: ConcurrentQueue::unbounded(),
             high_queue: OnceLock::new(),
             normal_queue: OnceLock::new(),
-            writer_wake: Notify::new(),
+            writer_sleeping: CachePadded::new(AtomicBool::new(false)),
+            writer_wake: CachePadded::new(Notify::new()),
             write_space: SpaceWaiterSlot::new(),
             lifecycle_and_enq: CachePadded::new(AtomicUsize::new(0)),
             close_wake: Notify::new(),
@@ -374,9 +379,15 @@ impl ConnectionHandle {
 
     /// Revoke delivery for this specific transport attempt, never a new
     /// connection that happens to have the same peer and instance nonce.
+    ///
+    /// Also wakes any reader awaiting `OrderedOffloadRouter::drain_all()` so
+    /// cancelled connections never stall until the full 5s drain grace expires
+    /// (`REM-B15`).
     pub(crate) fn cancel_offloads(&self) {
         if let Some(shared) = &self.offload {
             shared.cancelled.store(true, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            shared.drain_notify.notify_waiters();
         }
     }
 
@@ -472,15 +483,37 @@ impl ConnectionHandle {
         self.queued_bytes.load(Ordering::Acquire)
     }
 
-    /// Reserves space in the hard-capped control/response lane (`V02-H12`) so a
-    /// stalled or malicious peer cannot cause unbounded memory growth (OOM DoS).
-    fn try_reserve_control_budget(&self, len: usize) -> bool {
-        if len > self.max_control_bytes {
+    /// Wakes `run_writer_loop` only when it has published `writer_sleeping = true`,
+    /// avoiding `Notify` RMW cache-line bouncing across concurrent producers
+    /// while the writer is actively draining (`REM-P2`).
+    #[inline]
+    fn wake_writer_if_sleeping(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.writer_sleeping.load(Ordering::Acquire)
+            && self
+                .writer_sleeping
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.writer_wake.notify_one();
+        }
+    }
+
+    /// Atomically reserves space in the control/response lane bounded by
+    /// `(cap_frames, cap_bytes)` so neither local traffic (`V02-H12`) nor
+    /// relayed traffic (`REM-B15`) can oversubscribe its budget under concurrency.
+    fn try_reserve_control_budget_capped(
+        &self,
+        len: usize,
+        cap_frames: usize,
+        cap_bytes: usize,
+    ) -> bool {
+        if len > cap_bytes {
             return false;
         }
         let mut cur_frames = self.control_queued_frames.load(Ordering::Relaxed);
         loop {
-            if cur_frames >= self.max_control_frames {
+            if cur_frames >= cap_frames {
                 return false;
             }
             match self.control_queued_frames.compare_exchange_weak(
@@ -495,7 +528,7 @@ impl ConnectionHandle {
         }
         let mut cur_bytes = self.control_queued_bytes.load(Ordering::Relaxed);
         loop {
-            if cur_bytes.saturating_add(len) > self.max_control_bytes {
+            if cur_bytes.saturating_add(len) > cap_bytes {
                 self.control_queued_frames.fetch_sub(1, Ordering::Release);
                 return false;
             }
@@ -509,6 +542,13 @@ impl ConnectionHandle {
                 Err(actual) => cur_bytes = actual,
             }
         }
+    }
+
+    /// Reserves space in the hard-capped control/response lane (`V02-H12`) so a
+    /// stalled or malicious peer cannot cause unbounded memory growth (OOM DoS).
+    #[inline]
+    fn try_reserve_control_budget(&self, len: usize) -> bool {
+        self.try_reserve_control_budget_capped(len, self.max_control_frames, self.max_control_bytes)
     }
 
     #[inline]
@@ -555,7 +595,7 @@ impl ConnectionHandle {
             return Err((SendError::ProxyUnreachable, err.into_inner()));
         }
         crate::telemetry::record_remote_frame("tx", "control", len);
-        self.writer_wake.notify_one();
+        self.wake_writer_if_sleeping();
         Ok(())
     }
 
@@ -568,7 +608,8 @@ impl ConnectionHandle {
     }
 
     /// Enqueues a relayed control/response [`OutboundFrame`] onto the control
-    /// lane WITHOUT closing this egress connection if saturated.
+    /// lane WITHOUT closing this egress connection if saturated, enforcing the
+    /// 50% relay soft cap atomically inside the CAS reservation (`REM-B15`).
     pub(crate) fn try_send_relayed_control_outbound(
         &self,
         frame: OutboundFrame,
@@ -579,12 +620,7 @@ impl ConnectionHandle {
         let len = frame.len();
         let soft_max_frames = (self.max_control_frames / 2).max(1);
         let soft_max_bytes = (self.max_control_bytes / 2).max(1);
-        let cur_frames = self.control_queued_frames.load(Ordering::Acquire);
-        let cur_bytes = self.control_queued_bytes.load(Ordering::Acquire);
-        if cur_frames >= soft_max_frames || cur_bytes.saturating_add(len) > soft_max_bytes {
-            return Err(SendError::WriteQueueFull);
-        }
-        if !self.try_reserve_control_budget(len) {
+        if !self.try_reserve_control_budget_capped(len, soft_max_frames, soft_max_bytes) {
             return Err(SendError::WriteQueueFull);
         }
         if let Err(err) = self.control_queue.push(frame) {
@@ -593,7 +629,7 @@ impl ConnectionHandle {
             return Err(SendError::ProxyUnreachable);
         }
         crate::telemetry::record_remote_frame("tx", "control", len);
-        self.writer_wake.notify_one();
+        self.wake_writer_if_sleeping();
         Ok(())
     }
 
@@ -684,7 +720,7 @@ impl ConnectionHandle {
                 ));
             }
             crate::telemetry::record_remote_frame("tx", "control", len);
-            self.writer_wake.notify_one();
+            self.wake_writer_if_sleeping();
         }
 
         let deadline = tokio::time::Instant::now().checked_add(timeout);
@@ -738,24 +774,38 @@ impl ConnectionHandle {
         // Await its real I/O confirmation strictly within the remaining total
         // deadline (checking `try_recv()` even if expired so an already-flushed
         // `ResponseOk` still wins without ever doubling `timeout`).
+        //
+        // If confirmation does not arrive in time, close the transport before
+        // returning `Err(abort_err)` so `run_writer_loop` immediately aborts the
+        // stalled write and can never flush a phantom `ResponseOk` onto a live
+        // socket after `SpawnServ` kills the actor (`REM-B4`).
         match deadline {
             Some(d) => {
                 let remaining = d.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     match rx.try_recv() {
                         Ok(Ok(())) => Ok(()),
-                        _ => Err(abort_err),
+                        _ => {
+                            self.close();
+                            Err(abort_err)
+                        }
                     }
                 } else {
                     match tokio::time::timeout(remaining, &mut rx).await {
                         Ok(Ok(Ok(()))) => Ok(()),
-                        _ => Err(abort_err),
+                        _ => {
+                            self.close();
+                            Err(abort_err)
+                        }
                     }
                 }
             }
             None => match (&mut rx).await {
                 Ok(Ok(())) => Ok(()),
-                _ => Err(abort_err),
+                _ => {
+                    self.close();
+                    Err(abort_err)
+                }
             },
         }
     }
@@ -892,7 +942,7 @@ impl ConnectionHandle {
             Priority::Normal => "normal",
         };
         crate::telemetry::record_remote_frame("tx", lane, len);
-        self.writer_wake.notify_one();
+        self.wake_writer_if_sleeping();
         Ok(())
     }
 
@@ -1066,6 +1116,10 @@ impl Drop for EnqueueGuard<'_> {
 
 const WRITER_FLUSH_BATCH: usize = 64;
 const WRITER_COALESCE_MAX_BYTES: usize = 64 * 1024;
+/// Maximum per-slice byte length eligible for Plain TCP batch coalescing into
+/// `coalesce_buf`; larger slices (e.g. `>= 4 KiB` zero-copy segmented/routed
+/// payloads) always stay on zero-copy `writev` (`REM-P2`).
+const PLAIN_COALESCE_SLICE_MAX: usize = 4 * 1024;
 
 fn fail_all_confirmations(
     handle: &ConnectionHandle,
@@ -1090,7 +1144,8 @@ enum WriteStallError {
 /// For normal slices (`<= 64 KiB`), executes a single `write_all` bounded by
 /// `stall_timeout`. For large frames (16–64 MiB), loops on `write()` refreshing
 /// the stall timer on every non-zero byte written so slow links transferring a
-/// valid large frame do not spuriously hit a single-shot whole-frame timeout.
+/// valid large frame do not spuriously hit a single-shot whole-frame timeout,
+/// and retries `ErrorKind::Interrupted` (`EINTR`).
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 async fn write_all_with_stall_timeout(
     write_half: &mut TransportWriteHalf,
@@ -1105,10 +1160,14 @@ async fn write_all_with_stall_timeout(
     }
     while !data.is_empty() {
         let chunk_len = data.len().min(WRITER_COALESCE_MAX_BYTES);
-        let n = tokio::time::timeout(stall_timeout, write_half.write(&data[..chunk_len]))
+        let n = match tokio::time::timeout(stall_timeout, write_half.write(&data[..chunk_len]))
             .await
             .map_err(|_| WriteStallError::TimedOut)?
-            .map_err(WriteStallError::Io)?;
+        {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WriteStallError::Io(e)),
+        };
         if n == 0 {
             return Err(WriteStallError::Io(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -1120,12 +1179,46 @@ async fn write_all_with_stall_timeout(
     Ok(())
 }
 
+/// Fast non-blocking Plain TCP slice write: calls `try_write` directly without
+/// registering a Tokio timer wheel entry unless the socket actually returns
+/// `WouldBlock`, refreshing `stall_timeout` on every progress chunk (`REM-P2`).
+async fn write_plain_slice_with_stall_timeout(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    mut data: &[u8],
+    stall_timeout: Duration,
+) -> Result<(), WriteStallError> {
+    while !data.is_empty() {
+        match write_half.try_write(data) {
+            Ok(0) => {
+                return Err(WriteStallError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                )));
+            }
+            Ok(n) => {
+                data = &data[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::timeout(stall_timeout, write_half.writable())
+                    .await
+                    .map_err(|_| WriteStallError::TimedOut)?
+                    .map_err(WriteStallError::Io)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WriteStallError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 async fn write_vectored_plain_with_stall_timeout(
     write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     slices_src: &[&[u8]],
     stall_timeout: Duration,
 ) -> Result<(), WriteStallError> {
-    const MAX_IOV: usize = WRITER_FLUSH_BATCH * 2;
+    // Keep each `writev(2)` call within Linux's `UIO_FASTIOV = 8` fast stack
+    // limit (128 B on stack instead of 2 KiB, avoiding kernel `kmalloc` — `REM-P2`).
+    const MAX_IOV: usize = 8;
     let mut idx = 0usize;
     let mut off = 0usize;
     while idx < slices_src.len() {
@@ -1145,11 +1238,15 @@ async fn write_vectored_plain_with_stall_timeout(
         {
             *slot = IoSlice::new(s);
         }
-        let n = match tokio::time::timeout(stall_timeout, write_half.write_vectored(&iov[..count]))
-            .await
-            .map_err(|_| WriteStallError::TimedOut)?
-        {
+        let n = match write_half.try_write_vectored(&iov[..count]) {
             Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::timeout(stall_timeout, write_half.writable())
+                    .await
+                    .map_err(|_| WriteStallError::TimedOut)?
+                    .map_err(WriteStallError::Io)?;
+                continue;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(WriteStallError::Io(e)),
         };
@@ -1178,56 +1275,92 @@ async fn write_vectored_plain_with_stall_timeout(
 async fn write_coalesced_frames(
     write_half: &mut TransportWriteHalf,
     batch_frames: &[OutboundFrame],
-    _batch_bytes: usize,
-    #[cfg_attr(not(feature = "tls"), allow(unused_variables, clippy::ptr_arg))]
+    batch_bytes: usize,
     coalesce_buf: &mut Vec<u8>,
     stall_timeout: Duration,
 ) -> Result<(), WriteStallError> {
     match *write_half {
         TransportWriteHalf::Plain(ref mut tcp_w) => {
-            // Zero-copy vectored write on Plain TCP (`S3P-10`): writes both
-            // `Contiguous` and `Segmented { header, payload }` slices directly via
-            // `writev` without touching `coalesce_buf` or copying shared broadcast payloads!
+            // Fast path 1 (`REM-P2`): single contiguous frame -> direct `try_write`
+            // with zero `IoSlice` setup, zero coalescing copy, and zero timer registration.
             if let [OutboundFrame::Contiguous(single)] = batch_frames {
-                let slice = [single.as_ref()];
-                write_vectored_plain_with_stall_timeout(tcp_w, &slice, stall_timeout).await?;
+                write_plain_slice_with_stall_timeout(tcp_w, single.as_ref(), stall_timeout).await?;
             } else {
-                let mut raw_slices: [&[u8]; WRITER_FLUSH_BATCH * 2] = [&[]; WRITER_FLUSH_BATCH * 2];
-                let mut n_slices = 0usize;
-                for frame in batch_frames {
-                    match frame {
-                        OutboundFrame::Contiguous(b) => {
-                            if !b.is_empty() {
-                                raw_slices[n_slices] = b;
-                                n_slices += 1;
-                            }
-                        }
+                // Fast path 2 (`REM-P2`): when a multi-frame batch consists solely
+                // of small slices (`< 4 KiB`, total `<= 64 KiB`), coalesce into the
+                // reused L1-hot `coalesce_buf` and issue a single `try_write(2)`
+                // syscall instead of multi-descriptor `writev(2)`. Any batch carrying
+                // a `>= 4 KiB` slice (e.g. zero-copy segmented broadcast or routed
+                // bulk payload) stays on zero-copy `try_write_vectored`.
+                let can_coalesce = batch_bytes <= WRITER_COALESCE_MAX_BYTES
+                    && batch_frames.iter().all(|f| match f {
+                        OutboundFrame::Contiguous(b) => b.len() < PLAIN_COALESCE_SLICE_MAX,
                         OutboundFrame::Segmented { header, payload } => {
-                            if !header.is_empty() {
-                                raw_slices[n_slices] = header;
-                                n_slices += 1;
-                            }
-                            if !payload.is_empty() {
-                                raw_slices[n_slices] = payload;
-                                n_slices += 1;
-                            }
+                            header.len() < PLAIN_COALESCE_SLICE_MAX
+                                && payload.len() < PLAIN_COALESCE_SLICE_MAX
                         }
-                        OutboundFrame::Routed { header, payload } => {
-                            raw_slices[n_slices] = header.as_slice();
-                            n_slices += 1;
-                            if !payload.is_empty() {
-                                raw_slices[n_slices] = payload;
-                                n_slices += 1;
+                        OutboundFrame::Routed { payload, .. } => {
+                            payload.len() < PLAIN_COALESCE_SLICE_MAX
+                        }
+                    });
+                if can_coalesce {
+                    coalesce_buf.clear();
+                    coalesce_buf.reserve(batch_bytes);
+                    for frame in batch_frames {
+                        match frame {
+                            OutboundFrame::Contiguous(b) => coalesce_buf.extend_from_slice(b),
+                            OutboundFrame::Segmented { header, payload } => {
+                                coalesce_buf.extend_from_slice(header);
+                                coalesce_buf.extend_from_slice(payload);
+                            }
+                            OutboundFrame::Routed { header, payload } => {
+                                coalesce_buf.extend_from_slice(header);
+                                coalesce_buf.extend_from_slice(payload);
                             }
                         }
                     }
+                    write_plain_slice_with_stall_timeout(tcp_w, coalesce_buf, stall_timeout)
+                        .await?;
+                    coalesce_buf.clear();
+                } else {
+                    let mut raw_slices: [&[u8]; WRITER_FLUSH_BATCH * 2] =
+                        [&[]; WRITER_FLUSH_BATCH * 2];
+                    let mut n_slices = 0usize;
+                    for frame in batch_frames {
+                        match frame {
+                            OutboundFrame::Contiguous(b) => {
+                                if !b.is_empty() {
+                                    raw_slices[n_slices] = b;
+                                    n_slices += 1;
+                                }
+                            }
+                            OutboundFrame::Segmented { header, payload } => {
+                                if !header.is_empty() {
+                                    raw_slices[n_slices] = header;
+                                    n_slices += 1;
+                                }
+                                if !payload.is_empty() {
+                                    raw_slices[n_slices] = payload;
+                                    n_slices += 1;
+                                }
+                            }
+                            OutboundFrame::Routed { header, payload } => {
+                                raw_slices[n_slices] = header.as_slice();
+                                n_slices += 1;
+                                if !payload.is_empty() {
+                                    raw_slices[n_slices] = payload;
+                                    n_slices += 1;
+                                }
+                            }
+                        }
+                    }
+                    write_vectored_plain_with_stall_timeout(
+                        tcp_w,
+                        &raw_slices[..n_slices],
+                        stall_timeout,
+                    )
+                    .await?;
                 }
-                write_vectored_plain_with_stall_timeout(
-                    tcp_w,
-                    &raw_slices[..n_slices],
-                    stall_timeout,
-                )
-                .await?;
             }
             #[cfg(feature = "tls")]
             {
@@ -1452,27 +1585,36 @@ async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: Transpor
         let notified = handle.writer_wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        // Publish `writer_sleeping = true` AFTER enabling `notified` and BEFORE
+        // the `SeqCst` Dekker fence + final queue/lifecycle re-check (`REM-P2`).
+        handle.writer_sleeping.swap(true, Ordering::AcqRel);
         std::sync::atomic::fence(Ordering::SeqCst);
 
         if handle.is_closed() {
+            handle.writer_sleeping.swap(false, Ordering::AcqRel);
             continue;
         }
         if handle.has_outbound() {
             // A concurrent producer in `BoundedMpmcRing` may still be completing
             // its slot write; yield cooperatively rather than busy-spinning.
+            handle.writer_sleeping.swap(false, Ordering::AcqRel);
             tokio::task::yield_now().await;
             continue;
         }
         if handle.is_retired_and_quiescent() {
+            handle.writer_sleeping.swap(false, Ordering::AcqRel);
             continue;
         }
         tokio::select! {
             biased;
             _ = &mut close_notified => {
+                handle.writer_sleeping.swap(false, Ordering::AcqRel);
                 fail_all_confirmations(&handle, &mut pending_confirmations);
                 return;
             }
-            _ = notified => {}
+            _ = notified => {
+                handle.writer_sleeping.swap(false, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -1530,8 +1672,19 @@ impl OrderedOffloadRouter {
                 if f.dest_actor != ActorId::REGISTRY_SERV
                     && f.dest_actor != ActorId::SPAWN_SERV =>
             {
+                // For multicast deliveries from a remote `BroadcastActor` on
+                // `peer_node_id`, key offload FIFO by `broadcaster.actor_id` so
+                // `ProxyDown` / `ActorUnpublished` for the broadcaster drains
+                // in-flight broadcasts causally (`REM-B5`).
+                let eff_src = f
+                    .broadcaster
+                    .filter(|b| {
+                        b.node_id == handle.peer_node_id && !b.actor_id.is_reserved_system()
+                    })
+                    .map(|b| b.actor_id)
+                    .or(f.source_actor);
                 Some((
-                    (handle.peer_node_id, f.source_actor, f.dest_actor),
+                    (handle.peer_node_id, eff_src, f.dest_actor),
                     f.payload.len(),
                 ))
             }
@@ -1553,14 +1706,19 @@ impl OrderedOffloadRouter {
     }
 
     /// Awaits completion of all currently active offload workers on this
-    /// connection (0 overhead fast path when `active_lanes == 0`).
+    /// connection, exiting immediately if `cancel_offloads()` was invoked
+    /// (`REM-B15`, 0 overhead fast path when `active_lanes == 0`).
     async fn drain_all(&mut self) {
-        while self.shared.active_lanes.load(Ordering::Acquire) > 0 {
+        while self.shared.active_lanes.load(Ordering::Acquire) > 0
+            && !self.shared.cancelled.load(Ordering::Acquire)
+        {
             let notified = self.shared.drain_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             std::sync::atomic::fence(Ordering::SeqCst);
-            if self.shared.active_lanes.load(Ordering::Acquire) == 0 {
+            if self.shared.active_lanes.load(Ordering::Acquire) == 0
+                || self.shared.cancelled.load(Ordering::Acquire)
+            {
                 break;
             }
             notified.await;
@@ -2066,20 +2224,32 @@ async fn run_reader_loop(
     tokio::pin!(close_notified);
     close_notified.as_mut().enable();
 
-    let close_reason: ActorError = loop {
+    let (close_reason, close_writes_before_drain, revoke_offloads_immediately): (
+        ActorError,
+        bool,
+        bool,
+    ) = loop {
         if handle.is_closed() {
-            break ActorError::with_message(
-                ErrorCode::RemoteLinkUnreachable,
-                "connection closed locally",
+            break (
+                ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    "connection closed locally",
+                ),
+                false,
+                false,
             );
         }
 
         tokio::select! {
             biased;
             _ = &mut close_notified => {
-                break ActorError::with_message(
-                    ErrorCode::RemoteLinkUnreachable,
-                    "connection closed locally",
+                break (
+                    ActorError::with_message(
+                        ErrorCode::RemoteLinkUnreachable,
+                        "connection closed locally",
+                    ),
+                    false,
+                    false,
                 );
             }
             // Poll heartbeat timer ahead of continuous inbound streams so outbound
@@ -2094,13 +2264,20 @@ async fn run_reader_loop(
                         idle_ms,
                         timeout_ms
                     );
-                    break ActorError::with_message(
-                        ErrorCode::ConnectionTimeout,
-                        format!(
-                            "no valid frame received from {} for {connection_timeout:?}",
-                            handle.peer_node_id
+                    break (
+                        ActorError::with_message(
+                            ErrorCode::ConnectionTimeout,
+                            format!(
+                                "no valid frame received from {} for {connection_timeout:?}",
+                                handle.peer_node_id
+                            ),
                         ),
+                        true,
+                        false,
                     );
+                }
+                if idle_ms > 0 {
+                    decoder.shrink_if_idle();
                 }
                 if !handle.is_writes_disabled() {
                     let seq = next_ping_seq;
@@ -2118,25 +2295,20 @@ async fn run_reader_loop(
 
                         let mut current_raw = Some(first_raw);
                         let mut burst_count = 0usize;
-                        let mut loop_break: Option<ActorError> = None;
+                        let mut loop_break: Option<(ActorError, bool, bool)> = None;
 
                         while let Some(raw) = current_raw.take() {
-                            let rx_lane = if raw.header.kind.is_control_or_response() {
-                                "control"
-                            } else if raw.header.priority() == Priority::High {
-                                "high"
-                            } else {
-                                "normal"
-                            };
+                            let raw_kind = raw.header.kind;
+                            let raw_priority = raw.header.priority();
                             let rx_bytes = raw.body.len() + FRAME_HEADER_LEN;
                             let mut dec_ctx = DecodeCtx::new(&handle.sys);
                             match WireFrame::decode_raw(raw, &mut dec_ctx) {
                                 Ok(WireFrame::Ping { seq }) => {
-                                    crate::telemetry::record_remote_frame("rx", rx_lane, rx_bytes);
+                                    crate::telemetry::record_remote_frame("rx", "control", rx_bytes);
                                     let _ = handle.send_control_frame(&WireFrame::Pong { seq });
                                 }
                                 Ok(WireFrame::Pong { seq }) => {
-                                    crate::telemetry::record_remote_frame("rx", rx_lane, rx_bytes);
+                                    crate::telemetry::record_remote_frame("rx", "control", rx_bytes);
                                     #[cfg(test)]
                                     if let Some((sent_at, tx)) = handle
                                         .ping_probes
@@ -2150,6 +2322,26 @@ async fn run_reader_loop(
                                     let _ = seq;
                                 }
                                 Ok(frame) => {
+                                    let rx_lane = match &frame {
+                                        WireFrame::Routed(r) => {
+                                            if r.inner_kind.is_control_or_response() {
+                                                "control"
+                                            } else if r.priority() == Priority::High {
+                                                "high"
+                                            } else {
+                                                "normal"
+                                            }
+                                        }
+                                        _ => {
+                                            if raw_kind.is_control_or_response() {
+                                                "control"
+                                            } else if raw_priority == Priority::High {
+                                                "high"
+                                            } else {
+                                                "normal"
+                                            }
+                                        }
+                                    };
                                     crate::telemetry::record_remote_frame("rx", rx_lane, rx_bytes);
                                     let closed = if let Some((router, limit)) = &mut offloader {
                                         router.dispatch(
@@ -2170,9 +2362,13 @@ async fn run_reader_loop(
                                         false
                                     };
                                     if closed {
-                                        loop_break = Some(ActorError::with_message(
-                                            ErrorCode::RemoteLinkUnreachable,
-                                            "connection closed locally",
+                                        loop_break = Some((
+                                            ActorError::with_message(
+                                                ErrorCode::RemoteLinkUnreachable,
+                                                "connection closed locally",
+                                            ),
+                                            false,
+                                            false,
                                         ));
                                         break;
                                     }
@@ -2182,7 +2378,7 @@ async fn run_reader_loop(
                                         "malformed inbound wire frame from {}: {err}",
                                         handle.peer_node_id
                                     );
-                                    loop_break = Some(err);
+                                    loop_break = Some((err, true, true));
                                     break;
                                 }
                             }
@@ -2195,24 +2391,29 @@ async fn run_reader_loop(
                                 Ok(Some(next_raw)) => current_raw = Some(next_raw),
                                 Ok(None) => break,
                                 Err(err) => {
-                                    loop_break = Some(err);
+                                    loop_break = Some((err, true, true));
                                     break;
                                 }
                             }
                         }
 
-                        if let Some(err) = loop_break {
-                            break err;
+                        if let Some(exit) = loop_break {
+                            break exit;
                         }
                     }
                     Ok(None) => {
-                        break ActorError::with_message(
-                            ErrorCode::RemoteLinkUnreachable,
-                            format!("peer {} closed connection (EOF)", handle.peer_node_id),
+                        break (
+                            ActorError::with_message(
+                                ErrorCode::RemoteLinkUnreachable,
+                                format!("peer {} closed connection (EOF)", handle.peer_node_id),
+                            ),
+                            false,
+                            false,
                         );
                     }
                     Err(err) => {
-                        break err;
+                        let is_proto_err = !matches!(err.code, ErrorCode::RemoteLinkUnreachable);
+                        break (err, true, is_proto_err);
                     }
                 }
             }
@@ -2221,8 +2422,16 @@ async fn run_reader_loop(
 
     // Mark draining BEFORE awaiting `offloader.drain_all()` so fast same-NodeId
     // restarts observe the dying incarnation instead of returning `NodeIdCollision`
-    // (`R2-BUG-02`). Allow normal FIFO completion until the drain deadline.
+    // (`R2-BUG-02`). For fatal read errors, idle timeouts, and protocol violations,
+    // close outbound writes immediately before draining (and immediately revoke
+    // offloads on protocol violations so untrusted peers cannot stall teardown, `REM-B15`).
     handle.mark_reader_draining();
+    if close_writes_before_drain {
+        handle.close();
+    }
+    if revoke_offloads_immediately {
+        handle.cancel_offloads();
+    }
     let drain_grace = handle
         .sys
         .config()
@@ -2377,5 +2586,222 @@ mod offload_tests {
         drop(companion);
         client.shutdown().await.unwrap();
         server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rem_b4_confirmed_control_committed_timeout_closes_connection() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::config::ActorSystemConfig;
+        use crate::remote::transport::{bind_tcp_listener, configure_tcp_stream, connect_tcp};
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            heartbeat_interval: Duration::from_secs(2),
+            connection_timeout: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let listener =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_accept = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = socket2::SockRef::from(&sock).set_recv_buffer_size(16 * 1024);
+            // Intentionally NEVER read from `sock` so TCP send/recv buffers fill
+            // and the confirmed write stalls AFTER `CONFIRMED_COMMITTED`!
+            sock
+        });
+
+        let cli_tcp = connect_tcp(addr, Duration::from_secs(2)).await.unwrap();
+        configure_tcp_stream(&cli_tcp).unwrap();
+        let _ = socket2::SockRef::from(&cli_tcp).set_send_buffer_size(16 * 1024);
+        let _peer_sock = peer_accept.await.unwrap();
+
+        let handle = ConnectionHandle::spawn(
+            sys.clone(),
+            NodeId::new(202),
+            InstanceNonce::new(2020),
+            1,
+            true,
+            TransportStream::Plain(cli_tcp),
+            FrameDecoder::new(sys.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+
+        // Send a 4 MiB confirmed frame while the peer never reads: the writer
+        // pops it immediately (`CONFIRMED_PENDING -> CONFIRMED_COMMITTED`) and
+        // stalls inside `WouldBlock` on the small kernel socket buffers. When
+        // the caller's deadline expires, `REM-B4` MUST close `handle` so the
+        // stalled `ResponseOk` can never finish flushing later onto a live socket.
+        let (_cancel_tx, mut cancel_rx) = watch::channel(None);
+        let big_confirmed = WireFrame::ResponseOk(crate::remote::frame::ResponseOkFrame {
+            source_actor: None,
+            dest_actor: ActorId::new(16),
+            message_id: crate::request::MessageId::from_raw(99),
+            priority: Priority::Normal,
+            payload: Bytes::from(vec![0xABu8; 4 * 1024 * 1024]),
+        });
+        let res = handle
+            .send_control_frame_confirmed_until(
+                &big_confirmed,
+                Duration::from_millis(80),
+                &mut cancel_rx,
+            )
+            .await;
+        assert!(res.is_err(), "stalled confirmed control frame must fail");
+        assert!(
+            handle.is_closed(),
+            "REM-B4: committed confirmed-control timeout must close connection"
+        );
+
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rem_b5_and_rem_b15_offload_broadcaster_key_cancel_wakes_drain_and_atomic_relay_cap() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::config::ActorSystemConfig;
+        use crate::id::{
+            ActorAddr, CodecId, ExportGeneration, ProtocolId, ProtocolVersion, VariantId,
+        };
+        use crate::remote::frame::OneWayFrame;
+        use crate::remote::transport::{bind_tcp_listener, configure_tcp_stream, connect_tcp};
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            large_frame_decode_offload_bytes: Some(64),
+            max_write_queue_frames: 64,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let listener =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let cli_tcp = connect_tcp(addr, Duration::from_secs(2)).await.unwrap();
+        configure_tcp_stream(&cli_tcp).unwrap();
+        let mut peer_sock = accept_task.await.unwrap();
+
+        let peer_node = NodeId::new(303);
+        let handle = ConnectionHandle::spawn(
+            sys.clone(),
+            peer_node,
+            InstanceNonce::new(3030),
+            1,
+            true,
+            TransportStream::Plain(cli_tcp),
+            FrameDecoder::new(sys.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+
+        // 1. `REM-B5`: `OrderedOffloadRouter::offload_meta` keys peer BroadcastActor
+        //    multicast frames by `broadcaster.actor_id` instead of `source_actor`.
+        let bc_actor = ActorId::new(901);
+        let orig_sender = ActorId::new(902);
+        let dst_actor = ActorId::new(903);
+        let mc_peer_frame = WireFrame::OneWay(OneWayFrame {
+            source_actor: Some(orig_sender),
+            source_node: Some(NodeId::new(404)),
+            dest_actor: dst_actor,
+            export_gen: ExportGeneration::INITIAL,
+            protocol_id: ProtocolId::new(1),
+            protocol_version: ProtocolVersion::V1,
+            codec_id: CodecId::RAF_BINARY,
+            variant_id: VariantId::new(1),
+            priority: Priority::Normal,
+            broadcaster: Some(ActorAddr::new(peer_node, bc_actor)),
+            payload: Bytes::from(vec![0u8; 128]),
+        });
+        assert_eq!(
+            OrderedOffloadRouter::offload_meta(&handle, &mc_peer_frame),
+            Some(((peer_node, Some(bc_actor), dst_actor), 128))
+        );
+        // Foreign broadcaster falls back to `source_actor`.
+        let mc_foreign_frame = WireFrame::OneWay(OneWayFrame {
+            source_actor: Some(orig_sender),
+            source_node: Some(NodeId::new(404)),
+            dest_actor: dst_actor,
+            export_gen: ExportGeneration::INITIAL,
+            protocol_id: ProtocolId::new(1),
+            protocol_version: ProtocolVersion::V1,
+            codec_id: CodecId::RAF_BINARY,
+            variant_id: VariantId::new(1),
+            priority: Priority::Normal,
+            broadcaster: Some(ActorAddr::new(NodeId::new(404), bc_actor)),
+            payload: Bytes::from(vec![0u8; 128]),
+        });
+        assert_eq!(
+            OrderedOffloadRouter::offload_meta(&handle, &mc_foreign_frame),
+            Some(((peer_node, Some(orig_sender), dst_actor), 128))
+        );
+
+        // 2. `REM-B15` (part 1): `cancel_offloads()` immediately wakes `drain_all()`
+        //    even when `active_lanes > 0` is stuck inside a blocking decoder!
+        let shared = Arc::clone(handle.offload.as_ref().unwrap());
+        shared.active_lanes.store(1, Ordering::Release);
+        let mut router = OrderedOffloadRouter {
+            lanes: HashMap::new(),
+            shared: Arc::clone(&shared),
+        };
+        let cancel_handle = Arc::clone(&handle);
+        let cancel_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel_handle.cancel_offloads();
+        });
+        tokio::time::timeout(Duration::from_millis(500), router.drain_all())
+            .await
+            .expect("REM-B15: cancel_offloads() must wake drain_all() immediately");
+        cancel_task.await.unwrap();
+        shared.active_lanes.store(0, Ordering::Release);
+        drop(router);
+
+        // 3. `REM-B15` (part 2): `try_reserve_control_budget_capped` enforces the
+        //    50% relay cap atomically under concurrent contention.
+        let cap_frames = (handle.max_control_frames / 2).max(1);
+        let cap_bytes = (handle.max_control_bytes / 2).max(1);
+        // Set queued frames to `cap_frames - 4` and race 16 threads reserving 1 each.
+        handle
+            .control_queued_frames
+            .store(cap_frames - 4, Ordering::Release);
+        let winners = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                let h = Arc::clone(&handle);
+                let w = Arc::clone(&winners);
+                s.spawn(move || {
+                    if h.try_reserve_control_budget_capped(16, cap_frames, cap_bytes) {
+                        w.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            winners.load(Ordering::Acquire),
+            4,
+            "REM-B15: atomic 50% relay cap must allow exact remaining slots only"
+        );
+        handle.control_queued_frames.store(0, Ordering::Release);
+        handle.control_queued_bytes.store(0, Ordering::Release);
+
+        // 4. `REM-B15` (part 3): fatal protocol violation closes outbound writes
+        //    immediately even if an offload lane is currently active!
+        shared.cancelled.store(false, Ordering::Release);
+        shared.active_lanes.store(1, Ordering::Release);
+        // Send invalid magic header from peer to trigger protocol violation in reader.
+        peer_sock.write_all(&[0x00u8; 8]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !handle.is_closed() || !handle.offloads_cancelled() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("REM-B15: protocol violation must immediately close handle and cancel offloads");
+        shared.active_lanes.store(0, Ordering::Release);
+
+        sys.shutdown().await.unwrap();
     }
 }

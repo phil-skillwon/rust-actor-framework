@@ -26,9 +26,46 @@ const MAX_LABEL_LEN: usize = 63;
 /// Stagger delay between interleaved address-family dials (RFC 8305 Happy Eyeballs).
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 
+/// Returns `true` when `ip` (including IPv4-mapped IPv6 addresses such as
+/// `::ffff:0.0.0.0`, `::ffff:224.0.0.1`, or `::ffff:255.255.255.255`) is
+/// unspecified, multicast, or limited broadcast — and therefore forbidden as a
+/// dialable or advertised remote peer target (`REM-B1`).
+#[inline]
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
+    let check_ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    let is_broadcast = matches!(check_ip, IpAddr::V4(v4) if v4.is_broadcast());
+    check_ip.is_unspecified() || check_ip.is_multicast() || is_broadcast
+}
+
+/// Returns `true` when the final DNS label is all-decimal or `0x`/`0X` hex
+/// (WHATWG URL Standard "ends in a number" / RFC 3696 §2). OS resolvers such
+/// as glibc `getaddrinfo` / `inet_aton` interpret non-canonical numeric
+/// shorthand strings (e.g. `"0"`, `"0.0"`, `"0x0"`, `"224.1"`, `"0xffffffff"`,
+/// `"0377.0377.0377.0377"`) as IPv4 literals even though `IpAddr::from_str`
+/// rejects them (`REM-B1`).
+#[inline]
+fn ends_in_a_number(trimmed: &str) -> bool {
+    let last = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let b = last.as_bytes();
+    b.len() >= 2
+        && b[0] == b'0'
+        && (b[1] == b'x' || b[1] == b'X')
+        && b[2..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Validates an RFC 1123 DNS hostname (length `1..=253`, ASCII `[A-Za-z0-9.-]`,
 /// labels `1..=63` bytes neither starting nor ending with `-`, no empty labels,
-/// no control/whitespace/URI/port characters).
+/// no control/whitespace/URI/port characters, and no non-canonical `inet_aton`
+/// numeric IPv4 shorthand).
 pub(crate) fn validate_hostname_with_code(host: &str, code: ErrorCode) -> Result<(), ActorError> {
     if host.is_empty() || host.len() > MAX_HOSTNAME_LEN {
         return Err(ActorError::with_message(
@@ -88,6 +125,15 @@ pub(crate) fn validate_hostname_with_code(host: &str, code: ErrorCode) -> Result
         }
     }
 
+    if trimmed.parse::<IpAddr>().is_err() && ends_in_a_number(trimmed) {
+        return Err(ActorError::with_message(
+            code,
+            format!(
+                "invalid hostname `{host}`: non-canonical numeric/shorthand IPv4 hostname is forbidden"
+            ),
+        ));
+    }
+
     Ok(())
 }
 
@@ -100,26 +146,22 @@ pub(crate) fn validate_hostname(host: &str) -> Result<(), ActorError> {
 /// Validates an untrusted wire hostname, returning `ErrorCode::SerializationFailed` on error.
 ///
 /// Rejects unroutable IPv4/IPv6 literal strings (`0.0.0.0`, multicast, broadcast)
-/// so a malicious peer cannot bypass `WireActorRef` socket IP validation via
-/// `FLAG_HOST_ADDR` (`R2-BUG-08`).
+/// and non-canonical `inet_aton` numeric shorthands (`"0"`, `"0.0"`, `"0x0"`,
+/// `"224.1"`, `"0xffffffff"`) so a malicious peer cannot bypass `WireActorRef`
+/// socket IP validation via `FLAG_HOST_ADDR` (`R2-BUG-08` / `REM-B1`).
 #[inline]
 pub(crate) fn validate_wire_hostname(host: &str) -> Result<(), ActorError> {
     validate_hostname_with_code(host, ErrorCode::SerializationFailed)?;
     let trimmed = host.strip_suffix('.').unwrap_or(host);
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        let check_ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 => v4,
-        };
-        let is_broadcast = matches!(check_ip, IpAddr::V4(v4) if v4.is_broadcast());
-        if check_ip.is_unspecified() || check_ip.is_multicast() || is_broadcast {
-            return Err(ActorError::with_message(
-                ErrorCode::SerializationFailed,
-                format!(
-                    "invalid wire hostname `{host}`: unspecified, multicast, and broadcast IP literals are forbidden"
-                ),
-            ));
-        }
+    if let Ok(ip) = trimmed.parse::<IpAddr>()
+        && is_forbidden_ip(ip)
+    {
+        return Err(ActorError::with_message(
+            ErrorCode::SerializationFailed,
+            format!(
+                "invalid wire hostname `{host}`: unspecified, multicast, and broadcast IP literals are forbidden"
+            ),
+        ));
     }
     Ok(())
 }
@@ -181,9 +223,19 @@ pub(crate) async fn resolve_endpoint(
                     format!("target port for host `{host}` must be >= 1"),
                 ));
             }
-            // Fast path: allow explicit IP literals passed to `tcp_host`/`tls_host`
-            // without incurring a DNS lookup.
-            if let Ok(ip) = host.parse::<IpAddr>() {
+            // Fast path: allow explicit routable IP literals passed to
+            // `tcp_host`/`tls_host` without incurring a DNS lookup, while
+            // rejecting unspecified, multicast, and broadcast addresses (`REM-B1`).
+            let raw_host = host.strip_suffix('.').unwrap_or(host);
+            if let Ok(ip) = raw_host.parse::<IpAddr>() {
+                if is_forbidden_ip(ip) {
+                    return Err(ActorError::with_message(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "target IP literal `{host}` is unspecified, multicast, or broadcast"
+                        ),
+                    ));
+                }
                 return Ok(vec![SocketAddr::new(ip, *port)]);
             }
             validate_hostname(host)?;
@@ -204,11 +256,13 @@ pub(crate) async fn resolve_endpoint(
                         )
                     })?;
 
-            let candidates = interleave_address_families(lookup_res);
+            // Filter unroutable/forbidden IPs returned by untrusted DNS responses (`REM-B1`).
+            let candidates =
+                interleave_address_families(lookup_res.filter(|a| !is_forbidden_ip(a.ip())));
             if candidates.is_empty() {
                 return Err(ActorError::with_message(
                     ErrorCode::NoRouteToReceivingNode,
-                    format!("DNS lookup for {host}:{port} returned zero addresses"),
+                    format!("DNS lookup for {host}:{port} returned zero routable addresses"),
                 ));
             }
             Ok(candidates)
@@ -432,5 +486,96 @@ mod tests {
         assert!(stream.nodelay().unwrap());
         assert_eq!(connected_addr.port(), bound.port());
         let _ = accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rem_b1_rejects_shorthand_ipv4_and_forbidden_ips() {
+        // Non-canonical `inet_aton` numeric shorthands must be rejected by BOTH
+        // config hostname validation and untrusted wire hostname validation.
+        for shorthand in [
+            "0",
+            "0.",
+            "0.0",
+            "0x0",
+            "0X0",
+            "0x7f000001",
+            "0xffffffff",
+            "224.1",
+            "127.1",
+            "0177.0.0.1",
+            "0377.0377.0377.0377",
+            "foo.123",
+            "foo.0x1",
+        ] {
+            assert_eq!(
+                validate_hostname(shorthand).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "validate_hostname must reject shorthand `{shorthand}`"
+            );
+            assert_eq!(
+                validate_wire_hostname(shorthand).unwrap_err().code,
+                ErrorCode::SerializationFailed,
+                "validate_wire_hostname must reject shorthand `{shorthand}`"
+            );
+        }
+
+        // Canonical forbidden IPv4/IPv6 literals (including IPv4-mapped IPv6).
+        for bad_ip in [
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "224.0.0.1",
+            "::ffff:224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected forbidden IP: {bad_ip}");
+            let ep = EndpointAddr::host(bad_ip, 9000);
+            assert_eq!(
+                resolve_endpoint(&ep, Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "resolve_endpoint must reject forbidden IP `{bad_ip}`"
+            );
+        }
+
+        // Trailing-dot forbidden IP literal and shorthand through resolve_endpoint.
+        for bad_host in ["0.0.0.0.", "0", "0.0", "0x0", "224.1", "0xffffffff"] {
+            assert_eq!(
+                resolve_endpoint(&EndpointAddr::host(bad_host, 9000), Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "resolve_endpoint must reject `{bad_host}`"
+            );
+        }
+        assert_eq!(
+            validate_wire_hostname("0.0.0.0.").unwrap_err().code,
+            ErrorCode::SerializationFailed
+        );
+
+        // Port 0 rejected.
+        assert_eq!(
+            resolve_endpoint(&EndpointAddr::host("127.0.0.1", 0), Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Routable canonical IPs remain accepted.
+        for ok_ip in ["127.0.0.1", "::1", "10.1.2.3", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = ok_ip.parse().unwrap();
+            assert!(!is_forbidden_ip(ip), "expected routable IP: {ok_ip}");
+            let addrs = resolve_endpoint(&EndpointAddr::host(ok_ip, 9000), Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(addrs, vec![SocketAddr::new(ip, 9000)]);
+        }
     }
 }

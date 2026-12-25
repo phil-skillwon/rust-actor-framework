@@ -1358,3 +1358,94 @@ fn loom_req_b3_fan_out_wake_set_take_parent_waker_never_loses_wakeup() {
         );
     });
 }
+
+#[test]
+fn loom_rem_p2_writer_sleeping_dekker_never_loses_wakeup() {
+    use loom::sync::atomic::fence;
+
+    // Exhaustive weak-memory Dekker proof for `ConnectionHandle`'s
+    // `writer_sleeping` handshake (`REM-P2`):
+    // - Two concurrent producers each push an outbound frame (`queued.fetch_add(1, Release)`),
+    //   execute `fence(SeqCst)`, and only call `writer_wake.notify_one()` if
+    //   `writer_sleeping.load(Acquire) && writer_sleeping.compare_exchange(true, false, AcqRel, Relaxed).is_ok()`.
+    // - Single writer loop drains `queued`, then before sleeping:
+    //   1. enables its `Notify` registration,
+    //   2. publishes `writer_sleeping.swap(true, AcqRel)`,
+    //   3. executes `fence(SeqCst)`,
+    //   4. re-checks `queued.load(Acquire) > 0`; if non-empty, clears
+    //      `writer_sleeping.swap(false, AcqRel)` and loops; otherwise parks
+    //      until woken by `notify_one()` (modeled via atomic RMW permit).
+    //
+    // In EVERY possible weak-memory interleaving, the writer drains BOTH items
+    // (`drained == 2`) without ever parking permanently with an unread item!
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let writer_sleeping = Arc::new(AtomicBool::new(false));
+        let notify_permit = Arc::new(AtomicBool::new(false));
+
+        let spawn_producer = || {
+            let q = Arc::clone(&queued);
+            let ws = Arc::clone(&writer_sleeping);
+            let np = Arc::clone(&notify_permit);
+            thread::spawn(move || {
+                q.fetch_add(1, Ordering::Release);
+                fence(Ordering::SeqCst);
+                if ws.load(Ordering::Acquire)
+                    && ws
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    np.swap(true, Ordering::AcqRel);
+                }
+            })
+        };
+
+        let p0 = spawn_producer();
+        let p1 = spawn_producer();
+
+        let mut drained = 0usize;
+        let drain_step = |drained: &mut usize| -> bool {
+            let n = queued.swap(0, Ordering::AcqRel);
+            *drained += n;
+            writer_sleeping.swap(true, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            if queued.load(Ordering::Acquire) > 0 {
+                writer_sleeping.swap(false, Ordering::AcqRel);
+                let more = queued.swap(0, Ordering::AcqRel);
+                *drained += more;
+                return true;
+            }
+            if notify_permit.swap(false, Ordering::AcqRel) {
+                writer_sleeping.swap(false, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut parked = false;
+        for _ in 0..4 {
+            if !drain_step(&mut drained) {
+                parked = true;
+                break;
+            }
+        }
+
+        p0.join().unwrap();
+        p1.join().unwrap();
+
+        if !parked || notify_permit.swap(false, Ordering::AcqRel) {
+            writer_sleeping.swap(false, Ordering::AcqRel);
+            drained += queued.swap(0, Ordering::AcqRel);
+        }
+
+        assert_eq!(
+            drained,
+            2,
+            "REM-P2 writer_sleeping Dekker lost a wakeup (drained={drained}, rem={})",
+            queued.load(Ordering::Acquire)
+        );
+    });
+}

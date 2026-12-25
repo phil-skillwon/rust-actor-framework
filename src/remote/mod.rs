@@ -24,6 +24,15 @@ pub(crate) mod transport;
 pub use spawn_serv::{BlockingFactoryActor, RemoteSpawnable};
 
 /// Transport security mode of a listening or advertised endpoint.
+///
+/// # Examples
+///
+/// ```
+/// use raf::remote::TransportKind;
+///
+/// assert_eq!(TransportKind::Tcp.to_string(), "tcp");
+/// assert_eq!(TransportKind::Tls.to_string(), "tls");
+/// ```
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
 )]
@@ -46,6 +55,24 @@ impl fmt::Display for TransportKind {
 /// Network address target supporting either a direct [`SocketAddr`] (zero DNS
 /// overhead) or an asynchronously resolved DNS hostname + port (e.g. Kubernetes
 /// Headless Service endpoints).
+///
+/// # Examples
+///
+/// ```
+/// use std::net::SocketAddr;
+/// use raf::remote::EndpointAddr;
+///
+/// let sock: SocketAddr = "127.0.0.1:9000".parse()?;
+/// let direct = EndpointAddr::from(sock);
+/// assert_eq!(direct.as_socket(), Some(sock));
+/// assert_eq!(direct.port(), 9000);
+/// assert_eq!(direct.host_str(), None);
+///
+/// let dns = EndpointAddr::host("worker-0.raf.internal", 9443);
+/// assert_eq!(dns.host_str(), Some("worker-0.raf.internal"));
+/// assert_eq!(dns.to_string(), "worker-0.raf.internal:9443");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum EndpointAddr {
     /// Direct IPv4 or IPv6 socket address (bypasses DNS lookup).
@@ -153,6 +180,23 @@ impl From<(Arc<str>, u16)> for EndpointAddr {
 /// for 100% v0.1.x compatibility; optional DNS hostname metadata travels via
 /// [`EndpointAddr`], [`ListenConfig::with_advertised_host`], and
 /// `WireActorRef`'s backward-compatible `FLAG_HOST_ADDR` extension.
+///
+/// # Examples
+///
+/// ```
+/// use std::net::SocketAddr;
+/// use raf::remote::{AdvertisedEndpoint, TransportKind};
+///
+/// let addr: SocketAddr = "127.0.0.1:9001".parse()?;
+/// let tcp = AdvertisedEndpoint::tcp(addr);
+/// assert_eq!(tcp.transport, TransportKind::Tcp);
+/// assert_eq!(tcp.to_string(), "tcp://127.0.0.1:9001");
+///
+/// let tls = AdvertisedEndpoint::tls(addr);
+/// assert_eq!(tls.transport, TransportKind::Tls);
+/// assert_eq!(tls.to_string(), "tls://127.0.0.1:9001");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
 )]
@@ -194,6 +238,21 @@ impl fmt::Display for AdvertisedEndpoint {
 ///
 /// Accepts a full [`ListenConfig`] (auto-opening the listener if not yet open),
 /// an already-opened [`AdvertisedEndpoint`], or a plain TCP [`SocketAddr`].
+///
+/// # Examples
+///
+/// ```
+/// use std::net::SocketAddr;
+/// use raf::remote::{AdvertisedEndpoint, EndpointSpec};
+///
+/// let addr: SocketAddr = "127.0.0.1:9100".parse()?;
+/// assert!(matches!(EndpointSpec::from(addr), EndpointSpec::Listen(_)));
+/// assert!(matches!(
+///     EndpointSpec::from(AdvertisedEndpoint::tcp(addr)),
+///     EndpointSpec::Existing(_)
+/// ));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub enum EndpointSpec {
     /// Full listener configuration (reuses existing open listener if identical,
@@ -231,6 +290,27 @@ impl From<SocketAddr> for EndpointSpec {
 /// Supports connecting/reusing via [`ConnectConfig`], [`AdvertisedEndpoint`], or
 /// plain TCP [`SocketAddr`], as well as reusing an already-connected peer by
 /// [`NodeId`].
+///
+/// # Examples
+///
+/// ```
+/// use std::net::SocketAddr;
+/// use raf::NodeId;
+/// use raf::remote::{EndpointAddr, RemoteTarget, TransportKind};
+///
+/// let sock: SocketAddr = "127.0.0.1:9200".parse()?;
+/// assert!(matches!(RemoteTarget::from(sock), RemoteTarget::Connect(_)));
+/// assert!(matches!(
+///     RemoteTarget::from(("node-a.local", 9200)),
+///     RemoteTarget::Host { port: 9200, transport: TransportKind::Tcp, .. }
+/// ));
+/// assert!(matches!(
+///     RemoteTarget::from(EndpointAddr::host("node-b.local", 9201)),
+///     RemoteTarget::Host { port: 9201, .. }
+/// ));
+/// assert!(matches!(RemoteTarget::from(NodeId::new(42)), RemoteTarget::Node(id) if id == NodeId::new(42)));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub enum RemoteTarget {
     /// Connect or reuse a connection using an explicit [`ConnectConfig`] (Plain or TLS).
@@ -314,5 +394,72 @@ impl From<NodeId> for RemoteTarget {
     #[inline]
     fn from(node_id: NodeId) -> Self {
         Self::Node(node_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_address_and_target_types_display_and_conversions() {
+        assert_eq!(TransportKind::Tcp.to_string(), "tcp");
+        assert_eq!(TransportKind::Tls.to_string(), "tls");
+
+        let sock: SocketAddr = "127.0.0.1:9300".parse().unwrap();
+        let ep_sock = EndpointAddr::from(sock);
+        assert_eq!(ep_sock.port(), 9300);
+        assert_eq!(ep_sock.as_socket(), Some(sock));
+        assert_eq!(ep_sock.host_str(), None);
+        assert_eq!(ep_sock.to_string(), "127.0.0.1:9300");
+
+        let ep_host = EndpointAddr::from(("svc.local".to_owned(), 9301));
+        assert_eq!(ep_host.port(), 9301);
+        assert_eq!(ep_host.as_socket(), None);
+        assert_eq!(ep_host.host_str(), Some("svc.local"));
+        assert_eq!(ep_host.to_string(), "svc.local:9301");
+
+        let ep_v6_host = EndpointAddr::from((Arc::<str>::from("::1"), 9302));
+        assert_eq!(ep_v6_host.to_string(), "[::1]:9302");
+
+        let adv_tcp = AdvertisedEndpoint::tcp(sock);
+        let adv_tls = AdvertisedEndpoint::tls(sock);
+        assert_eq!(adv_tcp.to_string(), "tcp://127.0.0.1:9300");
+        assert_eq!(adv_tls.to_string(), "tls://127.0.0.1:9300");
+
+        assert!(matches!(
+            EndpointSpec::from(ListenConfig::tcp(sock)),
+            EndpointSpec::Listen(_)
+        ));
+        assert!(matches!(
+            EndpointSpec::from(adv_tcp),
+            EndpointSpec::Existing(e) if e == adv_tcp
+        ));
+        assert!(matches!(EndpointSpec::from(sock), EndpointSpec::Listen(_)));
+
+        assert!(matches!(
+            RemoteTarget::from(ConnectConfig::tcp(sock)),
+            RemoteTarget::Connect(_)
+        ));
+        assert!(matches!(
+            RemoteTarget::from(adv_tls),
+            RemoteTarget::Advertised(e) if e == adv_tls
+        ));
+        assert!(matches!(
+            RemoteTarget::from(EndpointAddr::Socket(sock)),
+            RemoteTarget::Connect(_)
+        ));
+        assert!(matches!(
+            RemoteTarget::from(("host.local".to_owned(), 9303)),
+            RemoteTarget::Host {
+                port: 9303,
+                transport: TransportKind::Tcp,
+                ..
+            }
+        ));
+        assert!(matches!(
+            RemoteTarget::from(NodeId::new(7)),
+            RemoteTarget::Node(id) if id == NodeId::new(7)
+        ));
     }
 }

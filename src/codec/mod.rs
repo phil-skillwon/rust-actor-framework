@@ -624,6 +624,16 @@ impl<'a> EncodeCtx<'a> {
         self
     }
 
+    /// Tightens the frame byte budget for this context without ever exceeding
+    /// the system's configured `max_frame_size`. Used by `encode_broadcast_body`
+    /// so fixed `OneWay` wire overhead is enforced before allocating or copying
+    /// payload bytes (`MC-B3`).
+    #[inline]
+    pub(crate) fn with_max_frame_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_frame_bytes = self.max_frame_bytes.min(max_bytes);
+        self
+    }
+
     /// Consumes the precomputed top-level wincode size, if present.
     #[inline]
     pub(crate) fn take_planned_wincode_size(&mut self) -> Option<usize> {

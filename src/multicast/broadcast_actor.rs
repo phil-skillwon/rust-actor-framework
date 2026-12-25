@@ -150,7 +150,13 @@ impl<P: Protocol> Protocol for BroadcastMessage<P> {
                 }
                 ctx.check_additional_budget(dst, 4)?;
                 let hdr = skip_header(dst, 4);
-                let inner_vid = shared.encode_remote_variant(dst, ctx)?;
+                let inner_vid = match shared.encode_remote_variant(dst, ctx) {
+                    Ok(vid) => vid,
+                    Err(err) => {
+                        dst.truncate(hdr.start());
+                        return Err(err);
+                    }
+                };
                 backpatch_header(dst, hdr, &inner_vid.as_u32().to_le_bytes());
                 Ok(VariantId::new(2))
             }
@@ -254,6 +260,73 @@ impl<P: Protocol> OneWayMessage<BroadcastMessage<P>> for BroadcastMessage<P> {
 /// Ready-to-spawn event-based broadcast actor wrapping [`Multicaster<P>`].
 ///
 /// Runs on the zero-Future synchronous 64-message batch fast path (`IS_SYNC = true`).
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::sync::{Arc, Mutex};
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Alert(u32);
+///
+/// #[derive(Debug)]
+/// struct GetCount;
+///
+/// #[derive(Debug, Protocol)]
+/// #[protocol(name = "doc.broadcast_actor.alerts")]
+/// enum AlertProto {
+///     #[broadcast]
+///     Alert(Alert),
+///     #[request(reply = usize)]
+///     GetCount(GetCount),
+/// }
+///
+/// struct AlertSub(Arc<Mutex<Vec<u32>>>);
+/// impl Actor for AlertSub { type Protocol = AlertProto; }
+/// impl AlertProtoHandler for AlertSub {
+///     fn handle_alert(&mut self, _ctx: &mut Context<Self>, msg: &Alert) {
+///         self.0.lock().unwrap().push(msg.0);
+///     }
+///     fn handle_get_count(&mut self, _ctx: &mut Context<Self>, _msg: GetCount) -> usize {
+///         self.0.lock().unwrap().len()
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// }).unwrap();
+/// sys.block_on(async {
+///     let group: GroupRef<AlertProto> =
+///         sys.spawn_ready(BroadcastActor::<AlertProto>::new()).await.unwrap();
+///     let log = Arc::new(Mutex::new(Vec::new()));
+///     let sub = sys.spawn_ready(AlertSub(Arc::clone(&log))).await.unwrap();
+///
+///     let client = sys.async_client();
+///     client.mail(BroadcastMessage::Subscribe(sub.clone())).send(&group).unwrap();
+///     client.mail(BroadcastMessage::publish_msg(Alert(7))).send(&group).unwrap();
+///     client.mail(BroadcastMessage::unsubscribe(&sub)).send(&group).unwrap();
+///
+///     while client
+///         .mail(GetCount)
+///         .request(&sub, Duration::from_secs(5))
+///         .await
+///         .unwrap()
+///         < 1
+///     {
+///         tokio::task::yield_now().await;
+///     }
+///     assert_eq!(*log.lock().unwrap(), vec![7]);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct BroadcastActor<P: Protocol> {
     multicaster: Multicaster<P>,
 }
@@ -323,5 +396,86 @@ impl<P: Protocol> ProtocolDispatch<BroadcastActor<P>> for BroadcastMessage<P> {
     ) -> impl Future<Output = ()> + Send {
         Self::dispatch_sync(actor, ctx, payload, reply_route);
         async {}
+    }
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    use crate::codec::{DecodeCtx, EncodeCtx, RemoteProtocol};
+    use crate::config::ActorSystemConfig;
+    use crate::error::{ActorError, ErrorCode};
+    use crate::id::{CodecId, ProtocolId, ProtocolVersion, VariantId};
+    use crate::protocol::stable_protocol_id;
+    use crate::runtime::ActorSystem;
+
+    #[derive(Debug)]
+    struct FailingInnerProto;
+
+    impl Protocol for FailingInnerProto {
+        const WIRE_NAME: &'static str = "raf.test.mc_b4.failing_inner";
+        const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+        const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+        const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+        type BlockingMessage = Self;
+        fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+            match payload {
+                Payload::Owned(v) => v,
+                Payload::Shared(_) => Self,
+            }
+        }
+        fn is_broadcast_variant(&self) -> bool {
+            true
+        }
+        fn encode_remote_variant(
+            &self,
+            dst: &mut BytesMut,
+            ctx: &mut EncodeCtx<'_>,
+        ) -> Result<VariantId, ActorError> {
+            <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+        }
+    }
+
+    impl RemoteProtocol for FailingInnerProto {
+        fn encode_variant(
+            _msg: &Self,
+            dst: &mut BytesMut,
+            _ctx: &mut EncodeCtx<'_>,
+        ) -> Result<VariantId, ActorError> {
+            dst.extend_from_slice(b"partial");
+            Err(ActorError::new(ErrorCode::SerializationFailed))
+        }
+        fn decode_variant(
+            _vid: VariantId,
+            _src: &mut &[u8],
+            _ctx: &mut DecodeCtx<'_>,
+        ) -> Result<Self, ActorError> {
+            Err(ActorError::new(ErrorCode::SerializationFailed))
+        }
+    }
+
+    #[test]
+    fn mc_b4_publish_encode_error_rolls_back_variant_placeholder() {
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dst = BytesMut::from(&b"PREFIX"[..]);
+        let mut ctx = EncodeCtx::new(&sys);
+        let msg = BroadcastMessage::Publish(Arc::new(FailingInnerProto));
+        let err = <BroadcastMessage<FailingInnerProto> as RemoteProtocol>::encode_variant(
+            &msg, &mut dst, &mut ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SerializationFailed);
+        assert_eq!(
+            dst.as_ref(),
+            b"PREFIX",
+            "MC-B4: failed Publish encode must roll back both 4-byte placeholder and partial inner writes"
+        );
+        sys.shutdown_blocking().unwrap();
     }
 }

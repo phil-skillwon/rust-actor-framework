@@ -1020,6 +1020,30 @@ impl RemoteManager {
         self.get_connection(next_hop).filter(|c| !c.is_closed())
     }
 
+    /// Resolves ONLY the configured indirect next-hop [`ConnectionHandle`]
+    /// (`next_hop != target_node`) for `target_node`, never returning a direct
+    /// connection to `target_node` (`MC-B1`).
+    ///
+    /// Callers that already checked for a direct connection MUST use this
+    /// helper before wrapping a frame in `FrameKind::ReservedRouted (0xFF)`,
+    /// preventing a concurrent direct-connect race from emitting a routed
+    /// frame over a direct link (which the peer's RPF filter drops).
+    #[inline]
+    pub(crate) fn get_indirect_next_hop_connection(
+        &self,
+        sys: &ActorSystem,
+        target_node: NodeId,
+    ) -> Option<Arc<ConnectionHandle>> {
+        if !sys.config().allow_indirect_routing {
+            return None;
+        }
+        let next_hop = self.next_hop_for(target_node)?;
+        if next_hop == target_node {
+            return None;
+        }
+        self.get_connection(next_hop).filter(|c| !c.is_closed())
+    }
+
     fn snapshot_routed_target_locked(&self, target_node: NodeId) -> RoutedTargetTeardown {
         let link_edges = self.link_sessions.take_for_peer(target_node);
         let proxies = self.proxy_registry.take_for_peer(target_node);
@@ -1292,7 +1316,14 @@ impl RemoteManager {
                 Err(other) => Err(other),
             };
         }
-        let Some(relay_conn) = self.get_routed_next_hop_connection(sys, target_node) else {
+        let Some(relay_conn) = self.get_indirect_next_hop_connection(sys, target_node) else {
+            // Re-check direct connection in case a direct link completed
+            // concurrently while no indirect route was available (`MC-B1`).
+            if let Some(direct_conn) = self.get_connection(target_node)
+                && !direct_conn.is_closed()
+            {
+                return direct_conn.try_send_business_bytes_or_return(inner_bytes, priority);
+            }
             return Err((SendError::NoRouteToReceivingNode, inner_bytes));
         };
         let (_, _, outer_hdr, body_slice) = match WireFrame::split_encoded_for_routed(

@@ -197,6 +197,33 @@ impl WincodePayload for Bytes {
 }
 
 /// Direct frame adapter for a native `codec = "wincode"` protocol.
+///
+/// # Example
+///
+/// ```rust
+/// use bytes::{Bytes, BytesMut};
+/// use raf::{ActorSystem, ActorSystemConfig, DecodeCtx, EncodeCtx, WincodeCodec};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// })?;
+///
+/// let payload = Bytes::from(vec![0xA5u8; 8 * 1024]);
+/// let mut buf = BytesMut::new();
+/// WincodeCodec::encode(&payload, &mut buf, &mut EncodeCtx::new(&sys))?;
+///
+/// let frame = buf.freeze();
+/// let mut src: &[u8] = &frame;
+/// let mut dec = DecodeCtx::new(&sys).with_backing_bytes(frame.clone());
+/// let decoded: Bytes = WincodeCodec::decode(&mut src, &mut dec)?;
+/// assert_eq!(decoded, payload);
+/// assert_eq!(decoded.as_ptr(), frame[8..].as_ptr());
+/// assert!(src.is_empty());
+///
+/// sys.shutdown_blocking()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct WincodeCodec;
 
 impl WincodeCodec {
@@ -334,12 +361,13 @@ impl WincodeCodec {
         dst: &mut BytesMut,
         ctx: &mut EncodeCtx<'_>,
     ) -> Result<(), ActorError> {
+        let planned = ctx.take_planned_wincode_size();
         ctx.check_fixed_depth(T::DEPTH)?;
         value.check_encode(ctx)?;
         if T::MAY_DETACH_TAIL && ctx.can_detach_tail() && value.encode_detached_prefix(dst, ctx)? {
             return Ok(());
         }
-        let size = if let Some(planned) = ctx.take_planned_wincode_size() {
+        let size = if let Some(planned) = planned {
             planned
         } else {
             let size = wincode::serialized_size(value).map_err(codec_error)?;
@@ -539,6 +567,47 @@ mod tests {
         let res = crate::codec::wire_buf::write_wincode_exact(&mut bad_dst, 0, &42u8);
         assert!(res.is_err());
         assert_eq!(&bad_dst[..], b"hdr");
+
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn codec_b4_planned_wincode_size_consumed_on_detach_and_preflight_error() {
+        let sys = test_system(1024 * 1024);
+        let large = Bytes::from(vec![0x7Eu8; 32 * 1024]);
+
+        // 1. Detached encode must consume `planned_wincode_size` so reusing the
+        //    same `EncodeCtx` for a subsequent value never reads the stale size.
+        let mut dst = BytesMut::new();
+        let mut tail_slot = None;
+        let mut parent = EncodeCtx::new(&sys).with_planned_wincode_size(Some(8 + large.len()));
+        let mut ctx = parent.for_frame(0, Some(&mut tail_slot));
+        WincodeCodec::encode(&large, &mut dst, &mut ctx).unwrap();
+        assert_eq!(ctx.take_planned_wincode_size(), None);
+
+        let mut dst2 = BytesMut::new();
+        WincodeCodec::encode(&42u64, &mut dst2, &mut ctx).unwrap();
+        assert_eq!(&dst2[..], &42u64.to_le_bytes());
+        assert!(tail_slot.is_some());
+
+        // 2. Preflight failure (`check_encode` exceeding remaining elements) must
+        //    also consume `planned_wincode_size` instead of poisoning later encodes.
+        let mut parent_err = EncodeCtx::new(&sys).with_planned_wincode_size(Some(9999));
+        let mut ctx_err = parent_err.for_frame(0, None);
+        ctx_err
+            .consume_collection_elements(crate::constants::MAX_COLLECTION_LEN)
+            .unwrap();
+        assert_eq!(
+            WincodeCodec::encode(&vec![1u8, 2, 3], &mut BytesMut::new(), &mut ctx_err)
+                .unwrap_err()
+                .code,
+            ErrorCode::CollectionTooLarge
+        );
+        assert_eq!(ctx_err.take_planned_wincode_size(), None);
+
+        let mut scalar_dst = BytesMut::new();
+        WincodeCodec::encode(&7u32, &mut scalar_dst, &mut ctx_err).unwrap();
+        assert_eq!(&scalar_dst[..], &7u32.to_le_bytes());
 
         sys.shutdown_blocking().unwrap();
     }

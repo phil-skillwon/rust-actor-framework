@@ -1690,10 +1690,15 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             let bind = format_ident!("__raf_v_{fi}");
                             let fty = &f.ty;
                             let is_last = fi + 1 == vn;
+                            let __v_ids = type_token_idents(fty);
+                            let maybe_cyclic_box = attrs.variable_only
+                                || __v_ids.contains(&self_name)
+                                || __v_ids.contains("Self")
+                                || contains_direct_box(fty);
                             binds.push(bind.clone());
                             hints.push(quote! { #raf::WireEncode::wire_size_hint(#bind) });
                             encs.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
-                            if is_last {
+                            if is_last && !maybe_cyclic_box {
                                 encs_tail.push(quote! { #raf::WireEncode::wire_encode_tail(#bind, __raf_dst, __raf_ctx)?; });
                             } else {
                                 encs_tail.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
@@ -1707,12 +1712,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             dec_fixed.push(quote! {
                                 let #bind = <#fty as #raf::WireDecode>::wire_decode_fixed(&mut __raf_r)?;
                             });
-                            let __v_ids = type_token_idents(fty);
-                            if attrs.variable_only
-                                || __v_ids.contains(&self_name)
-                                || __v_ids.contains("Self")
-                                || contains_direct_box(fty)
-                            {
+                            if maybe_cyclic_box {
                                 enc_fixed_acc
                                     .push(quote! { __acc = ::core::option::Option::None; });
                                 dec_fixed_acc
@@ -1910,11 +1910,16 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             let bind = format_ident!("__raf_f_{fi}");
                             let fty = &f.ty;
                             let is_last = fi + 1 == vn;
+                            let __v_ids = type_token_idents(fty);
+                            let maybe_cyclic_box = attrs.variable_only
+                                || __v_ids.contains(&self_name)
+                                || __v_ids.contains("Self")
+                                || contains_direct_box(fty);
                             pat_fields.push(quote! { #fname: #bind });
                             init_fields.push(quote! { #fname: #bind });
                             hints.push(quote! { #raf::WireEncode::wire_size_hint(#bind) });
                             encs.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
-                            if is_last {
+                            if is_last && !maybe_cyclic_box {
                                 encs_tail.push(quote! { #raf::WireEncode::wire_encode_tail(#bind, __raf_dst, __raf_ctx)?; });
                             } else {
                                 encs_tail.push(quote! { #raf::WireEncode::wire_encode(#bind, __raf_dst, __raf_ctx)?; });
@@ -1928,12 +1933,7 @@ pub(crate) fn expand_wire_codec(input: &DeriveInput) -> syn::Result<TokenStream>
                             dec_fixed.push(quote! {
                                 let #bind = <#fty as #raf::WireDecode>::wire_decode_fixed(&mut __raf_r)?;
                             });
-                            let __v_ids = type_token_idents(fty);
-                            if attrs.variable_only
-                                || __v_ids.contains(&self_name)
-                                || __v_ids.contains("Self")
-                                || contains_direct_box(fty)
-                            {
+                            if maybe_cyclic_box {
                                 enc_fixed_acc
                                     .push(quote! { __acc = ::core::option::Option::None; });
                                 dec_fixed_acc

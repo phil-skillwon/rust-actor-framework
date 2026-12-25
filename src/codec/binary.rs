@@ -69,6 +69,36 @@ fn slice_size_hint<T: WireEncode>(slice: &[T]) -> usize {
 
 /// First-class handwritten binary encoder writing directly into a connection
 /// frame [`BytesMut`] without intermediate allocation or Serde overhead.
+///
+/// # Example
+///
+/// ```rust
+/// use std::collections::BTreeMap;
+/// use bytes::BytesMut;
+/// use raf::{ActorSystem, ActorSystemConfig, DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// })?;
+///
+/// let tags = vec!["alpha".to_owned(), "beta".to_owned()];
+/// let counts = BTreeMap::from([(1u64, 10u64), (2u64, 20u64)]);
+///
+/// let mut buf = BytesMut::new();
+/// let mut enc = EncodeCtx::new(&sys);
+/// tags.wire_encode(&mut buf, &mut enc)?;
+/// counts.wire_encode(&mut buf, &mut enc)?;
+///
+/// let mut src: &[u8] = &buf;
+/// let mut dec = DecodeCtx::new(&sys);
+/// assert_eq!(Vec::<String>::wire_decode(&mut src, &mut dec)?, tags);
+/// assert_eq!(BTreeMap::<u64, u64>::wire_decode(&mut src, &mut dec)?, counts);
+/// assert!(src.is_empty());
+///
+/// sys.shutdown_blocking()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub trait WireEncode: Send + 'static {
     /// Lower bound on wire bytes emitted by a single value of `Self`
     /// (mirrors [`WireDecode::MIN_WIRE_BYTES`] without colliding on inherent-style
@@ -236,14 +266,21 @@ pub trait WireEncode: Send + 'static {
             return Ok(());
         }
         ctx.reserve_unplanned(dst, || slice_size_hint(slice));
-        for item in slice {
-            let before_len = dst.len();
-            let before_zst = ctx.remaining_zst_elements();
-            item.wire_encode(dst, ctx)?;
-            if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
-                ctx.consume_zst_budget(1)?;
+        if Self::ENCODE_MIN_WIRE_BYTES == 0 {
+            for item in slice {
+                let before_len = dst.len();
+                let before_zst = ctx.remaining_zst_elements();
+                item.wire_encode(dst, ctx)?;
+                if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
+                    ctx.consume_zst_budget(1)?;
+                }
+                ctx.check_frame_budget(dst)?;
             }
-            ctx.check_frame_budget(dst)?;
+        } else {
+            for item in slice {
+                item.wire_encode(dst, ctx)?;
+                ctx.check_frame_budget(dst)?;
+            }
         }
         Ok(())
     }
@@ -266,11 +303,11 @@ pub trait WireEncode: Send + 'static {
             const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize) }
             if elem_size == 0 {
                 ctx.check_additional_budget(dst, 4)?;
-                wire_buf::put_u32_le(dst, slice.len() as u32);
                 if !slice.is_empty() {
                     let per_elem = Self::ENCODE_ZST_WORK_UNITS.max(1);
                     ctx.consume_zst_budget(slice.len().saturating_mul(per_elem))?;
                 }
+                wire_buf::put_u32_le(dst, slice.len() as u32);
                 return Ok(());
             }
             let payload_bytes = slice.len().checked_mul(elem_size).ok_or_else(|| {
@@ -292,15 +329,74 @@ pub trait WireEncode: Send + 'static {
             return Ok(());
         }
         ctx.check_additional_budget(dst, 4)?;
+        ctx.reserve_unplanned(dst, || 4usize.saturating_add(slice_size_hint(slice)));
         const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize) }
         wire_buf::put_u32_le(dst, slice.len() as u32);
-        Self::wire_encode_slice(slice, dst, ctx)
+        if Self::ENCODE_MIN_WIRE_BYTES == 0 {
+            for item in slice {
+                let before_len = dst.len();
+                let before_zst = ctx.remaining_zst_elements();
+                item.wire_encode(dst, ctx)?;
+                if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
+                    ctx.consume_zst_budget(1)?;
+                }
+                ctx.check_frame_budget(dst)?;
+            }
+        } else {
+            for item in slice {
+                item.wire_encode(dst, ctx)?;
+                ctx.check_frame_budget(dst)?;
+            }
+        }
+        Ok(())
     }
 }
 
 /// First-class handwritten binary decoder reading zero-copy from a frame byte
 /// slice under [`DecodeCtx`] security bounds (depth <= 32, collection <= 1M,
 /// remaining-bytes budget).
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")] {
+/// use bytes::BytesMut;
+/// use raf::{
+///     ActorSystem, ActorSystemConfig, DecodeCtx, EncodeCtx, ErrorCode, WireCodec, WireDecode,
+///     WireEncode,
+/// };
+///
+/// #[derive(Debug, PartialEq, WireCodec)]
+/// struct PriceTick {
+///     symbol_id: u32,
+///     price: f64,
+///     qty: u64,
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// })?;
+///
+/// let tick = PriceTick { symbol_id: 7, price: 101.25, qty: 500 };
+/// let mut buf = BytesMut::new();
+/// tick.wire_encode(&mut buf, &mut EncodeCtx::new(&sys))?;
+///
+/// let mut src: &[u8] = &buf;
+/// assert_eq!(PriceTick::wire_decode(&mut src, &mut DecodeCtx::new(&sys))?, tick);
+/// assert!(src.is_empty());
+///
+/// // Truncated input fails cleanly without panicking.
+/// let mut short: &[u8] = &buf[..buf.len() - 1];
+/// assert_eq!(
+///     PriceTick::wire_decode(&mut short, &mut DecodeCtx::new(&sys)).unwrap_err().code,
+///     ErrorCode::SerializationFailed
+/// );
+///
+/// sys.shutdown_blocking()?;
+/// # }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub trait WireDecode: Sized + Send + 'static {
     /// Lower bound on wire bytes consumed by a single value of `Self`
     /// (used to reject forged collection lengths before allocating).
@@ -763,7 +859,49 @@ fn encode_bytes(
     Ok(())
 }
 
+// Coalesce slice encoding for length-prefixed byte/string elements (`String`,
+// `Arc<str>`, `Bytes`) into a single quota check, single budget check, single
+// `reserve`, and single `set_len` (`CODEC-P2`).
+#[inline]
+fn encode_byte_items_slice<T>(
+    slice: &[T],
+    with_outer_len: bool,
+    as_bytes: impl Fn(&T) -> &[u8],
+    dst: &mut BytesMut,
+    ctx: &mut EncodeCtx<'_>,
+) -> Result<(), ActorError> {
+    const { assert!(crate::constants::MAX_COLLECTION_LEN <= u32::MAX as usize - 4) }
+    let mut payload_bytes = 0usize;
+    for item in slice {
+        payload_bytes = payload_bytes
+            .checked_add(as_bytes(item).len())
+            .ok_or_else(|| ActorError::new(ErrorCode::CollectionTooLarge))?;
+    }
+    let header_bytes = slice
+        .len()
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(if with_outer_len { 4 } else { 0 }))
+        .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?;
+    let total_bytes = header_bytes
+        .checked_add(payload_bytes)
+        .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?;
+    ctx.consume_collection_elements(payload_bytes)?;
+    ctx.check_additional_budget(dst, total_bytes)?;
+    wire_buf::write_fixed_with(dst, total_bytes, |w| {
+        if with_outer_len {
+            w.put_u32_le(slice.len() as u32);
+        }
+        for item in slice {
+            let bytes = as_bytes(item);
+            w.put_u32_le(bytes.len() as u32);
+            w.put_bytes(bytes);
+        }
+    });
+    Ok(())
+}
+
 impl WireEncode for String {
+    const ENCODE_MIN_WIRE_BYTES: usize = 4;
     const EXACT_ENCODE_DEPTH: Option<u8> = Some(0);
 
     #[inline]
@@ -774,6 +912,24 @@ impl WireEncode for String {
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         encode_bytes(self.as_bytes(), dst, ctx)
+    }
+
+    #[inline]
+    fn wire_encode_slice(
+        slice: &[Self],
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        encode_byte_items_slice(slice, false, String::as_bytes, dst, ctx)
+    }
+
+    #[inline]
+    fn wire_encode_len_and_slice(
+        slice: &[Self],
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        encode_byte_items_slice(slice, true, String::as_bytes, dst, ctx)
     }
 }
 
@@ -811,6 +967,7 @@ impl WireDecode for String {
 }
 
 impl WireEncode for Arc<str> {
+    const ENCODE_MIN_WIRE_BYTES: usize = 4;
     const EXACT_ENCODE_DEPTH: Option<u8> = Some(0);
 
     #[inline]
@@ -821,6 +978,24 @@ impl WireEncode for Arc<str> {
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         encode_bytes(self.as_bytes(), dst, ctx)
+    }
+
+    #[inline]
+    fn wire_encode_slice(
+        slice: &[Self],
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        encode_byte_items_slice(slice, false, |s| s.as_bytes(), dst, ctx)
+    }
+
+    #[inline]
+    fn wire_encode_len_and_slice(
+        slice: &[Self],
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        encode_byte_items_slice(slice, true, |s| s.as_bytes(), dst, ctx)
     }
 }
 
@@ -840,6 +1015,7 @@ impl WireDecode for Arc<str> {
 }
 
 impl WireEncode for Bytes {
+    const ENCODE_MIN_WIRE_BYTES: usize = 4;
     const EXACT_ENCODE_DEPTH: Option<u8> = Some(0);
     const MAY_DETACH_TAIL: bool = true;
     const MAY_HAVE_BULK_ALIGN: bool = true;
@@ -873,6 +1049,24 @@ impl WireEncode for Bytes {
     }
 
     #[inline]
+    fn wire_encode_slice(
+        slice: &[Self],
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        encode_byte_items_slice(slice, false, Bytes::as_ref, dst, ctx)
+    }
+
+    #[inline]
+    fn wire_encode_len_and_slice(
+        slice: &[Self],
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<(), ActorError> {
+        encode_byte_items_slice(slice, true, Bytes::as_ref, dst, ctx)
+    }
+
+    #[inline]
     fn wire_encode_tail(
         &self,
         dst: &mut BytesMut,
@@ -903,12 +1097,12 @@ impl WireDecode for Bytes {
 }
 
 impl<T: WireEncode> WireEncode for Vec<T> {
-    const EXACT_ENCODE_DEPTH: Option<u8> =
-        if T::FIXED_WIRE_SIZE.is_some() && T::ENCODE_FIXED_WIRE_DEPTH == 0 {
-            Some(1)
-        } else {
-            None
-        };
+    const ENCODE_MIN_WIRE_BYTES: usize = 4;
+    const EXACT_ENCODE_DEPTH: Option<u8> = if matches!(T::EXACT_ENCODE_DEPTH, Some(0)) {
+        Some(1)
+    } else {
+        None
+    };
     const MAY_HAVE_BULK_ALIGN: bool = cfg!(target_endian = "little") && T::IS_BULK_LE_PRIMITIVE;
 
     #[inline]
@@ -929,8 +1123,8 @@ impl<T: WireEncode> WireEncode for Vec<T> {
 
     #[inline]
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
-        if T::FIXED_WIRE_SIZE.is_some() {
-            let req_depth = if T::ENCODE_FIXED_WIRE_DEPTH == 0 || self.is_empty() {
+        if T::FIXED_WIRE_SIZE.is_some() || Self::EXACT_ENCODE_DEPTH.is_some() {
+            let req_depth = if Self::EXACT_ENCODE_DEPTH.is_some() || self.is_empty() {
                 1u8
             } else {
                 wire_buf::inc_depth(T::ENCODE_FIXED_WIRE_DEPTH)
@@ -948,15 +1142,19 @@ impl<T: WireEncode> WireEncode for Vec<T> {
 
 impl<T: WireDecode> WireDecode for Vec<T> {
     const MIN_WIRE_BYTES: usize = 4;
-    const EXACT_DECODE_DEPTH: Option<u8> =
-        if T::FIXED_WIRE_SIZE.is_some() && T::FIXED_WIRE_DEPTH == 0 {
-            Some(1)
-        } else {
-            None
-        };
+    const EXACT_DECODE_DEPTH: Option<u8> = if matches!(T::EXACT_DECODE_DEPTH, Some(0)) {
+        Some(1)
+    } else {
+        None
+    };
 
     #[inline]
     fn wire_decode(src: &mut &[u8], ctx: &mut DecodeCtx<'_>) -> Result<Self, ActorError> {
+        if Self::EXACT_DECODE_DEPTH.is_some() {
+            ctx.check_fixed_depth(1)?;
+            let len = wire_buf::get_u32_le(src)? as usize;
+            return T::wire_decode_vec(len, src, ctx);
+        }
         if T::FIXED_WIRE_SIZE.is_some()
             && usize::from(ctx.depth()) + usize::from(wire_buf::inc_depth(T::FIXED_WIRE_DEPTH))
                 <= crate::constants::MAX_NESTING_DEPTH
@@ -998,6 +1196,8 @@ fn map_size_hint<'a, K: WireEncode + 'a, V: WireEncode + 'a>(
 impl<K: WireEncode, V: WireEncode, S: BuildHasher + Send + 'static> WireEncode
     for HashMap<K, V, S>
 {
+    const ENCODE_MIN_WIRE_BYTES: usize = 4;
+
     #[inline]
     fn wire_size_hint(&self) -> usize {
         map_size_hint(self.len(), self.iter())
@@ -1044,15 +1244,23 @@ impl<K: WireEncode, V: WireEncode, S: BuildHasher + Send + 'static> WireEncode
             ctx.check_additional_budget(dst, 4)?;
             ctx.reserve_unplanned(dst, || self.wire_size_hint());
             encode_len(self.len(), dst)?;
-            for (k, v) in self {
-                let before_len = dst.len();
-                let before_zst = ctx.remaining_zst_elements();
-                k.wire_encode(dst, ctx)?;
-                v.wire_encode(dst, ctx)?;
-                if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
-                    ctx.consume_zst_budget(1)?;
+            if K::ENCODE_MIN_WIRE_BYTES == 0 && V::ENCODE_MIN_WIRE_BYTES == 0 {
+                for (k, v) in self {
+                    let before_len = dst.len();
+                    let before_zst = ctx.remaining_zst_elements();
+                    k.wire_encode(dst, ctx)?;
+                    v.wire_encode(dst, ctx)?;
+                    if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
+                        ctx.consume_zst_budget(1)?;
+                    }
+                    ctx.check_frame_budget(dst)?;
                 }
-                ctx.check_frame_budget(dst)?;
+            } else {
+                for (k, v) in self {
+                    k.wire_encode(dst, ctx)?;
+                    v.wire_encode(dst, ctx)?;
+                    ctx.check_frame_budget(dst)?;
+                }
             }
             ctx.check_frame_budget(dst)
         })
@@ -1109,6 +1317,9 @@ impl<K: WireDecode + Eq + Hash, V: WireDecode, S: BuildHasher + Default + Send +
             let both_fixed_zst = K::FIXED_WIRE_SIZE == Some(0) && V::FIXED_WIRE_SIZE == Some(0);
             if both_fixed_zst {
                 ctx.check_collection_len(len, src.len(), 0)?;
+                if len == 0 {
+                    return Ok(HashMap::with_hasher(S::default()));
+                }
                 ctx.check_fixed_depth(wire_buf::max_depth(
                     K::FIXED_WIRE_DEPTH,
                     V::FIXED_WIRE_DEPTH,
@@ -1168,6 +1379,8 @@ impl<K: WireDecode + Eq + Hash, V: WireDecode, S: BuildHasher + Default + Send +
 }
 
 impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
+    const ENCODE_MIN_WIRE_BYTES: usize = 4;
+
     #[inline]
     fn wire_size_hint(&self) -> usize {
         map_size_hint(self.len(), self.iter())
@@ -1214,15 +1427,23 @@ impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
             ctx.check_additional_budget(dst, 4)?;
             ctx.reserve_unplanned(dst, || self.wire_size_hint());
             encode_len(self.len(), dst)?;
-            for (k, v) in self {
-                let before_len = dst.len();
-                let before_zst = ctx.remaining_zst_elements();
-                k.wire_encode(dst, ctx)?;
-                v.wire_encode(dst, ctx)?;
-                if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
-                    ctx.consume_zst_budget(1)?;
+            if K::ENCODE_MIN_WIRE_BYTES == 0 && V::ENCODE_MIN_WIRE_BYTES == 0 {
+                for (k, v) in self {
+                    let before_len = dst.len();
+                    let before_zst = ctx.remaining_zst_elements();
+                    k.wire_encode(dst, ctx)?;
+                    v.wire_encode(dst, ctx)?;
+                    if dst.len() == before_len && ctx.remaining_zst_elements() == before_zst {
+                        ctx.consume_zst_budget(1)?;
+                    }
+                    ctx.check_frame_budget(dst)?;
                 }
-                ctx.check_frame_budget(dst)?;
+            } else {
+                for (k, v) in self {
+                    k.wire_encode(dst, ctx)?;
+                    v.wire_encode(dst, ctx)?;
+                    ctx.check_frame_budget(dst)?;
+                }
             }
             ctx.check_frame_budget(dst)
         })
@@ -1269,6 +1490,9 @@ impl<K: WireDecode + Ord, V: WireDecode> WireDecode for BTreeMap<K, V> {
             let both_fixed_zst = K::FIXED_WIRE_SIZE == Some(0) && V::FIXED_WIRE_SIZE == Some(0);
             if both_fixed_zst {
                 ctx.check_collection_len(len, src.len(), 0)?;
+                if len == 0 {
+                    return Ok(BTreeMap::new());
+                }
                 ctx.check_fixed_depth(wire_buf::max_depth(
                     K::FIXED_WIRE_DEPTH,
                     V::FIXED_WIRE_DEPTH,
@@ -1753,7 +1977,7 @@ impl<T: WireDecode> WireDecode for Box<T> {
         if let Some(fixed) = Self::FIXED_WIRE_SIZE {
             ctx.check_fixed_depth(Self::FIXED_WIRE_DEPTH)?;
             if fixed == 0 {
-                ctx.consume_zst_budget(Self::ZST_WORK_UNITS)?;
+                ctx.consume_zst_budget(Self::ZST_WORK_UNITS.max(1))?;
             }
             let mut reader = wire_buf::FixedBufReader::take(src, fixed)?;
             return Self::wire_decode_fixed(&mut reader);

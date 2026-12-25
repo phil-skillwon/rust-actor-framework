@@ -959,7 +959,9 @@ impl ExportTable {
             (st.terminate_hooked.insert(actor_id), pending_hook)
         };
 
-        let name_ok = pending_name_hook.finish(sys.name_table(), &actor).is_ok();
+        let name_ok = pending_name_hook
+            .finish_for_export(sys.name_table(), &actor)
+            .is_ok();
         let export_ok = self.install_terminate_hook_if_needed(sys, &actor, should_hook);
         if !name_ok || !export_ok {
             self.rollback_failed_publish(sys, actor_id, ExportBinding::Named { name, endpoint });

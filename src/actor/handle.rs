@@ -232,6 +232,17 @@ impl<P: Protocol> ActorRef<P> {
         }
     }
 
+    /// Lock-free check returning `true` once `notify_terminated()` (local) or
+    /// terminal close (remote) has run (`REG-P2`).
+    #[inline]
+    pub(crate) fn is_terminated(&self) -> bool {
+        match &self.repr {
+            ActorRefRepr::Local(local) => local.is_terminated(),
+            #[cfg(feature = "remote")]
+            ActorRefRepr::Remote(remote) => remote.is_closed(),
+        }
+    }
+
     /// Creates a non-owning [`WeakActorRef<P>`] pointing to the same actor.
     #[inline]
     pub fn downgrade(&self) -> WeakActorRef<P> {

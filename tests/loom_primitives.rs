@@ -1212,3 +1212,65 @@ fn loom_lf_b2_free_list_aba_pop_reinsert_pop_never_corrupts_or_loses_nodes() {
         }
     });
 }
+
+#[test]
+fn loom_reg_b4_sharded_requester_count_dekker_never_misses_active_requester() {
+    use loom::sync::Mutex;
+    use loom::sync::atomic::fence;
+
+    // Exhaustive weak-memory Dekker proof for `EndpointDirectory` (`REG-P1` + `REG-B4`):
+    // - Thread 1 (`register_external` / `register_active_requester`): inserts an
+    //   active requester under `shard.state` mutex, publishes `requester_count = 1`
+    //   (`Release`), releases the shard lock, executes `fence(SeqCst)`, and then
+    //   checks `closed_or_shutdown.load(Acquire)` (modeling `is_shutting_down()` /
+    //   `conn.is_closed()` before committing a pending request).
+    // - Thread 2 (`shutdown` Step 5 / disconnect teardown): publishes
+    //   `closed_or_shutdown.store(true, Release)`, then enters
+    //   `snapshot_active_requesters()`: executes `fence(SeqCst)`, skips the shard
+    //   only if `requester_count.load(Acquire) == 0`, otherwise locks `shard.state`
+    //   and fails all active requesters in that shard.
+    //
+    // In EVERY possible C++20/Rust weak-memory interleaving:
+    // EITHER Thread 1 observes `closed_or_shutdown == true` (rejects request)
+    // OR Thread 2 observes `requester_count > 0` AND sees the registered requester
+    // under `shard.state` (fails its pending request). Neither can both miss!
+    loom::model(|| {
+        let shard_state = Arc::new(Mutex::new(0usize));
+        let requester_count = Arc::new(AtomicUsize::new(0));
+        let closed_or_shutdown = Arc::new(AtomicBool::new(false));
+        let requester_saw_closed = Arc::new(AtomicBool::new(false));
+
+        let st_reg = Arc::clone(&shard_state);
+        let rc_reg = Arc::clone(&requester_count);
+        let cs_reg = Arc::clone(&closed_or_shutdown);
+        let saw_reg = Arc::clone(&requester_saw_closed);
+
+        let reg_thread = thread::spawn(move || {
+            {
+                let mut g = st_reg.lock().unwrap();
+                *g = 1;
+                rc_reg.store(1, Ordering::Release);
+            }
+            fence(Ordering::SeqCst);
+            if cs_reg.load(Ordering::Acquire) {
+                saw_reg.store(true, Ordering::Release);
+            }
+        });
+
+        closed_or_shutdown.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        let sweep_failed = if requester_count.load(Ordering::Acquire) == 0 {
+            0
+        } else {
+            *shard_state.lock().unwrap()
+        };
+
+        reg_thread.join().unwrap();
+        let saw_closed = requester_saw_closed.load(Ordering::Acquire);
+
+        assert!(
+            saw_closed || sweep_failed == 1,
+            "REG-B4 Dekker violation: requester missed close/shutdown AND sweep skipped shard!"
+        );
+    });
+}

@@ -2280,6 +2280,11 @@ impl<P: Protocol> LocalStrongRef<P> {
     }
 
     #[inline]
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.header().phase() == ActorPhase::Terminated
+    }
+
+    #[inline]
     pub(crate) fn downgrade(&self) -> LocalWeakRef<P> {
         self.header().hot.0.refcount.inc_weak();
         LocalWeakRef {

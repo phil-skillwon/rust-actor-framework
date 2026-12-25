@@ -1796,4 +1796,153 @@ mod s45_remote_multicast {
         node_b.shutdown().await.unwrap();
         node_c.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reg_b2_and_reg_b3_remote_proxy_register_auto_cleanup_and_export_on_exit_rejection() {
+        let mk_sys = |node_id: u64, nonce: u64| {
+            ActorSystem::new(ActorSystemConfig {
+                application_id: raf::ApplicationId::new(0x7201),
+                node_id_generator: Some(
+                    DeterministicIdentityGenerator::new(node_id, nonce).into_arc(),
+                ),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let node_a = mk_sys(961, 9610);
+        let node_b = mk_sys(962, 9620);
+
+        let ep_b = node_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        node_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+
+        // 1. REG-B2: Registering a REMOTE proxy in `node_a`'s local `NameTable`
+        //    must succeed without holding nested proxy/peer locks under `NameTable::state`,
+        //    and must auto-remove from `NameTable` when the remote target terminates!
+        let target_b = node_b
+            .spawn_ready(CountedSubscriber {
+                received: Arc::new(Mutex::new(Vec::new())),
+            })
+            .await
+            .unwrap();
+        node_b
+            .publish_named("reg_b2_target", target_b.clone(), ep_b)
+            .await
+            .unwrap();
+
+        let proxy_a = node_a
+            .remote_lookup::<CountedBroadcastProto>(node_b.node_id(), "reg_b2_target")
+            .await
+            .unwrap();
+        node_a
+            .register("local.alias.for.remote", proxy_a.clone())
+            .unwrap();
+        assert_eq!(
+            node_a
+                .lookup::<CountedBroadcastProto>("local.alias.for.remote")
+                .unwrap(),
+            Some(proxy_a.clone())
+        );
+
+        // Terminate the remote actor on `node_b` -> proxy on `node_a` terminates
+        // and its `NameTable` termination hook must automatically evict the alias!
+        node_b.unpublish_named("reg_b2_target").unwrap();
+        drop(target_b);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while node_a
+            .lookup::<CountedBroadcastProto>("local.alias.for.remote")
+            .unwrap()
+            .is_some()
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            node_a
+                .lookup::<CountedBroadcastProto>("local.alias.for.remote")
+                .unwrap()
+                .is_none(),
+            "remote proxy termination must automatically remove local NameTable alias"
+        );
+        drop(proxy_a);
+
+        // 2. REG-B3: Attempting `publish_named` or `register` on an actor stuck
+        //    inside `on_exit` (`CLOSED_BIT = 1`, `terminated_reason = None`) must
+        //    fail cleanly with zero leftover `ExportTable` or `NameTable` entries!
+        struct BarrierExitSub {
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+        }
+        impl Actor for BarrierExitSub {
+            type Protocol = CountedBroadcastProto;
+            fn on_exit(&mut self, _ctx: &mut Context<Self>, _reason: ExitReason) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+        impl CountedBroadcastProtoHandler for BarrierExitSub {
+            fn handle_tick(&mut self, ctx: &mut Context<Self>, _msg: &CountedTick) {
+                ctx.quit(ExitReason::Normal);
+            }
+        }
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let dying = node_b
+            .spawn_ready(BarrierExitSub {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            })
+            .await
+            .unwrap();
+        let dying_clone = dying.clone();
+        // Trigger exit via `handle_tick -> ctx.quit`, leaving `dying_clone`
+        // holding a strong ref while `BarrierExitSub::on_exit` pauses at `release`.
+        anon_mail(CountedTick(1)).send(&dying_clone).unwrap();
+        drop(dying);
+        let entered_bg = Arc::clone(&entered);
+        tokio::task::spawn_blocking(move || entered_bg.wait())
+            .await
+            .unwrap();
+
+        // Now `dying_clone` is guaranteed to be inside `on_exit` (`CLOSED_BIT == 1`,
+        // not yet `Terminated`). Both `publish_named` and `register` must fail
+        // cleanly without leaving any `NameTable` or `ExportTable` residue!
+        let pub_err = node_b
+            .publish_named("dying_export", dying_clone.clone(), ep_b)
+            .await
+            .unwrap_err();
+        assert_eq!(pub_err.code, ErrorCode::RequestReceiverDown);
+        assert!(
+            node_b
+                .lookup::<CountedBroadcastProto>("dying_export")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            node_a
+                .remote_lookup::<CountedBroadcastProto>(node_b.node_id(), "dying_export")
+                .await
+                .is_err()
+        );
+
+        let reg_err = node_b.register("dying_local", dying_clone).unwrap_err();
+        assert_eq!(reg_err.code, ErrorCode::UnknownActor);
+        assert!(
+            node_b
+                .lookup::<CountedBroadcastProto>("dying_local")
+                .unwrap()
+                .is_none()
+        );
+
+        let release_bg = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || release_bg.wait())
+            .await
+            .unwrap();
+
+        node_a.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
+    }
 }

@@ -1709,6 +1709,39 @@ impl ActorSystem {
     ///   another actor.
     /// - The same actor may hold multiple aliases; all aliases are cleaned up
     ///   automatically when `actor` exits.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "macros")]
+    /// # fn main() {
+    /// use raf::prelude::*;
+    ///
+    /// #[derive(Protocol, Debug)]
+    /// #[protocol(name = "doctest.registry.register")]
+    /// enum PingProto {
+    ///     Ping,
+    /// }
+    ///
+    /// struct PingActor;
+    /// impl Actor for PingActor { type Protocol = PingProto; }
+    /// impl PingProtoHandler for PingActor {
+    ///     fn handle_ping(&mut self, _ctx: &mut Context<Self>) {}
+    /// }
+    ///
+    /// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    /// sys.block_on(async {
+    ///     let actor = sys.spawn_ready(PingActor).await.unwrap();
+    ///     sys.register("svc.ping", actor.clone()).unwrap();
+    ///     assert_eq!(sys.lookup::<PingProto>("svc.ping").unwrap(), Some(actor));
+    ///     sys.unregister("svc.ping").unwrap();
+    ///     assert!(sys.lookup::<PingProto>("svc.ping").unwrap().is_none());
+    /// });
+    /// sys.shutdown_blocking().unwrap();
+    /// # }
+    /// # #[cfg(not(feature = "macros"))]
+    /// # fn main() {}
+    /// ```
     pub fn register<P: Protocol>(
         &self,
         name: impl Into<String>,
@@ -1754,6 +1787,38 @@ impl ActorSystem {
     /// weak-referenced `EndpointDirectory` (never prevents `Unreachable` GC,
     /// verifies `P::PROTOCOL_ID`, and never matches protocol-less external
     /// endpoints such as `AsyncClient` or `ScopedActor`).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "macros")]
+    /// # fn main() {
+    /// use raf::prelude::*;
+    ///
+    /// #[derive(Protocol, Debug)]
+    /// #[protocol(name = "doctest.registry.find")]
+    /// enum PingProto {
+    ///     Ping,
+    /// }
+    ///
+    /// struct PingActor;
+    /// impl Actor for PingActor { type Protocol = PingProto; }
+    /// impl PingProtoHandler for PingActor {
+    ///     fn handle_ping(&mut self, _ctx: &mut Context<Self>) {}
+    /// }
+    ///
+    /// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    /// sys.block_on(async {
+    ///     let actor = sys.spawn_ready(PingActor).await.unwrap();
+    ///     assert_eq!(sys.find::<PingProto>(actor.addr()), Some(actor));
+    ///     let client = sys.async_client();
+    ///     assert!(sys.find::<PingProto>(client.addr()).is_none());
+    /// });
+    /// sys.shutdown_blocking().unwrap();
+    /// # }
+    /// # #[cfg(not(feature = "macros"))]
+    /// # fn main() {}
+    /// ```
     pub fn find<P: Protocol>(&self, addr: ActorAddr) -> Option<ActorRef<P>> {
         if self.register_protocol::<P>().is_err() {
             return None;

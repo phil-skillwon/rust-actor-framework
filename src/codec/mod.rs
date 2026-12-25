@@ -1,6 +1,34 @@
 //! First-class wire codec pipeline: [`EncodeCtx`], [`DecodeCtx`],
 //! [`WireEncode`], [`WireDecode`], [`RemoteProtocol`], [`RemoteRequestMessage`],
-//! and [`SerdeWincodeCodec`].
+//! [`WincodeCodec`], and [`SerdeWincodeCodec`].
+//!
+//! # Zero-Copy Framing Example
+//!
+//! ```rust
+//! use bytes::{Bytes, BytesMut};
+//! use raf::{ActorSystem, ActorSystemConfig, DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+//!
+//! let sys = ActorSystem::new(ActorSystemConfig {
+//!     worker_threads: Some(1),
+//!     ..Default::default()
+//! })?;
+//!
+//! let payload = Bytes::from(vec![0x5Au8; 8 * 1024]);
+//! let mut buf = BytesMut::new();
+//! let mut enc = EncodeCtx::new(&sys);
+//! payload.wire_encode(&mut buf, &mut enc)?;
+//!
+//! let frame = buf.freeze();
+//! let mut src: &[u8] = &frame;
+//! let mut dec = DecodeCtx::new(&sys).with_backing_bytes(frame.clone());
+//! let decoded = Bytes::wire_decode(&mut src, &mut dec)?;
+//! assert_eq!(decoded, payload);
+//! assert_eq!(decoded.as_ptr(), frame[4..].as_ptr());
+//! assert!(src.is_empty());
+//!
+//! sys.shutdown_blocking()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -2842,5 +2870,404 @@ mod tests {
         );
 
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn codec_b1_empty_both_fixed_zst_maps_roundtrip_at_max_depth_minus_one() {
+        use std::collections::{BTreeMap, HashMap};
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let empty_hm: HashMap<(), ((),)> = HashMap::new();
+        let empty_bm: BTreeMap<(), ((),)> = BTreeMap::new();
+        let mut non_empty_hm: HashMap<(), ((),)> = HashMap::new();
+        non_empty_hm.insert((), ((),));
+        let mut non_empty_bm: BTreeMap<(), ((),)> = BTreeMap::new();
+        non_empty_bm.insert((), ((),));
+
+        // At depth == MAX_NESTING_DEPTH - 1, empty both-fixed-ZST maps encode AND decode cleanly.
+        let mut hm_buf = BytesMut::new();
+        let mut bm_buf = BytesMut::new();
+        let mut enc = EncodeCtx::new(&sys);
+        enc.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        empty_hm.wire_encode(&mut hm_buf, &mut enc).unwrap();
+        empty_bm.wire_encode(&mut bm_buf, &mut enc).unwrap();
+
+        let mut hm_rd: &[u8] = &hm_buf;
+        let mut bm_rd: &[u8] = &bm_buf;
+        let mut dec = DecodeCtx::new(&sys);
+        dec.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        assert!(
+            HashMap::<(), ((),)>::wire_decode(&mut hm_rd, &mut dec)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(hm_rd.is_empty());
+        assert!(
+            BTreeMap::<(), ((),)>::wire_decode(&mut bm_rd, &mut dec)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(bm_rd.is_empty());
+
+        // Non-empty maps with depth-1 ZST value must still be rejected on BOTH encode and decode.
+        assert_eq!(
+            non_empty_hm
+                .wire_encode(&mut BytesMut::new(), &mut enc)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+        assert_eq!(
+            non_empty_bm
+                .wire_encode(&mut BytesMut::new(), &mut enc)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+        let one_entry_wire = 1u32.to_le_bytes();
+        let mut hm_ne_rd: &[u8] = &one_entry_wire;
+        let mut bm_ne_rd: &[u8] = &one_entry_wire;
+        assert_eq!(
+            HashMap::<(), ((),)>::wire_decode(&mut hm_ne_rd, &mut dec)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+        assert_eq!(
+            BTreeMap::<(), ((),)>::wire_decode(&mut bm_ne_rd, &mut dec)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn codec_b3_and_b4_zst_vec_clean_prefix_and_box_custom_zst_decode_charge() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct CustomZeroWork;
+
+        impl WireEncode for CustomZeroWork {
+            const ENCODE_MIN_WIRE_BYTES: usize = 0;
+            const FIXED_WIRE_SIZE: Option<usize> = Some(0);
+            const ENCODE_FIXED_WIRE_DEPTH: u8 = 0;
+            // Deliberately leave ENCODE_ZST_WORK_UNITS at default 0.
+
+            fn wire_encode(
+                &self,
+                _dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                ctx.consume_zst_budget(1)
+            }
+
+            fn wire_encode_fixed(&self, _w: &mut wire_buf::FixedBufWriter<'_>) {}
+        }
+
+        impl WireDecode for CustomZeroWork {
+            const MIN_WIRE_BYTES: usize = 0;
+            const FIXED_WIRE_SIZE: Option<usize> = Some(0);
+            const FIXED_WIRE_DEPTH: u8 = 0;
+            // Deliberately leave ZST_WORK_UNITS at default 0 to exercise Box<T>::wire_decode.
+
+            fn wire_decode(_src: &mut &[u8], ctx: &mut DecodeCtx<'_>) -> Result<Self, ActorError> {
+                ctx.consume_zst_budget(1)?;
+                Ok(Self)
+            }
+
+            fn wire_decode_fixed(
+                _r: &mut wire_buf::FixedBufReader<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self)
+            }
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // CODEC-B3: oversized ZST Vec must fail with CollectionTooLarge WITHOUT writing 4 len bytes.
+        let over_zst = vec![(); MAX_ZST_ELEMENTS_PER_DECODE + 1];
+        let mut dst = BytesMut::from(&b"keep"[..]);
+        let mut enc = EncodeCtx::new(&sys);
+        let err = over_zst.wire_encode(&mut dst, &mut enc).unwrap_err();
+        assert_eq!(err.code, ErrorCode::CollectionTooLarge);
+        assert_eq!(&dst[..], b"keep");
+
+        // Tight frame budget (< 4 B) fails with FrameTooLarge without mutating dst or ZST budget.
+        let sys_tiny = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            max_frame_size: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tiny_dst = BytesMut::new();
+        let mut tiny_enc = EncodeCtx::new(&sys_tiny);
+        let err = over_zst
+            .wire_encode(&mut tiny_dst, &mut tiny_enc)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+        assert!(tiny_dst.is_empty());
+        assert_eq!(
+            tiny_enc.remaining_zst_elements(),
+            MAX_ZST_ELEMENTS_PER_DECODE
+        );
+        sys_tiny.shutdown_blocking().unwrap();
+
+        // CODEC-B4b: Box<CustomZeroWork>::wire_decode must charge at least 1 ZST unit.
+        let mut enc_zst = EncodeCtx::new(&sys);
+        let mut dec_zst = DecodeCtx::new(&sys);
+        let mut empty_buf = BytesMut::new();
+        for _ in 0..MAX_ZST_ELEMENTS_PER_DECODE {
+            Box::new(CustomZeroWork)
+                .wire_encode(&mut empty_buf, &mut enc_zst)
+                .unwrap();
+            let mut empty_rd: &[u8] = &[];
+            assert_eq!(
+                *Box::<CustomZeroWork>::wire_decode(&mut empty_rd, &mut dec_zst).unwrap(),
+                CustomZeroWork
+            );
+        }
+        assert_eq!(
+            Box::new(CustomZeroWork)
+                .wire_encode(&mut empty_buf, &mut enc_zst)
+                .unwrap_err()
+                .code,
+            ErrorCode::CollectionTooLarge
+        );
+        let mut empty_rd: &[u8] = &[];
+        assert_eq!(
+            Box::<CustomZeroWork>::wire_decode(&mut empty_rd, &mut dec_zst)
+                .unwrap_err()
+                .code,
+            ErrorCode::CollectionTooLarge
+        );
+
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[cfg(feature = "macros")]
+    #[test]
+    fn codec_b2_wire_codec_enum_boxed_tail_plan_matches_encode() {
+        use crate::mailbox::Priority;
+        use crate::remote::frame::{FrameDecoder, WireFrame};
+        use crate::request::MessageId;
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        enum MixedTail {
+            Inline(Bytes),
+            Boxed(Box<Bytes>),
+            NamedBoxed { tag: u64, data: Box<Bytes> },
+            Rec(Box<MixedTail>),
+        }
+
+        #[derive(crate::Protocol, Clone, Debug, PartialEq)]
+        #[protocol(name = "raf.test.codec_b2.mixed_tail", codec = "raf_binary", remote)]
+        enum MixedTailProto {
+            #[request(reply = MixedTail)]
+            Echo(MixedTail),
+        }
+
+        const {
+            assert!(MixedTail::MAY_DETACH_TAIL);
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            max_frame_size: 256 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let big = Bytes::from(vec![0xABu8; 32 * 1024]);
+
+        // 1. Direct `Inline(Bytes)` detaches in both plan and segmented encode.
+        let inline_msg = MixedTailProto::Echo(MixedTail::Inline(big.clone()));
+        let inline_plan = inline_msg.remote_wire_encode_plan();
+        assert_eq!(inline_plan.detached_tail_len, big.len());
+        assert_eq!(inline_plan.contiguous_hint, Some(1 + 4));
+        let mut inline_buf = BytesMut::new();
+        let mut enc = EncodeCtx::new(&sys);
+        let tail = WireFrame::encode_request_segmented_in_place(
+            &mut inline_buf,
+            &mut enc,
+            Some(ActorId::new(1)),
+            ActorId::new(2),
+            ExportGeneration::INITIAL,
+            MixedTailProto::PROTOCOL_ID,
+            MixedTailProto::PROTOCOL_VERSION,
+            MixedTailProto::CODEC_ID,
+            MessageId::from_raw(1),
+            Priority::Normal,
+            |dst, ctx| MixedTailProto::encode_variant(&inline_msg, dst, ctx),
+        )
+        .unwrap()
+        .expect("Inline(Bytes) must detach");
+        assert_eq!(tail.as_ptr(), big.as_ptr());
+
+        // 2. Boxed / recursive variants report `detached_tail_len == 0` AND stay contiguous
+        //    (never pinning a multi-KiB pre-allocated buffer inside a tiny segmented header).
+        let contiguous_cases = [
+            MixedTailProto::Echo(MixedTail::Boxed(Box::new(big.clone()))),
+            MixedTailProto::Echo(MixedTail::NamedBoxed {
+                tag: 77,
+                data: Box::new(big.clone()),
+            }),
+            MixedTailProto::Echo(MixedTail::Rec(Box::new(MixedTail::Inline(big)))),
+        ];
+        for (i, msg) in contiguous_cases.iter().enumerate() {
+            let plan = msg.remote_wire_encode_plan();
+            assert_eq!(plan.detached_tail_len, 0);
+            let mut frame_buf = BytesMut::with_capacity(54 + plan.contiguous_hint.unwrap());
+            let detached = WireFrame::encode_request_segmented_in_place(
+                &mut frame_buf,
+                &mut enc,
+                Some(ActorId::new(1)),
+                ActorId::new(2),
+                ExportGeneration::INITIAL,
+                MixedTailProto::PROTOCOL_ID,
+                MixedTailProto::PROTOCOL_VERSION,
+                MixedTailProto::CODEC_ID,
+                MessageId::from_raw(10 + i as u64),
+                Priority::Normal,
+                |dst, ctx| MixedTailProto::encode_variant(msg, dst, ctx),
+            )
+            .unwrap();
+            assert!(
+                detached.is_none(),
+                "variant with plan.detached_tail_len == 0 must not detach during encode"
+            );
+
+            let mut decoder = FrameDecoder::new(256 * 1024);
+            decoder.push_bytes(&frame_buf);
+            let raw = decoder.try_decode_next().unwrap().unwrap();
+            let WireFrame::Request(req) =
+                WireFrame::decode_raw(raw, &mut DecodeCtx::new(&sys)).unwrap()
+            else {
+                panic!("expected Request frame");
+            };
+            let mut rd: &[u8] = &req.payload;
+            let decoded = MixedTailProto::decode_variant(
+                req.variant_id,
+                &mut rd,
+                &mut DecodeCtx::new(&sys).with_backing_bytes(req.payload.clone()),
+            )
+            .unwrap();
+            assert_eq!(&decoded, msg);
+            assert!(rd.is_empty());
+        }
+
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn codec_p2_vec_string_bytes_static_depth_and_coalesced_encode() {
+        const {
+            assert!(matches!(
+                <Vec<String> as WireEncode>::EXACT_ENCODE_DEPTH,
+                Some(1)
+            ));
+            assert!(matches!(
+                <Vec<String> as WireDecode>::EXACT_DECODE_DEPTH,
+                Some(1)
+            ));
+            assert!(matches!(
+                <Vec<Arc<str>> as WireEncode>::EXACT_ENCODE_DEPTH,
+                Some(1)
+            ));
+            assert!(matches!(
+                <Vec<Arc<str>> as WireDecode>::EXACT_DECODE_DEPTH,
+                Some(1)
+            ));
+            assert!(matches!(
+                <Vec<Bytes> as WireEncode>::EXACT_ENCODE_DEPTH,
+                Some(1)
+            ));
+            assert!(matches!(
+                <Vec<Bytes> as WireDecode>::EXACT_DECODE_DEPTH,
+                Some(1)
+            ));
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            max_frame_size: 256,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let vec_str = vec![String::new(), "alpha".to_owned(), "beta".to_owned()];
+        let vec_arc: Vec<Arc<str>> = vec![Arc::from("x"), Arc::from("yz")];
+        let vec_bytes = vec![Bytes::new(), Bytes::from_static(b"hello")];
+        let arr_str = ["one".to_owned(), "two".to_owned()];
+
+        // Roundtrip at exact depth == MAX_NESTING_DEPTH - 1 (31) succeeds.
+        let mut buf = BytesMut::new();
+        let mut enc = EncodeCtx::new(&sys);
+        enc.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        vec_str.wire_encode(&mut buf, &mut enc).unwrap();
+        vec_arc.wire_encode(&mut buf, &mut enc).unwrap();
+        vec_bytes.wire_encode(&mut buf, &mut enc).unwrap();
+        arr_str.wire_encode(&mut buf, &mut enc).unwrap();
+
+        let mut rd: &[u8] = &buf;
+        let mut dec = DecodeCtx::new(&sys);
+        dec.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        assert_eq!(
+            Vec::<String>::wire_decode(&mut rd, &mut dec).unwrap(),
+            vec_str
+        );
+        assert_eq!(
+            Vec::<Arc<str>>::wire_decode(&mut rd, &mut dec).unwrap(),
+            vec_arc
+        );
+        assert_eq!(
+            Vec::<Bytes>::wire_decode(&mut rd, &mut dec).unwrap(),
+            vec_bytes
+        );
+        assert_eq!(
+            <[String; 2]>::wire_decode(&mut rd, &mut dec).unwrap(),
+            arr_str
+        );
+        assert!(rd.is_empty());
+
+        // Depth == MAX_NESTING_DEPTH (32) rejects both encode and decode cleanly.
+        enc.depth = crate::constants::MAX_NESTING_DEPTH as u8;
+        dec.depth = crate::constants::MAX_NESTING_DEPTH as u8;
+        assert_eq!(
+            vec_str
+                .wire_encode(&mut BytesMut::new(), &mut enc)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+        let mut rd_deep: &[u8] = &buf;
+        assert_eq!(
+            Vec::<String>::wire_decode(&mut rd_deep, &mut dec)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+
+        // Coalesced encode exceeding max_frame_size leaves `dst` untouched.
+        let huge = vec!["a".repeat(120), "b".repeat(120), "c".repeat(120)];
+        let mut keep = BytesMut::from(&b"hdr"[..]);
+        assert_eq!(
+            huge.wire_encode(&mut keep, &mut EncodeCtx::new(&sys))
+                .unwrap_err()
+                .code,
+            ErrorCode::FrameTooLarge
+        );
+        assert_eq!(&keep[..], b"hdr");
+
+        sys.shutdown_blocking().unwrap();
     }
 }

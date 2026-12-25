@@ -201,6 +201,32 @@ pub(crate) fn serde_decode_actor_ref<P: Protocol>(
 ///
 /// RAF owns container traversal so it can account for depth, total collection
 /// work, and zero-byte elements before exposing lengths to a Serde visitor.
+///
+/// # Example
+///
+/// ```rust
+/// use bytes::BytesMut;
+/// use raf::{ActorSystem, ActorSystemConfig, DecodeCtx, EncodeCtx, SerdeWincodeCodec};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// })?;
+///
+/// let value = (42u64, "hello".to_owned(), vec![1u32, 2, 3]);
+/// let mut buf = BytesMut::new();
+/// let mut enc = EncodeCtx::new(&sys);
+/// SerdeWincodeCodec::encode(&value, &mut buf, &mut enc)?;
+///
+/// let mut src: &[u8] = &buf;
+/// let mut dec = DecodeCtx::new(&sys);
+/// let decoded: (u64, String, Vec<u32>) = SerdeWincodeCodec::decode(&mut src, &mut dec)?;
+/// assert_eq!(decoded, value);
+/// assert!(src.is_empty());
+///
+/// sys.shutdown_blocking()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct SerdeWincodeCodec;
 
 #[derive(Debug)]
@@ -281,9 +307,10 @@ impl Encoder<'_, '_> {
             .checked_add(bytes.len())
             .ok_or_else(|| self.fail_overflow())?;
         self.reserve_budget(total)?;
-        self.dst.reserve(total);
-        super::wire_buf::put_u64_le(self.dst, bytes.len() as u64);
-        super::wire_buf::put_bytes(self.dst, bytes);
+        super::wire_buf::write_fixed_with(self.dst, total, |w| {
+            w.put_u64_le(bytes.len() as u64);
+            w.put_bytes(bytes);
+        });
         Ok(())
     }
 }
@@ -1078,6 +1105,43 @@ mod tests {
             let err = SerdeWincodeCodec::decode::<SampleEnum>(&mut src, &mut dec).unwrap_err();
             assert_eq!(err.code, ErrorCode::SerializationFailed);
         }
+
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn serde_wincode_strings_and_budget_rollback_preserve_prefix() {
+        let sys = ActorSystem::new(ActorSystemConfig {
+            worker_threads: Some(1),
+            max_frame_size: 128,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let strings = vec![String::new(), "alpha".to_owned(), "beta-gamma".to_owned()];
+        let mut buf = BytesMut::from(&b"hdr"[..]);
+        SerdeWincodeCodec::encode(&strings, &mut buf, &mut EncodeCtx::new(&sys)).unwrap();
+        assert_eq!(&buf[..3], b"hdr");
+        let mut src = &buf[3..];
+        let decoded: Vec<String> =
+            SerdeWincodeCodec::decode(&mut src, &mut DecodeCtx::new(&sys)).unwrap();
+        assert_eq!(decoded, strings);
+        assert!(src.is_empty());
+
+        // Oversized string write fails with FrameTooLarge and rolls back `dst` to its prefix.
+        let oversized = "x".repeat(200);
+        let mut rollback_buf = BytesMut::from(&b"keep"[..]);
+        let err =
+            SerdeWincodeCodec::encode(&oversized, &mut rollback_buf, &mut EncodeCtx::new(&sys))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+        assert_eq!(&rollback_buf[..], b"keep");
+
+        // Invalid boolean byte is rejected cleanly.
+        let mut bad_bool: &[u8] = &[2u8];
+        let err = SerdeWincodeCodec::decode::<bool>(&mut bad_bool, &mut DecodeCtx::new(&sys))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SerializationFailed);
 
         sys.shutdown_blocking().unwrap();
     }

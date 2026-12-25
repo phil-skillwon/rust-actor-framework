@@ -13,6 +13,32 @@
 //! - Every read primitive bounds-checks `src.len() >= n` before slicing or
 //!   copying, returning `Err(ErrorCode::SerializationFailed)` on truncated input
 //!   with zero panics and zero UB.
+//!
+//! # Example
+//!
+//! ```rust
+//! use bytes::BytesMut;
+//! use raf::codec::wire_buf::{
+//!     FixedBufReader, backpatch_header, get_u32_le, skip_header, write_fixed_with,
+//! };
+//!
+//! let mut buf = BytesMut::new();
+//! let res = skip_header(&mut buf, 4);
+//! write_fixed_with(&mut buf, 12, |w| {
+//!     w.put_u64_le(0x0102_0304_0506_0708);
+//!     w.put_u32_le(42);
+//! });
+//! let payload_len = res.payload_len(&buf) as u32;
+//! backpatch_header(&mut buf, res, &payload_len.to_le_bytes());
+//!
+//! let mut src: &[u8] = &buf;
+//! assert_eq!(get_u32_le(&mut src)?, 12);
+//! let mut reader = FixedBufReader::take(&mut src, 12)?;
+//! assert_eq!(reader.get_u64_le(), 0x0102_0304_0506_0708);
+//! assert_eq!(reader.get_u32_le(), 42);
+//! assert!(src.is_empty());
+//! # Ok::<(), raf::ActorError>(())
+//! ```
 
 use std::marker::PhantomData;
 use std::ptr;

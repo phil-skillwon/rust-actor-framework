@@ -14,7 +14,7 @@
 //!    re-entrancy self-deadlocks.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, RwLock};
 
 use crate::actor::ActorRef;
@@ -134,22 +134,35 @@ impl EndpointDirectory {
     /// (zero extra `Box` allocation).
     #[inline]
     pub(crate) fn register_actor(&self, actor_id: ActorId, response_target: LocalWeakHeader) {
-        let shard = self.shard(actor_id);
-        let mut st = shard.state.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(req_arc) = response_target.requester_arc() {
-            st.active_requesters.insert(
-                actor_id,
-                ActiveRequesterEntry::Typed(response_target.clone(), req_arc),
-            );
-            let req_len = st.active_requesters.len();
-            st.peak_requesters = st.peak_requesters.max(req_len);
-            shard.requester_count.store(req_len, Ordering::Release);
+        let registered_requester = {
+            let shard = self.shard(actor_id);
+            let mut st = shard.state.write().unwrap_or_else(|p| p.into_inner());
+            let had_req = if let Some(req_arc) = response_target.requester_arc() {
+                st.active_requesters.insert(
+                    actor_id,
+                    ActiveRequesterEntry::Typed(response_target.clone(), req_arc),
+                );
+                let req_len = st.active_requesters.len();
+                st.peak_requesters = st.peak_requesters.max(req_len);
+                shard.requester_count.store(req_len, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            st.endpoints
+                .insert(actor_id, EndpointEntry::TypedActor(response_target));
+            let ep_len = st.endpoints.len();
+            st.peak_endpoints = st.peak_endpoints.max(ep_len);
+            shard.endpoint_count.store(ep_len, Ordering::Release);
+            had_req
+        };
+        if registered_requester {
+            // Pair with `snapshot_active_requesters`'s leading `fence(SeqCst)` so
+            // a subsequent `is_shutting_down()` / `conn.is_closed()` Acquire load
+            // cannot both miss shutdown/close AND have the sweep skip this shard
+            // via `requester_count.load(Acquire) == 0` on weak-memory CPUs (`REG-B4`).
+            fence(Ordering::SeqCst);
         }
-        st.endpoints
-            .insert(actor_id, EndpointEntry::TypedActor(response_target));
-        let ep_len = st.endpoints.len();
-        st.peak_endpoints = st.peak_endpoints.max(ep_len);
-        shard.endpoint_count.store(ep_len, Ordering::Release);
     }
 
     /// Lazily records a typed local actor in its shard's `active_requesters`
@@ -161,18 +174,26 @@ impl EndpointDirectory {
         response_target: LocalWeakHeader,
         requester: Arc<LocalRequesterCell>,
     ) {
-        let shard = self.shard(actor_id);
-        let mut st = shard.state.write().unwrap_or_else(|p| p.into_inner());
-        if !st.endpoints.contains_key(&actor_id) {
-            return;
+        let inserted = {
+            let shard = self.shard(actor_id);
+            let mut st = shard.state.write().unwrap_or_else(|p| p.into_inner());
+            if !st.endpoints.contains_key(&actor_id) {
+                false
+            } else {
+                st.active_requesters.insert(
+                    actor_id,
+                    ActiveRequesterEntry::Typed(response_target, requester),
+                );
+                let req_len = st.active_requesters.len();
+                st.peak_requesters = st.peak_requesters.max(req_len);
+                shard.requester_count.store(req_len, Ordering::Release);
+                true
+            }
+        };
+        if inserted {
+            // Symmetric Dekker fence paired with `snapshot_active_requesters` (`REG-B4`).
+            fence(Ordering::SeqCst);
         }
-        st.active_requesters.insert(
-            actor_id,
-            ActiveRequesterEntry::Typed(response_target, requester),
-        );
-        let req_len = st.active_requesters.len();
-        st.peak_requesters = st.peak_requesters.max(req_len);
-        shard.requester_count.store(req_len, Ordering::Release);
     }
 
     /// Registers a protocol-less external endpoint (`AsyncClient` / `ScopedActor`)
@@ -180,20 +201,24 @@ impl EndpointDirectory {
     #[allow(dead_code)]
     pub(crate) fn register_external<E: ResponseEndpoint>(&self, actor_id: ActorId, target: E) {
         let response_target: Arc<dyn ResponseEndpoint> = Arc::new(target);
-        let shard = self.shard(actor_id);
-        let mut st = shard.state.write().unwrap_or_else(|p| p.into_inner());
-        st.active_requesters.insert(
-            actor_id,
-            ActiveRequesterEntry::External(Arc::clone(&response_target)),
-        );
-        st.endpoints
-            .insert(actor_id, EndpointEntry::External { response_target });
-        let req_len = st.active_requesters.len();
-        let ep_len = st.endpoints.len();
-        st.peak_requesters = st.peak_requesters.max(req_len);
-        st.peak_endpoints = st.peak_endpoints.max(ep_len);
-        shard.requester_count.store(req_len, Ordering::Release);
-        shard.endpoint_count.store(ep_len, Ordering::Release);
+        {
+            let shard = self.shard(actor_id);
+            let mut st = shard.state.write().unwrap_or_else(|p| p.into_inner());
+            st.active_requesters.insert(
+                actor_id,
+                ActiveRequesterEntry::External(Arc::clone(&response_target)),
+            );
+            st.endpoints
+                .insert(actor_id, EndpointEntry::External { response_target });
+            let req_len = st.active_requesters.len();
+            let ep_len = st.endpoints.len();
+            st.peak_requesters = st.peak_requesters.max(req_len);
+            st.peak_endpoints = st.peak_endpoints.max(ep_len);
+            shard.requester_count.store(req_len, Ordering::Release);
+            shard.endpoint_count.store(ep_len, Ordering::Release);
+        }
+        // Symmetric Dekker fence paired with `snapshot_active_requesters` (`REG-B4`).
+        fence(Ordering::SeqCst);
     }
 
     /// Removes `actor_id` when the endpoint exits (dropping any removed entry
@@ -296,6 +321,11 @@ impl EndpointDirectory {
     /// Collects a snapshot of all currently active requester endpoints across
     /// non-empty shards (skipping empty shards lock-free via `requester_count`).
     fn snapshot_active_requesters(&self) -> ActiveRequesterSnapshot {
+        // Symmetric Dekker fence paired with requester registration (`REG-B4`) so
+        // callers that published `SYS_SHUTDOWN` or `CONN_CLOSED_BIT` before calling
+        // `fail_all_pending` / `fail_requests_for_peer_incarnation` cannot skip a
+        // newly populated shard while the requester also missed shutdown/close.
+        fence(Ordering::SeqCst);
         let mut typed_targets = Vec::new();
         let mut external_targets = Vec::new();
         for shard in self.shards.iter() {

@@ -16,7 +16,7 @@ use crate::error::{ActorError, ErrorCode, RequestError, SendError};
 use crate::id::{ActorAddr, Timeout};
 use crate::mailbox::Priority;
 use crate::request::MessageId;
-use crate::request::fan_out::{BlockingFanOutRequest, BlockingFanOutSlot};
+use crate::request::fan_out::{BlockingFanOutRequest, BlockingFanOutSlot, SmallFanOutIds};
 use crate::request::pending::QuotaClass;
 use crate::request::promise::RawReplyRoute;
 use crate::runtime::control_block::LocalStrongKeepalive;
@@ -45,6 +45,12 @@ pub(crate) trait BlockingMailEndpoint {
     fn schedule_timeout(
         &self,
         message_id: MessageId,
+        priority: Priority,
+        deadline: Instant,
+    ) -> Scheduled;
+    fn schedule_fan_out_timeout(
+        &self,
+        message_ids: SmallFanOutIds,
         priority: Priority,
         deadline: Instant,
     ) -> Scheduled;
@@ -464,7 +470,7 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
         // `M::clone()` or `RequestMessage::into_protocol()` panics mid-loop!
         struct BlockingFanOutGuard<'a, R: Send + 'static> {
             requester: &'a crate::actor::context::LocalRequesterCell,
-            unassigned: std::collections::VecDeque<MessageId>,
+            unassigned: SmallFanOutIds,
             dispatched: Vec<BlockingFanOutSlot<R>>,
             committed: bool,
         }
@@ -486,7 +492,7 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
 
         let mut guard = BlockingFanOutGuard::<T::Reply> {
             requester,
-            unassigned: std::collections::VecDeque::with_capacity(targets.len()),
+            unassigned: SmallFanOutIds::with_capacity(targets.len()),
             dispatched: Vec::with_capacity(targets.len()),
             committed: false,
         };
@@ -521,6 +527,11 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
         let sender = Some(self.endpoint.sender_addr());
         let last_idx = targets.len() - 1;
         let mut msg_opt = Some(self.msg);
+        let mut timeout_mids = if timeout_deadline.is_some() {
+            Some(SmallFanOutIds::with_capacity(targets.len()))
+        } else {
+            None
+        };
 
         for (idx, target) in targets.iter().enumerate() {
             let target_addr = target.target_addr();
@@ -566,12 +577,10 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
                 continue;
             }
 
-            if let Some(deadline) = timeout_deadline {
-                let sched = self.endpoint.schedule_timeout(mid, priority, deadline);
-                requester.attach_timeout(mid, sched);
-            }
-
             let committed_mid = single_guard.mid.take().expect("mid still armed");
+            if let Some(ref mut mids) = timeout_mids {
+                mids.push_back(committed_mid);
+            }
             guard.dispatched.push(BlockingFanOutSlot::Pending {
                 message_id: committed_mid,
                 #[cfg(feature = "remote")]
@@ -581,9 +590,22 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
             });
         }
 
+        // Schedule ONE shared timeout timer across all dispatched slots (`REQ-P2`).
+        let shared_timeout = if let Some(deadline) = timeout_deadline
+            && let Some(mids) = timeout_mids
+            && !mids.is_empty()
+        {
+            Some(
+                self.endpoint
+                    .schedule_fan_out_timeout(mids, priority, deadline),
+            )
+        } else {
+            None
+        };
+
         guard.committed = true;
         let slots = std::mem::take(&mut guard.dispatched);
-        BlockingFanOutRequest::from_slots(self.endpoint, slots)
+        BlockingFanOutRequest::from_slots(self.endpoint, slots, shared_timeout)
     }
 }
 
@@ -799,15 +821,20 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
         let priority = self.priority;
         let sender = Some(self.endpoint.sender_addr());
         let clock = sys.clock();
-        let reply_route = self
+        // Keep the reply route dormant until the delivery timer actually fires
+        // so early cancel or `ActorSystem::shutdown()` (`clk.stop()`) never
+        // bounces a spurious `ReceiverDown` (`REQ-B1`).
+        let dormant_route = self
             .endpoint
-            .make_reply_route(mid, Some(target_addr), priority);
+            .make_reply_route(mid, Some(target_addr), priority)
+            .into_dormant();
 
         let delivery_sched = if self.weak_receiver {
             let weak_target = target.downgrade_request();
             clock.schedule(
                 deadline,
                 Box::new(move || {
+                    let reply_route = dormant_route.arm();
                     if let Some(strong_target) = weak_target.upgrade() {
                         if let Err((req_err, Some(route))) =
                             strong_target.try_push_request(sender, reply_route, mid, priority, msg)
@@ -824,6 +851,7 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
             clock.schedule(
                 deadline,
                 Box::new(move || {
+                    let reply_route = dormant_route.arm();
                     if let Err((req_err, Some(route))) =
                         strong_target.try_push_request(sender, reply_route, mid, priority, msg)
                     {
@@ -839,6 +867,14 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
                 .endpoint
                 .schedule_timeout(mid, priority, timeout_deadline);
             requester.attach_timeout(mid, timeout_sched);
+        }
+
+        // Re-check `is_fully_shutdown()` after attaching timers so a delayed
+        // request racing with `clk.stop() + SYS_SHUTDOWN + fail_all_pending`
+        // never hangs forever on cancelled timers (`REQ-B1`).
+        if sys.is_fully_shutdown() {
+            drop(slot_guard);
+            return BlockingRequestHandle::immediate_err(RequestError::SystemShutdown);
         }
 
         let _ = slot_guard.mid.take();

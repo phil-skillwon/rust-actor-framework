@@ -671,6 +671,15 @@ impl AsyncClientInner {
         }
     }
 
+    #[inline]
+    fn is_slot_pending(&self, id: MessageId) -> bool {
+        let Some(shard_mu) = self.shard_for(id) else {
+            return false;
+        };
+        let shard = shard_mu.lock().unwrap_or_else(|p| p.into_inner());
+        shard.get(id).is_some_and(|slot| slot.outcome.is_none())
+    }
+
     fn cancel_request(&self, id: MessageId) {
         let Some(shard_mu) = self.shard_for(id) else {
             return;
@@ -1612,7 +1621,7 @@ impl<'a, M> ClientMailBuilder<'a, M> {
         // or `RequestMessage::into_protocol()` panics mid-dispatch!
         struct ClientAllocatedRollback<'a> {
             inner: &'a AsyncClientInner,
-            ids: std::collections::VecDeque<MessageId>,
+            ids: crate::request::fan_out::SmallFanOutIds,
         }
         impl Drop for ClientAllocatedRollback<'_> {
             fn drop(&mut self) {
@@ -1625,7 +1634,7 @@ impl<'a, M> ClientMailBuilder<'a, M> {
         // 1. Atomic quota pre-allocation for all `targets.len()` slots.
         let mut allocated = ClientAllocatedRollback {
             inner: self.inner,
-            ids: std::collections::VecDeque::with_capacity(targets.len()),
+            ids: crate::request::fan_out::SmallFanOutIds::with_capacity(targets.len()),
         };
         for target in targets {
             let target_addr = target.target_addr();
@@ -1651,6 +1660,13 @@ impl<'a, M> ClientMailBuilder<'a, M> {
         let last_idx = targets.len() - 1;
         let mut msg_opt = Some(self.msg);
         let mut fan_out = crate::request::AsyncFanOutRequest::with_capacity(targets.len());
+        let mut timeout_mids = if timeout_deadline.is_some() {
+            Some(crate::request::fan_out::SmallFanOutIds::with_capacity(
+                targets.len(),
+            ))
+        } else {
+            None
+        };
 
         for (idx, target) in targets.iter().enumerate() {
             let target_addr = target.target_addr();
@@ -1695,26 +1711,10 @@ impl<'a, M> ClientMailBuilder<'a, M> {
                 continue;
             }
 
-            if let Some(deadline) = timeout_deadline {
-                let clock = self.inner.system.clock();
-                let weak_client = Arc::downgrade(self.inner);
-                let sched = clock.schedule(
-                    deadline,
-                    Box::new(move || {
-                        if let Some(client) = weak_client.upgrade() {
-                            client.push_router_event(RouterEvent::Response(ResponseEnvelope::new(
-                                mid,
-                                None,
-                                priority,
-                                Err(RequestError::Timeout),
-                            )));
-                        }
-                    }),
-                );
-                self.inner.attach_timeout(mid, sched);
-            }
-
             let committed_mid = slot_guard.mid.take().expect("mid still armed");
+            if let Some(ref mut mids) = timeout_mids {
+                mids.push_back(committed_mid);
+            }
             self.inner.inc_keepalive();
             fan_out.push_client_slot(ClientRequestFuture::pending(
                 Arc::clone(self.inner),
@@ -1722,6 +1722,36 @@ impl<'a, M> ClientMailBuilder<'a, M> {
                 #[cfg(feature = "remote")]
                 target.remote_reply_decoder(),
             ));
+        }
+
+        // Schedule ONE shared timeout timer for all dispatched fan-out slots
+        // instead of `N` individual timers (`REQ-P2`).
+        if let Some(deadline) = timeout_deadline
+            && let Some(mut mids) = timeout_mids
+            && !mids.is_empty()
+        {
+            let clock = self.inner.system.clock();
+            let weak_client = Arc::downgrade(self.inner);
+            let sched = clock.schedule(
+                deadline,
+                Box::new(move || {
+                    if let Some(client) = weak_client.upgrade() {
+                        while let Some(mid) = mids.pop_front() {
+                            if client.is_slot_pending(mid) {
+                                client.push_router_event(RouterEvent::Response(
+                                    ResponseEnvelope::new(
+                                        mid,
+                                        None,
+                                        priority,
+                                        Err(RequestError::Timeout),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }),
+            );
+            fan_out.set_shared_timeout(sched);
         }
 
         fan_out
@@ -1882,22 +1912,47 @@ impl<'a, M> ClientDelayedMailBuilder<'a, M> {
             Err(err) => return ClientRequestFuture::immediate_err(err),
         };
 
+        // RAII guard ensures `mid` (Scheduled quota and any attached delivery
+        // timer) is cancelled cleanly if a custom `Clock::schedule` panics or
+        // if `is_fully_shutdown()` triggers right after scheduling (`REQ-B1`).
+        struct DelayedClientSlotGuard<'a> {
+            inner: &'a AsyncClientInner,
+            mid: Option<MessageId>,
+        }
+        impl Drop for DelayedClientSlotGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.mid.take() {
+                    self.inner.cancel_request(id);
+                }
+            }
+        }
+        let mut slot_guard = DelayedClientSlotGuard {
+            inner: self.inner,
+            mid: Some(mid),
+        };
+
         let priority = self.priority;
-        let sender = Some(self.inner.addr);
+        let original_sender = self.inner.addr;
+        let sender = Some(original_sender);
         let clock = self.inner.system.clock();
-        let reply_route = RawReplyRoute::new(ClientReplySink {
-            weak_client: Arc::downgrade(self.inner),
-            message_id: mid,
-            original_sender: self.inner.addr,
-            responder: Some(target_addr),
-            priority,
-        });
+        // Construct `RawReplyRoute` lazily INSIDE the timer closure ONLY when
+        // delivery actually fires (`REQ-B1`), avoiding `Box<ClientReplySink>`
+        // allocation on early cancel, spurious `ReceiverDown` router events,
+        // and `clk.stop()` overwriting `SystemShutdown` during shutdown!
+        let weak_reply_client = Arc::downgrade(self.inner);
 
         let delivery_sched = if self.weak_receiver {
             let weak_target = target.downgrade_request();
             clock.schedule(
                 deadline,
                 Box::new(move || {
+                    let reply_route = RawReplyRoute::new(ClientReplySink {
+                        weak_client: weak_reply_client,
+                        message_id: mid,
+                        original_sender,
+                        responder: Some(target_addr),
+                        priority,
+                    });
                     if let Some(strong_target) = weak_target.upgrade() {
                         if let Err((req_err, Some(route))) =
                             strong_target.try_push_request(sender, reply_route, mid, priority, msg)
@@ -1914,6 +1969,13 @@ impl<'a, M> ClientDelayedMailBuilder<'a, M> {
             clock.schedule(
                 deadline,
                 Box::new(move || {
+                    let reply_route = RawReplyRoute::new(ClientReplySink {
+                        weak_client: weak_reply_client,
+                        message_id: mid,
+                        original_sender,
+                        responder: Some(target_addr),
+                        priority,
+                    });
                     if let Err((req_err, Some(route))) =
                         strong_target.try_push_request(sender, reply_route, mid, priority, msg)
                     {
@@ -1942,6 +2004,15 @@ impl<'a, M> ClientDelayedMailBuilder<'a, M> {
             self.inner.attach_timeout(mid, timeout_sched);
         }
 
+        // Re-check `is_fully_shutdown()` AFTER attaching timers so a delayed
+        // request racing with `clk.stop() + SYS_SHUTDOWN + fail_all_pending`
+        // never hangs forever on cancelled timers (`REQ-B1`).
+        if self.inner.system.is_fully_shutdown() {
+            drop(slot_guard);
+            return ClientRequestFuture::immediate_err(RequestError::SystemShutdown);
+        }
+
+        let _ = slot_guard.mid.take();
         self.inner.inc_keepalive();
         ClientRequestFuture::pending(
             Arc::clone(self.inner),

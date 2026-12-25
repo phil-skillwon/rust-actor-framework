@@ -226,6 +226,16 @@ impl RawReplyRoute {
         let _ = self.sink.take();
     }
 
+    /// Transfers this route's sink into an unarmed [`DormantReplyRoute`] that
+    /// drops silently without bouncing `ReceiverDown` until explicitly armed
+    /// when a delayed request timer actually fires (`REQ-B1`).
+    #[inline]
+    pub(crate) fn into_dormant(mut self) -> DormantReplyRoute {
+        DormantReplyRoute {
+            sink: self.sink.take(),
+        }
+    }
+
     /// Delivers a typed reply value `R` to the requester, consuming this route.
     #[inline]
     pub fn deliver<R: Send + 'static>(mut self, value: R) {
@@ -259,6 +269,26 @@ impl fmt::Debug for RawReplyRoute {
     }
 }
 
+/// Unarmed reply route held inside delayed-request delivery timers (`REQ-B1`).
+///
+/// Dropping a `DormantReplyRoute` before the timer fires (on cancellation or
+/// `ActorSystem::shutdown()` clock teardown) does **nothing**: it never pushes
+/// a spurious `RequestError::ReceiverDown` envelope or wakes the requester.
+/// Calling [`Self::arm`] when the timer fires converts it in O(1) into a live
+/// [`RawReplyRoute`].
+pub(crate) struct DormantReplyRoute {
+    sink: Option<Box<dyn ReplySink>>,
+}
+
+impl DormantReplyRoute {
+    #[inline]
+    pub(crate) fn arm(mut self) -> RawReplyRoute {
+        RawReplyRoute {
+            sink: self.sink.take(),
+        }
+    }
+}
+
 /// Typed, single-shot promise transferring reply responsibility for an in-flight
 /// request.
 ///
@@ -268,6 +298,54 @@ impl fmt::Debug for RawReplyRoute {
 /// - Dropping an unfulfilled promise automatically sends
 ///   `Err(RequestError::BrokenPromise)` back to the requester.
 /// - Movable across Tokio tasks (`Send`), not `Sync`.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Compute(u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.request.promise")]
+/// enum ComputeProto {
+///     #[request(reply = u32, deferred)]
+///     Compute(Compute),
+/// }
+///
+/// struct ComputeActor;
+/// impl Actor for ComputeActor { type Protocol = ComputeProto; }
+/// impl ComputeProtoHandler for ComputeActor {
+///     fn handle_compute(
+///         &mut self,
+///         _ctx: &mut Context<Self>,
+///         msg: Compute,
+///         promise: ResponsePromise<u32>,
+///     ) {
+///         promise.deliver(msg.0 + 1);
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys.spawn_ready(ComputeActor).await.unwrap();
+///     let client = sys.async_client();
+///     let reply = client
+///         .mail(Compute(41))
+///         .request(&actor, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(reply, 42);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct ResponsePromise<R: Send + 'static> {
     route: Option<RawReplyRoute>,
     _marker: PhantomData<fn(R)>,

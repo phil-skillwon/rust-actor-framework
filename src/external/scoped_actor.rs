@@ -806,6 +806,34 @@ impl BlockingMailEndpoint for ScopedActor {
         )
     }
 
+    fn schedule_fan_out_timeout(
+        &self,
+        mut message_ids: crate::request::fan_out::SmallFanOutIds,
+        priority: Priority,
+        deadline: Instant,
+    ) -> Scheduled {
+        let weak_inbox = Arc::downgrade(&self.inbox);
+        let weak_req = Arc::downgrade(&self.requester);
+        self.system.clock().schedule(
+            deadline,
+            Box::new(move || {
+                if let Some(inbox) = weak_inbox.upgrade() {
+                    let req_opt = weak_req.upgrade();
+                    while let Some(mid) = message_ids.pop_front() {
+                        if req_opt.as_ref().is_none_or(|r| r.is_slot_pending(mid)) {
+                            inbox.push_response(ResponseEnvelope::new(
+                                mid,
+                                None,
+                                priority,
+                                Err(RequestError::Timeout),
+                            ));
+                        }
+                    }
+                }
+            }),
+        )
+    }
+
     fn wait_for_response(
         &self,
         message_id: MessageId,

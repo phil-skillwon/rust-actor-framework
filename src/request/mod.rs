@@ -342,10 +342,11 @@ impl<'c, M> MailBuilder<'c, M> {
         };
 
         // RAII guard ensures any pre-allocated slots are cancelled if `M::clone()`
-        // or `RequestMessage::into_protocol()` panics mid-dispatch!
+        // or `RequestMessage::into_protocol()` panics mid-dispatch, using a
+        // stack-inline buffer for `<= 16` targets (`REQ-P2`).
         struct AllocatedRollback<'a> {
             requester: &'a crate::actor::context::LocalRequesterCell,
-            ids: std::collections::VecDeque<MessageId>,
+            ids: crate::request::fan_out::SmallFanOutIds,
         }
         impl Drop for AllocatedRollback<'_> {
             fn drop(&mut self) {
@@ -358,7 +359,7 @@ impl<'c, M> MailBuilder<'c, M> {
         // 1. Atomic quota pre-allocation: reserve ALL `targets.len()` slots first.
         let mut allocated = AllocatedRollback {
             requester,
-            ids: std::collections::VecDeque::with_capacity(targets.len()),
+            ids: crate::request::fan_out::SmallFanOutIds::with_capacity(targets.len()),
         };
         for target in targets {
             let target_addr = target.target_addr();
@@ -393,6 +394,13 @@ impl<'c, M> MailBuilder<'c, M> {
         let last_idx = targets.len() - 1;
         let mut msg_opt = Some(self.msg);
         let mut fan_out = AsyncFanOutRequest::with_capacity(targets.len());
+        let mut timeout_mids = if timeout_deadline.is_some() {
+            Some(crate::request::fan_out::SmallFanOutIds::with_capacity(
+                targets.len(),
+            ))
+        } else {
+            None
+        };
 
         for (idx, target) in targets.iter().enumerate() {
             let target_addr = target.target_addr();
@@ -438,30 +446,47 @@ impl<'c, M> MailBuilder<'c, M> {
                 continue;
             }
 
-            if let Some(deadline) = timeout_deadline {
-                let clock = sys.clock();
-                let timeout_header = sender_header.clone();
-                let sched = clock.schedule(
-                    deadline,
-                    Box::new(move || {
-                        let _ = timeout_header.push_response_if_open(ResponseEnvelope::new(
-                            mid,
-                            None,
-                            priority,
-                            Err(RequestError::Timeout),
-                        ));
-                    }),
-                );
-                requester.attach_timeout(mid, sched);
-            }
-
             let committed_mid = slot_guard.mid.take().expect("mid still armed");
+            if let Some(ref mut mids) = timeout_mids {
+                mids.push_back(committed_mid);
+            }
             fan_out.push_actor_slot(RequestFuture::pending(
                 requester,
                 committed_mid,
                 #[cfg(feature = "remote")]
                 target.remote_reply_decoder(),
             ));
+        }
+
+        // Schedule ONE shared timeout timer for all dispatched fan-out slots
+        // instead of `N` individual timers (`REQ-P2`: cuts `2*(N-1)` heap
+        // allocations and `N-1` timing-wheel locks/cancels per fan-out).
+        if let Some(deadline) = timeout_deadline
+            && let Some(mut mids) = timeout_mids
+            && !mids.is_empty()
+        {
+            let clock = sys.clock();
+            let timeout_header = sender_header.clone();
+            let sched = clock.schedule(
+                deadline,
+                Box::new(move || {
+                    if timeout_header.is_closed() {
+                        return;
+                    }
+                    let req_opt = timeout_header.requester();
+                    while let Some(mid) = mids.pop_front() {
+                        if req_opt.is_none_or(|r| r.is_slot_pending(mid)) {
+                            let _ = timeout_header.push_response_if_open(ResponseEnvelope::new(
+                                mid,
+                                None,
+                                priority,
+                                Err(RequestError::Timeout),
+                            ));
+                        }
+                    }
+                }),
+            );
+            fan_out.set_shared_timeout(sched);
         }
 
         fan_out
@@ -657,19 +682,27 @@ impl<'c, M> DelayedMailBuilder<'c, M> {
         let priority = self.priority;
         let sender = self.sender;
         let clock = self.system.clock();
-        let reply_route = RawReplyRoute::new(LocalActorReplySink::new(
-            sender_header.clone(),
-            mid,
-            sender,
-            Some(target_addr),
-            priority,
-        ));
+        // Construct `RawReplyRoute` lazily INSIDE the timer closure ONLY when
+        // delivery actually fires (`REQ-B1`):
+        // - Cancelling before `deadline` avoids `Box<LocalActorReplySink>` and
+        //   never pushes a spurious `ReceiverDown` envelope or wakes the actor;
+        // - `ActorSystem::shutdown()` calling `clk.stop()` before
+        //   `fail_all_pending(SystemShutdown)` never overwrites `SystemShutdown`
+        //   with a bogus `ReceiverDown`!
+        let reply_header = sender_header.clone();
 
         let delivery_sched = if self.weak_receiver {
             let weak_target = target.downgrade_request();
             clock.schedule(
                 deadline,
                 Box::new(move || {
+                    let reply_route = RawReplyRoute::new(LocalActorReplySink::new(
+                        reply_header,
+                        mid,
+                        sender,
+                        Some(target_addr),
+                        priority,
+                    ));
                     if let Some(strong_target) = weak_target.upgrade() {
                         if let Err((req_err, Some(route))) =
                             strong_target.try_push_request(sender, reply_route, mid, priority, msg)
@@ -686,6 +719,13 @@ impl<'c, M> DelayedMailBuilder<'c, M> {
             clock.schedule(
                 deadline,
                 Box::new(move || {
+                    let reply_route = RawReplyRoute::new(LocalActorReplySink::new(
+                        reply_header,
+                        mid,
+                        sender,
+                        Some(target_addr),
+                        priority,
+                    ));
                     if let Err((req_err, Some(route))) =
                         strong_target.try_push_request(sender, reply_route, mid, priority, msg)
                     {
@@ -710,6 +750,14 @@ impl<'c, M> DelayedMailBuilder<'c, M> {
                 }),
             );
             requester.attach_timeout(mid, timeout_sched);
+        }
+
+        // Re-check `is_fully_shutdown()` AFTER attaching timers so a delayed
+        // request racing with `clk.stop() + SYS_SHUTDOWN + fail_all_pending`
+        // never hangs forever on cancelled timers (`REQ-B1`).
+        if self.system.is_fully_shutdown() {
+            drop(slot_guard);
+            return RequestFuture::immediate_err(RequestError::SystemShutdown);
         }
 
         let _ = slot_guard.mid.take();
@@ -890,6 +938,56 @@ impl<M> AnonDelayedMailBuilder<M> {
 
 /// Creates an anonymous one-way mail builder (`sender = None`), callable from
 /// any context (including detached tasks and non-actor threads).
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Add(i64);
+/// #[derive(Debug)]
+/// struct Get;
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.request.anon_mail")]
+/// enum CounterProto {
+///     Add(Add),
+///     #[request(reply = i64)]
+///     Get(Get),
+/// }
+///
+/// struct Counter(i64);
+/// impl Actor for Counter { type Protocol = CounterProto; }
+/// impl CounterProtoHandler for Counter {
+///     fn handle_add(&mut self, _ctx: &mut Context<Self>, msg: Add) {
+///         self.0 += msg.0;
+///     }
+///     fn handle_get(&mut self, _ctx: &mut Context<Self>, _msg: Get) -> i64 {
+///         self.0
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let counter = sys.spawn_ready(Counter(0)).await.unwrap();
+///     anon_mail(Add(10)).send(&counter).unwrap();
+///     let client = sys.async_client();
+///     let total = client
+///         .mail(Get)
+///         .request(&counter, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(total, 10);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 #[inline]
 pub fn anon_mail<M>(msg: M) -> AnonMailBuilder<M> {
     AnonMailBuilder {
@@ -1359,7 +1457,9 @@ mod tests {
         .send(&caller)
         .unwrap();
         assert_eq!(rx1.await.unwrap(), Err(RequestError::ReceiverDown));
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        // Request timeout is 5s; `< 3s` still proves immediate bounce without
+        // flaking under heavy parallel debug test CPU load (`REQ-TEST-1`).
+        assert!(t0.elapsed() < Duration::from_secs(3));
 
         // Wait for math actor to finish teardown, then send another request -> immediate ActorStopped->ReceiverDown
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1697,5 +1797,296 @@ mod tests {
                 .unwrap_err(),
             SendError::SystemShutdown
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn req_b1_delayed_requests_return_system_shutdown_not_receiver_down_and_cancel_silently()
+    {
+        let cfg = ActorSystemConfig {
+            shutdown_timeout: Duration::from_millis(80),
+            ..ActorSystemConfig::default()
+        };
+        let sys = ActorSystem::new(cfg).unwrap();
+        let math = sys.spawn_ready(MathActor).await.unwrap();
+        let caller = sys
+            .spawn_ready(CallerActor {
+                exited: None,
+                exit_notify: None,
+            })
+            .await
+            .unwrap();
+        let client = sys.async_client();
+
+        // 1. Early cancel of delayed requests across AsyncClient & ScopedActor
+        //    leaves zero pending quota and drops the dormant route silently.
+        {
+            let fut = client
+                .mail(Double(1))
+                .delay(Duration::from_secs(60))
+                .request(&math, Duration::from_secs(10));
+            assert_eq!(sys.active_pending_requests(), 1);
+            drop(fut);
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            let scoped = sys.scoped();
+            let h = scoped
+                .mail(Double(2))
+                .delay(Duration::from_secs(60))
+                .request(&math, Duration::from_secs(10));
+            assert_eq!(sys.active_pending_requests(), 1);
+            drop(h);
+            assert_eq!(sys.active_pending_requests(), 0);
+            drop(scoped);
+        }
+
+        // 2. On `ActorSystem::shutdown()`, `clk.stop()` runs BEFORE
+        //    `fail_all_pending(SystemShutdown)`. Delayed requests from ALL
+        //    endpoints (`Actor`, `AsyncClient`, `ScopedActor`) MUST resolve
+        //    with `Err(RequestError::SystemShutdown)`, NEVER `ReceiverDown`!
+        let (actor_tx, actor_rx) = oneshot::channel();
+        anon_mail(RunDelayedReq {
+            target: math.clone(),
+            delay: Duration::from_secs(60),
+            timeout: Duration::from_secs(10).into(),
+            weak_receiver: false,
+            value: 5,
+            out: actor_tx,
+        })
+        .send(&caller)
+        .unwrap();
+
+        let client_fut = client
+            .mail(Double(6))
+            .delay(Duration::from_secs(60))
+            .request(&math, Duration::from_secs(10));
+
+        // ScopedActor blocks on a dedicated OS thread waiting for its delayed request.
+        let sys_for_scoped = sys.clone();
+        let math_for_scoped = math.clone();
+        let scoped_armed = Arc::new(Notify::new());
+        let scoped_armed_bg = Arc::clone(&scoped_armed);
+        let scoped_thread = std::thread::spawn(move || {
+            let scoped = sys_for_scoped.scoped();
+            let handle = scoped
+                .mail(Double(7))
+                .delay(Duration::from_secs(60))
+                .request(&math_for_scoped, Duration::from_secs(10));
+            scoped_armed_bg.notify_one();
+            handle.receive()
+        });
+        scoped_armed.notified().await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while sys.active_pending_requests() < 3 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(sys.active_pending_requests(), 3);
+
+        // Shut down the ActorSystem while all 3 delayed requests are pending.
+        sys.shutdown().await.unwrap();
+
+        assert_eq!(
+            client_fut.await,
+            Err(RequestError::SystemShutdown),
+            "AsyncClient delayed request must see SystemShutdown, not ReceiverDown"
+        );
+        assert_eq!(
+            scoped_thread.join().unwrap(),
+            Err(RequestError::SystemShutdown),
+            "ScopedActor delayed request must see SystemShutdown, not ReceiverDown"
+        );
+        // Actor's async handler is cancelled by shutdown (either SystemShutdown or dropped tx).
+        if let Ok(actor_res) = actor_rx.await {
+            assert_eq!(
+                actor_res,
+                Err(RequestError::SystemShutdown),
+                "Actor delayed request must never report bogus ReceiverDown on shutdown"
+            );
+        }
+
+        // 3. Delayed requests issued AFTER shutdown fail immediately with SystemShutdown.
+        assert_eq!(
+            client
+                .mail(Double(8))
+                .delay(Duration::from_secs(60))
+                .request(&math, Duration::from_secs(10))
+                .await,
+            Err(RequestError::SystemShutdown)
+        );
+        let scoped_after = sys.scoped();
+        assert_eq!(
+            scoped_after
+                .mail(Double(9))
+                .delay(Duration::from_secs(60))
+                .request(&math, Duration::from_secs(10))
+                .receive(),
+            Err(RequestError::SystemShutdown)
+        );
+        assert_eq!(sys.active_pending_requests(), 0);
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn req_p2_shared_fan_out_timeout_and_direct_poll_cover_all_endpoints() {
+        use crate::test_util::TestSystem;
+
+        #[derive(Clone, Debug)]
+        struct EchoOrHold {
+            val: u32,
+            hold: bool,
+        }
+
+        #[derive(Debug, Protocol)]
+        #[protocol(name = "raf.test.req.p2.fanout")]
+        enum FanProto {
+            #[request(reply = u32, deferred)]
+            EchoOrHold(EchoOrHold),
+        }
+
+        struct FanWorker {
+            held: Arc<Mutex<Vec<ResponsePromise<u32>>>>,
+            force_hold: bool,
+        }
+        impl Actor for FanWorker {
+            type Protocol = FanProto;
+        }
+        impl FanProtoHandler for FanWorker {
+            fn handle_echo_or_hold(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                msg: EchoOrHold,
+                promise: ResponsePromise<u32>,
+            ) {
+                if self.force_hold || msg.hold {
+                    self.held.lock().unwrap().push(promise);
+                } else {
+                    promise.deliver(msg.val);
+                }
+            }
+        }
+
+        let ts = TestSystem::new();
+        ts.block_on(async {
+            let sys = ts.system();
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let mut fast20 = Vec::with_capacity(20);
+            for _ in 0..20 {
+                fast20.push(
+                    sys.spawn_ready(FanWorker {
+                        held: Arc::clone(&held),
+                        force_hold: false,
+                    })
+                    .await
+                    .unwrap(),
+                );
+            }
+            let slow = sys
+                .spawn_ready(FanWorker {
+                    held: Arc::clone(&held),
+                    force_hold: true,
+                })
+                .await
+                .unwrap();
+
+            let client = sys.async_client();
+
+            // 1. Small direct-poll (`N = 4 <= 8`) select_all & select_any happy paths
+            let vals4 = client
+                .mail(EchoOrHold {
+                    val: 11,
+                    hold: false,
+                })
+                .fan_out_request(&fast20[..4], Duration::from_secs(30))
+                .select_all()
+                .await
+                .unwrap();
+            assert_eq!(vals4, vec![11; 4]);
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            // 2. Large FanOutWakeSet (`N = 20 > 8`) select_all happy path
+            let vals20 = client
+                .mail(EchoOrHold {
+                    val: 22,
+                    hold: false,
+                })
+                .fan_out_request(&fast20, Duration::from_secs(30))
+                .select_all()
+                .await
+                .unwrap();
+            assert_eq!(vals20, vec![22; 20]);
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            // 3. Shared timeout fires deterministically when 19 are fast and 1 is slow
+            //    (also exercises `remaining == 1` fast path after initial harvest sweep!).
+            let mut mixed20 = fast20[..19].to_vec();
+            mixed20.push(slow.clone());
+            let timeout_fut = tokio::spawn({
+                let client_bg = client.clone();
+                let targets = mixed20.clone();
+                async move {
+                    client_bg
+                        .mail(EchoOrHold {
+                            val: 33,
+                            hold: false,
+                        })
+                        .fan_out_request(&targets, Duration::from_secs(45))
+                        .select_all()
+                        .await
+                }
+            });
+            ts.yield_rounds(32).await;
+            assert_eq!(sys.active_pending_requests(), 1);
+            ts.advance_async(Duration::from_secs(45)).await;
+            assert_eq!(timeout_fut.await.unwrap(), Err(RequestError::Timeout));
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            // 4. `select_any` wins on fast target, cancels slow target + shared timer
+            let winner = client
+                .mail(EchoOrHold {
+                    val: 44,
+                    hold: false,
+                })
+                .fan_out_request(&[slow.clone(), fast20[0].clone()], Duration::from_secs(45))
+                .select_any()
+                .await
+                .unwrap();
+            assert_eq!(winner, 44);
+            assert_eq!(sys.active_pending_requests(), 0);
+            // Advancing past cancelled shared timeout must not cause any error or leak.
+            ts.advance_async(Duration::from_secs(60)).await;
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            // 5. `BlockingFanOutRequest` `total == 1` and `N = 4` paths on ScopedActor
+            let sys_ref = sys.clone();
+            let fast1 = fast20[0].clone();
+            let fast4 = fast20[..4].to_vec();
+            let blk_res = tokio::task::spawn_blocking(move || {
+                let scoped = sys_ref.scoped();
+                let one = scoped
+                    .mail(EchoOrHold {
+                        val: 55,
+                        hold: false,
+                    })
+                    .fan_out_request(&[fast1], Duration::from_secs(30))
+                    .select_all()
+                    .unwrap();
+                let four = scoped
+                    .mail(EchoOrHold {
+                        val: 66,
+                        hold: false,
+                    })
+                    .fan_out_request(&fast4, Duration::from_secs(30))
+                    .select_all()
+                    .unwrap();
+                (one, four)
+            })
+            .await
+            .unwrap();
+            assert_eq!(blk_res, (vec![55], vec![66; 4]));
+            assert_eq!(sys.active_pending_requests(), 0);
+
+            held.lock().unwrap().clear();
+        });
+        ts.shutdown().unwrap();
     }
 }

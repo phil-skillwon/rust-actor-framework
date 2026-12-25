@@ -30,6 +30,10 @@ enum RequestFutureState<'c> {
     Done,
 }
 
+#[cfg(feature = "remote")]
+pub(crate) type RemoteReplyDecodeFn<R> =
+    fn(&mut &[u8], &mut crate::codec::DecodeCtx<'_>) -> Result<R, ActorError>;
+
 /// Future returned by `ctx.mail(msg).request(&target, timeout)` (and its
 /// `.delay()` / `.at()` / `.urgent()` variants) inside an event-based actor.
 ///
@@ -44,10 +48,70 @@ enum RequestFutureState<'c> {
 /// - **`Send + Unpin`, non-`'static`**: safe across Tokio worker threads and
 ///   ergonomic with `tokio::join!`, yet statically prevented from escaping into
 ///   `ctx.spawn_detached(...)`.
-#[cfg(feature = "remote")]
-pub(crate) type RemoteReplyDecodeFn<R> =
-    fn(&mut &[u8], &mut crate::codec::DecodeCtx<'_>) -> Result<R, ActorError>;
-
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Square(u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.request.future.worker")]
+/// enum WorkerProto {
+///     #[request(reply = u32)]
+///     Square(Square),
+/// }
+///
+/// struct Worker;
+/// impl Actor for Worker { type Protocol = WorkerProto; }
+/// impl WorkerProtoHandler for Worker {
+///     fn handle_square(&mut self, _ctx: &mut Context<Self>, msg: Square) -> u32 {
+///         msg.0 * msg.0
+///     }
+/// }
+///
+/// #[derive(Debug)]
+/// struct AskWorker(ActorRef<WorkerProto>, u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.request.future.caller", async)]
+/// enum CallerProto {
+///     #[request(reply = u32)]
+///     AskWorker(AskWorker),
+/// }
+///
+/// struct Caller;
+/// impl Actor for Caller { type Protocol = CallerProto; }
+/// impl CallerProtoHandler for Caller {
+///     async fn handle_ask_worker(&mut self, ctx: &mut Context<Self>, msg: AskWorker) -> u32 {
+///         let fut: raf::RequestFuture<'_, u32> =
+///             ctx.mail(Square(msg.1)).request(&msg.0, Duration::from_secs(5));
+///         fut.await.unwrap()
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let worker = sys.spawn_ready(Worker).await.unwrap();
+///     let caller = sys.spawn_ready(Caller).await.unwrap();
+///     let client = sys.async_client();
+///     let ans = client
+///         .mail(AskWorker(worker, 9))
+///         .request(&caller, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(ans, 81);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct RequestFuture<'c, R: Send + 'static> {
     state: RequestFutureState<'c>,
     #[cfg(feature = "remote")]
@@ -89,6 +153,41 @@ impl<'c, R: Send + 'static> RequestFuture<'c, R> {
         }
     }
 
+    #[inline]
+    fn decode_outcome(
+        &self,
+        res: Result<Box<dyn std::any::Any + Send>, RequestError>,
+    ) -> Result<R, RequestError> {
+        match res {
+            Ok(boxed) => match boxed.downcast::<R>() {
+                Ok(val) => Ok(*val),
+                Err(_boxed) => {
+                    #[cfg(feature = "remote")]
+                    if let Ok(wire) = _boxed.downcast::<crate::remote::proxy::WireResponsePayload>()
+                        && let Some(decoder) = self.remote_decoder
+                    {
+                        let mut src: &[u8] = &wire.bytes;
+                        let mut dec = crate::codec::DecodeCtx::new(&wire.system)
+                            .with_backing_bytes(wire.bytes.clone());
+                        return match decoder(&mut src, &mut dec) {
+                            Ok(val) if src.is_empty() => Ok(val),
+                            Ok(_) => Err(RequestError::Failed(ActorError::with_message(
+                                ErrorCode::SerializationFailed,
+                                "trailing bytes in remote ResponseOk payload",
+                            ))),
+                            Err(err) => Err(RequestError::Failed(err)),
+                        };
+                    }
+                    Err(RequestError::Failed(ActorError::with_message(
+                        ErrorCode::ProtocolMismatch,
+                        "response payload type mismatch",
+                    )))
+                }
+            },
+            Err(err) => Err(err),
+        }
+    }
+
     /// Harvests the reply immediately if already available without allocating or
     /// registering a [`std::task::Waker`] (`R4-PERF-03`).
     pub(crate) fn try_take_ready(&mut self) -> Option<Result<R, RequestError>> {
@@ -104,35 +203,7 @@ impl<'c, R: Send + 'static> RequestFuture<'c, R> {
             } => {
                 let res = requester.try_take_ready_slot(*message_id)?;
                 self.state = RequestFutureState::Done;
-                Some(match res {
-                    Ok(boxed) => match boxed.downcast::<R>() {
-                        Ok(val) => Ok(*val),
-                        Err(_boxed) => {
-                            #[cfg(feature = "remote")]
-                            if let Ok(wire) =
-                                _boxed.downcast::<crate::remote::proxy::WireResponsePayload>()
-                                && let Some(decoder) = self.remote_decoder
-                            {
-                                let mut src: &[u8] = &wire.bytes;
-                                let mut dec = crate::codec::DecodeCtx::new(&wire.system)
-                                    .with_backing_bytes(wire.bytes.clone());
-                                return Some(match decoder(&mut src, &mut dec) {
-                                    Ok(val) if src.is_empty() => Ok(val),
-                                    Ok(_) => Err(RequestError::Failed(ActorError::with_message(
-                                        ErrorCode::SerializationFailed,
-                                        "trailing bytes in remote ResponseOk payload",
-                                    ))),
-                                    Err(err) => Err(RequestError::Failed(err)),
-                                });
-                            }
-                            Err(RequestError::Failed(ActorError::with_message(
-                                ErrorCode::ProtocolMismatch,
-                                "response payload type mismatch",
-                            )))
-                        }
-                    },
-                    Err(err) => Err(err),
-                })
+                Some(self.decode_outcome(res))
             }
             RequestFutureState::Done => None,
         }
@@ -158,40 +229,9 @@ impl<R: Send + 'static> Future for RequestFuture<'_, R> {
                 let mid = *message_id;
                 match req_ref.poll_slot(mid, cx) {
                     Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(boxed)) => {
+                    Poll::Ready(res) => {
                         this.state = RequestFutureState::Done;
-                        match boxed.downcast::<R>() {
-                            Ok(val) => Poll::Ready(Ok(*val)),
-                            Err(_boxed) => {
-                                #[cfg(feature = "remote")]
-                                if let Ok(wire) =
-                                    _boxed.downcast::<crate::remote::proxy::WireResponsePayload>()
-                                    && let Some(decoder) = this.remote_decoder
-                                {
-                                    let mut src: &[u8] = &wire.bytes;
-                                    let mut dec = crate::codec::DecodeCtx::new(&wire.system)
-                                        .with_backing_bytes(wire.bytes.clone());
-                                    return Poll::Ready(match decoder(&mut src, &mut dec) {
-                                        Ok(val) if src.is_empty() => Ok(val),
-                                        Ok(_) => {
-                                            Err(RequestError::Failed(ActorError::with_message(
-                                                ErrorCode::SerializationFailed,
-                                                "trailing bytes in remote ResponseOk payload",
-                                            )))
-                                        }
-                                        Err(err) => Err(RequestError::Failed(err)),
-                                    });
-                                }
-                                Poll::Ready(Err(RequestError::Failed(ActorError::with_message(
-                                    ErrorCode::ProtocolMismatch,
-                                    "response payload type mismatch",
-                                ))))
-                            }
-                        }
-                    }
-                    Poll::Ready(Err(err)) => {
-                        this.state = RequestFutureState::Done;
-                        Poll::Ready(Err(err))
+                        Poll::Ready(this.decode_outcome(res))
                     }
                 }
             }

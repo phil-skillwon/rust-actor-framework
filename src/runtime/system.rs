@@ -660,17 +660,19 @@ impl Drop for ActorSystem {
             let spawned = std::thread::Builder::new()
                 .name("raf-drop-reaper".to_owned())
                 .spawn(move || {
-                    driver_sys.inner.handle.block_on(async {
-                        while !driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
-                            let notified = driver_sys.inner.shutdown_done.notified();
-                            tokio::pin!(notified);
-                            notified.as_mut().enable();
-                            if driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
-                                break;
+                    if !driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
+                        driver_sys.inner.handle.block_on(async {
+                            while !driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
+                                let notified = driver_sys.inner.shutdown_done.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if driver_sys.inner.shutdown_completed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                notified.await;
                             }
-                            notified.await;
-                        }
-                    });
+                        });
+                    }
                     driver_sys.inner.retire_owned_runtime();
                 });
             if let Err(err) = spawned {

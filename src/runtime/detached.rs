@@ -4,7 +4,7 @@
 //! tracked here and uniformly aborted during step 4 (`Kill`) of
 //! `ActorSystem::shutdown`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -44,6 +44,23 @@ impl std::error::Error for TaskFailed {}
 /// Dropping a `DetachedHandle` detaches the task (it continues running until
 /// completion or system shutdown); call [`DetachedHandle::abort`] to cancel it
 /// early.
+///
+/// # Example
+///
+/// ```
+/// use raf::{ActorSystem, ActorSystemConfig};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let handle = sys.spawn_detached(std::future::pending::<()>());
+/// handle.abort();
+/// sys.block_on(async {
+///     while !handle.is_finished() {
+///         tokio::task::yield_now().await;
+///     }
+/// });
+/// assert!(handle.is_finished());
+/// sys.shutdown_blocking().unwrap();
+/// ```
 #[derive(Clone, Debug)]
 pub struct DetachedHandle {
     abort: Option<AbortHandle>,
@@ -103,10 +120,11 @@ impl<F: Future + Unpin> Future for CatchUnwindFuture<F> {
 
 #[derive(Debug, Default)]
 struct RegistryState {
-    tasks: HashMap<u64, AbortHandle>,
-    /// Task IDs whose cleanup guard ran before the spawner inserted `AbortHandle`
-    /// (e.g. instantaneous completion or synchronous drop on a shut-down runtime).
-    finished_early: HashSet<u64>,
+    tasks: HashMap<u64, Option<AbortHandle>>,
+    /// Monotonic generation bumped by `abort_all` / `close_and_abort_all` so
+    /// concurrent `spawn_*` calls that began before an abort cannot escape
+    /// cancellation (`RT-B3`).
+    abort_gen: u64,
     closed: bool,
 }
 
@@ -117,14 +135,13 @@ struct RegistryEntryGuard {
 
 impl Drop for RegistryEntryGuard {
     fn drop(&mut self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if st.tasks.remove(&self.id).is_none() && !st.closed {
-            st.finished_early.insert(self.id);
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.tasks.remove(&self.id);
         }
-        drop(st);
         crate::telemetry::detached_task_finished();
     }
 }
@@ -155,17 +172,24 @@ impl DetachedRegistry {
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed
-        {
-            drop(fut);
-            return DetachedHandle::already_finished();
-        }
-
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let spawn_gen = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.closed {
+                drop(st);
+                drop(fut);
+                return DetachedHandle::already_finished();
+            }
+            // Pre-register placeholder BEFORE `handle.spawn()` so `RegistryEntryGuard::drop`
+            // can never leak an entry even if the task finishes synchronously or
+            // `abort.is_finished()` flips true before the second lock (`RT-B3`).
+            st.tasks.insert(id, None);
+            st.abort_gen
+        };
+
         let state = Arc::clone(&self.state);
 
         // Construct the cleanup guard OUTSIDE `async move` so aborting the task
@@ -182,25 +206,7 @@ impl DetachedRegistry {
         });
         let abort = join.abort_handle();
 
-        let should_abort = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if st.finished_early.remove(&id) {
-                false
-            } else if st.closed {
-                true
-            } else if !abort.is_finished() {
-                st.tasks.insert(id, abort.clone());
-                false
-            } else {
-                false
-            }
-        };
-        if should_abort {
-            abort.abort();
-        }
+        self.finalize_spawn(id, spawn_gen, &abort);
         DetachedHandle::new(abort)
     }
 
@@ -239,20 +245,24 @@ impl DetachedRegistry {
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed
-        {
-            drop(fut);
-            let _deliver = CancelDeliverGuard {
-                id,
-                on_complete: Some(on_complete),
-                _marker: std::marker::PhantomData::<fn(T)>,
-            };
-            return DetachedHandle::already_finished();
-        }
+        let spawn_gen = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.closed {
+                drop(st);
+                drop(fut);
+                let _deliver = CancelDeliverGuard {
+                    id,
+                    on_complete: Some(on_complete),
+                    _marker: std::marker::PhantomData::<fn(T)>,
+                };
+                return DetachedHandle::already_finished();
+            }
+            st.tasks.insert(id, None);
+            st.abort_gen
+        };
 
         let state = Arc::clone(&self.state);
         // Construct BOTH RAII guards OUTSIDE `async move` so even an immediate
@@ -281,25 +291,7 @@ impl DetachedRegistry {
         });
         let abort = join.abort_handle();
 
-        let should_abort = {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if st.finished_early.remove(&id) {
-                false
-            } else if st.closed {
-                true
-            } else if !abort.is_finished() {
-                st.tasks.insert(id, abort.clone());
-                false
-            } else {
-                false
-            }
-        };
-        if should_abort {
-            abort.abort();
-        }
+        self.finalize_spawn(id, spawn_gen, &abort);
         DetachedHandle::new(abort)
     }
 
@@ -356,21 +348,25 @@ impl DetachedRegistry {
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed
-        {
-            drop(fut);
-            drop(deliver_async);
-            let _deliver = CancelDeliverGuard {
-                id,
-                callbacks: Some((map, on_cancel)),
-                _marker: std::marker::PhantomData::<fn(T) -> M>,
-            };
-            return DetachedHandle::already_finished();
-        }
+        let spawn_gen = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.closed {
+                drop(st);
+                drop(fut);
+                drop(deliver_async);
+                let _deliver = CancelDeliverGuard {
+                    id,
+                    callbacks: Some((map, on_cancel)),
+                    _marker: std::marker::PhantomData::<fn(T) -> M>,
+                };
+                return DetachedHandle::already_finished();
+            }
+            st.tasks.insert(id, None);
+            st.abort_gen
+        };
 
         let state = Arc::clone(&self.state);
         // Construct BOTH RAII guards OUTSIDE `async move` so even an immediate
@@ -408,26 +404,33 @@ impl DetachedRegistry {
         });
         let abort = join.abort_handle();
 
+        self.finalize_spawn(id, spawn_gen, &abort);
+        DetachedHandle::new(abort)
+    }
+
+    fn finalize_spawn(&self, id: u64, spawn_gen: u64, abort: &AbortHandle) {
         let should_abort = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if st.finished_early.remove(&id) {
-                false
-            } else if st.closed {
-                true
-            } else if !abort.is_finished() {
-                st.tasks.insert(id, abort.clone());
-                false
+            let superseded = st.closed || st.abort_gen != spawn_gen;
+            if let Some(slot) = st.tasks.get_mut(&id) {
+                if superseded {
+                    true
+                } else {
+                    *slot = Some(abort.clone());
+                    false
+                }
             } else {
-                false
+                // Either `RegistryEntryGuard::drop` already removed `id` (finished),
+                // or a concurrent `abort_all` / `close_and_abort_all` drained `tasks`.
+                superseded
             }
         };
         if should_abort {
             abort.abort();
         }
-        DetachedHandle::new(abort)
     }
 
     /// Aborts all currently live detached tasks without permanently closing the
@@ -439,7 +442,8 @@ impl DetachedRegistry {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.tasks.drain().map(|(_, h)| h).collect()
+            st.abort_gen = st.abort_gen.wrapping_add(1);
+            st.tasks.drain().filter_map(|(_, h)| h).collect()
         };
         let count = handles.len();
         for abort in handles {
@@ -458,8 +462,8 @@ impl DetachedRegistry {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             st.closed = true;
-            st.finished_early.clear();
-            st.tasks.drain().map(|(_, h)| h).collect()
+            st.abort_gen = st.abort_gen.wrapping_add(1);
+            st.tasks.drain().filter_map(|(_, h)| h).collect()
         };
         let count = handles.len();
         for abort in handles {
@@ -529,5 +533,119 @@ mod tests {
         }
         assert!(got_panic.load(Ordering::SeqCst));
         assert_eq!(reg.active_count(), 0);
+    }
+
+    #[test]
+    fn rt_b3_shutdown_runtime_and_concurrent_abort_all_never_leak_or_escape() {
+        // Part 1: Spawning onto an already shut-down Tokio runtime drops the
+        // future synchronously before `finalize_spawn` runs; `tasks` must
+        // contain 0 entries and both `pipe` variants must invoke cancellation.
+        let dead_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dead_handle = dead_rt.handle().clone();
+        dead_rt.shutdown_background();
+
+        let reg = DetachedRegistry::new();
+        let h1 = reg.spawn_detached(&dead_handle, async {});
+        assert!(h1.is_finished());
+        assert_eq!(reg.active_count(), 0);
+
+        let cancelled_sync = Arc::new(AtomicBool::new(false));
+        let cs = Arc::clone(&cancelled_sync);
+        let h2 = reg.spawn_piped(&dead_handle, async { 1u32 }, move |res| {
+            assert!(matches!(res, Err(TaskFailed::Cancelled)));
+            cs.store(true, Ordering::SeqCst);
+        });
+        assert!(h2.is_finished());
+        assert!(cancelled_sync.load(Ordering::SeqCst));
+        assert_eq!(reg.active_count(), 0);
+
+        let cancelled_async = Arc::new(AtomicBool::new(false));
+        let ca = Arc::clone(&cancelled_async);
+        let h3 = reg.spawn_piped_async(
+            &dead_handle,
+            async { 2u32 },
+            |res| res,
+            |_| async {},
+            move |res| {
+                assert!(matches!(res, Err(TaskFailed::Cancelled)));
+                ca.store(true, Ordering::SeqCst);
+            },
+        );
+        assert!(h3.is_finished());
+        assert!(cancelled_async.load(Ordering::SeqCst));
+        assert_eq!(reg.active_count(), 0);
+
+        // Part 2: Concurrent spawners racing against `abort_all()` must never
+        // leave escaped pending tasks or leaked registry entries.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        let reg = Arc::new(DetachedRegistry::new());
+        let spawned_handles = Arc::new(Mutex::new(Vec::<DetachedHandle>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut threads = Vec::new();
+        for tid in 0..2usize {
+            let r = Arc::clone(&reg);
+            let h = handle.clone();
+            let out = Arc::clone(&spawned_handles);
+            threads.push(std::thread::spawn(move || {
+                for i in 0..120usize {
+                    let dh = match (tid + i) % 3 {
+                        0 => r.spawn_detached(&h, std::future::pending::<()>()),
+                        1 => r.spawn_piped(&h, std::future::pending::<u32>(), |_| {}),
+                        _ => r.spawn_piped_async(
+                            &h,
+                            std::future::pending::<u32>(),
+                            |res| res,
+                            |_| async {},
+                            |_| {},
+                        ),
+                    };
+                    out.lock().unwrap().push(dh);
+                }
+            }));
+        }
+        let aborter_reg = Arc::clone(&reg);
+        let aborter_stop = Arc::clone(&stop);
+        let aborter = std::thread::spawn(move || {
+            while !aborter_stop.load(Ordering::Acquire) {
+                let _ = aborter_reg.abort_all();
+                std::thread::yield_now();
+            }
+        });
+
+        for t in threads {
+            t.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        aborter.join().unwrap();
+
+        let _ = reg.abort_all();
+        let all_handles = std::mem::take(&mut *spawned_handles.lock().unwrap());
+        rt.block_on(async {
+            for dh in &all_handles {
+                let dl = std::time::Instant::now() + Duration::from_secs(5);
+                while !dh.is_finished() && std::time::Instant::now() < dl {
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert!(
+                    dh.is_finished(),
+                    "RT-B3: task spawned concurrently with abort_all escaped cancellation"
+                );
+            }
+        });
+        assert_eq!(
+            reg.active_count(),
+            0,
+            "RT-B3: registry must hold zero leaked entries after all tasks finish"
+        );
     }
 }

@@ -196,20 +196,20 @@ impl RepeatingCancelState {
             tick.cancel();
             return;
         }
-        let cancelled_after_lock = {
+        let (cancel_incoming, prev_tick) = {
             let mut slot = self
                 .current_tick
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.cancelled.load(Ordering::Acquire) {
-                true
+                (Some(tick), None)
             } else {
-                *slot = Some(tick);
-                return;
+                (None, slot.replace(tick))
             }
         };
-        if cancelled_after_lock {
-            tick.cancel();
+        drop(prev_tick);
+        if let Some(incoming) = cancel_incoming {
+            incoming.cancel();
         }
     }
 
@@ -236,6 +236,21 @@ enum ScheduledInner {
 
 /// Opaque handle to a scheduled timer entry supporting immediate resource
 /// release on cancellation and lock-free lazy heap pruning.
+///
+/// # Example
+///
+/// ```
+/// use std::time::Duration;
+/// use raf::{ActorSystem, ActorSystemConfig};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let dl = sys.clock().now() + Duration::from_secs(60);
+/// let scheduled = sys.clock().schedule(dl, Box::new(|| {}));
+/// assert!(!scheduled.is_cancelled());
+/// scheduled.cancel();
+/// assert!(scheduled.is_cancelled());
+/// sys.shutdown_blocking().unwrap();
+/// ```
 #[derive(Clone)]
 pub struct Scheduled {
     inner: ScheduledInner,
@@ -299,6 +314,28 @@ impl Scheduled {
 
 /// System clock abstraction driving delayed messages, request timeouts, and
 /// `Context::run_delayed`.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+/// use std::time::Duration;
+/// use raf::{ActorSystem, ActorSystemConfig};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let fired = Arc::new(AtomicBool::new(false));
+/// let fired_cb = Arc::clone(&fired);
+/// let dl = sys.clock().now() + Duration::from_millis(5);
+/// let _handle = sys.clock().schedule(dl, Box::new(move || {
+///     fired_cb.store(true, Ordering::Release);
+/// }));
+/// sys.block_on(async {
+///     while !fired.load(Ordering::Acquire) {
+///         tokio::time::sleep(Duration::from_millis(2)).await;
+///     }
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// ```
 pub trait Clock: Send + Sync + fmt::Debug + 'static {
     /// Returns the current monotonic instant according to this clock.
     fn now(&self) -> Instant;
@@ -456,6 +493,7 @@ impl Clock for TokioClock {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if self.inner.stopped.load(Ordering::Acquire) {
+                drop(heap);
                 slot.mark_removed_from_heap();
                 slot.cancel();
                 return Scheduled::cancelled();
@@ -499,10 +537,11 @@ impl Drop for TokioClock {
 }
 
 async fn run_clock_driver(inner: Arc<TokioClockInner>) {
-    let mut due_actions: Vec<TimerAction> = Vec::new();
+    let mut due_slots: Vec<Arc<TimerSlot>> = Vec::new();
+    let mut consecutive_active_spins: u32 = 0;
 
     while !inner.stopped.load(Ordering::Acquire) {
-        due_actions.clear();
+        due_slots.clear();
         let next_deadline: Option<Instant> = {
             let mut heap = inner
                 .heap
@@ -517,10 +556,8 @@ async fn run_clock_driver(inner: Arc<TokioClockInner>) {
                     continue;
                 }
                 if top.0.deadline <= now {
-                    if let Some(Reverse(entry)) = heap.pop()
-                        && let Some(action) = entry.slot.take_if_active()
-                    {
-                        due_actions.push(action);
+                    if let Some(Reverse(entry)) = heap.pop() {
+                        due_slots.push(entry.slot);
                     }
                 } else {
                     break;
@@ -530,21 +567,40 @@ async fn run_clock_driver(inner: Arc<TokioClockInner>) {
             heap.peek().map(|top| top.0.deadline)
         };
 
-        // Run due actions completely outside the heap mutex so callbacks may
-        // schedule new timers without deadlocking.
-        for action in due_actions.drain(..) {
+        // Call `take_if_active()` and run/drop due actions strictly OUTSIDE
+        // `inner.heap` so neither callbacks nor cancelled `TimerAction::drop`
+        // racing with `Scheduled::cancel()` can self-deadlock on `heap` (`RT-B6`).
+        let mut ran_any = false;
+        for slot in due_slots.drain(..) {
             if inner.stopped.load(Ordering::Acquire) {
-                break;
+                slot.mark_removed_from_heap();
+                slot.cancel();
+                continue;
             }
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
-                let panic_err = crate::error::PanicError::from_panic_payload(&*payload);
-                log::error!("system clock timer action panicked: {panic_err}");
+            if let Some(action) = slot.take_if_active() {
+                ran_any = true;
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(action)) {
+                    let panic_err = crate::error::PanicError::from_panic_payload(&*payload);
+                    log::error!("system clock timer action panicked: {panic_err}");
+                }
             }
         }
 
         if inner.stopped.load(Ordering::Acquire) {
             break;
         }
+
+        if ran_any {
+            consecutive_active_spins += 1;
+            if consecutive_active_spins >= 16 {
+                consecutive_active_spins = 0;
+                tokio::task::yield_now().await;
+            }
+            // Re-scan immediately in case callbacks scheduled zero-delay timers
+            // or wall-clock time advanced while running callbacks (`RT-B5`).
+            continue;
+        }
+        consecutive_active_spins = 0;
 
         match next_deadline {
             Some(dl) => {
@@ -674,5 +730,165 @@ mod tests {
         maybe_compact_heap(&mut heap, &cancelled);
         assert!(heap.is_empty());
         assert_eq!(cancelled.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rt_b5_tokio_clock_zero_delay_reschedule_yields_cooperatively() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let clock = TokioClock::start(&Handle::current());
+            let sibling_ran_at_iter = Arc::new(AtomicUsize::new(usize::MAX));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let done_notify = Arc::new(Notify::new());
+
+            fn schedule_next(
+                clock: Arc<TokioClock>,
+                ticks: Arc<AtomicUsize>,
+                done_notify: Arc<Notify>,
+            ) {
+                let c2 = Arc::clone(&clock);
+                let t2 = Arc::clone(&ticks);
+                let dn = Arc::clone(&done_notify);
+                let _ = clock.schedule(
+                    clock.now(),
+                    Box::new(move || {
+                        let n = t2.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 48 {
+                            schedule_next(c2, t2, dn);
+                        } else {
+                            dn.notify_one();
+                        }
+                    }),
+                );
+            }
+
+            let sibling_ticks = Arc::clone(&ticks);
+            let sibling_rec = Arc::clone(&sibling_ran_at_iter);
+            let sibling = tokio::spawn(async move {
+                sibling_rec.store(sibling_ticks.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            schedule_next(
+                Arc::clone(&clock),
+                Arc::clone(&ticks),
+                Arc::clone(&done_notify),
+            );
+
+            sibling.await.unwrap();
+            done_notify.notified().await;
+            assert_eq!(ticks.load(Ordering::SeqCst), 48);
+            assert!(
+                sibling_ran_at_iter.load(Ordering::SeqCst) < 48,
+                "RT-B5: TokioClock must yield cooperatively on tight zero-delay reschedules (sibling ran at iter {})",
+                sibling_ran_at_iter.load(Ordering::SeqCst)
+            );
+
+            // Also verify `RepeatingCancelState::set_current_tick` drops replaced
+            // ticks cleanly outside the mutex and cancels newly arriving ticks
+            // after `cancel()`.
+            let rep = RepeatingCancelState::new();
+            let t1 = clock.schedule(clock.now() + Duration::from_secs(30), Box::new(|| {}));
+            let t2 = clock.schedule(clock.now() + Duration::from_secs(30), Box::new(|| {}));
+            rep.set_current_tick(t1);
+            rep.set_current_tick(t2.clone());
+            rep.cancel();
+            assert!(t2.is_cancelled());
+            let t3 = clock.schedule(clock.now() + Duration::from_secs(30), Box::new(|| {}));
+            rep.set_current_tick(t3.clone());
+            assert!(t3.is_cancelled());
+
+            clock.stop();
+        });
+    }
+
+    #[test]
+    fn rt_b6_tokio_clock_stopped_race_and_due_cancel_drop_action_outside_heap_lock() {
+        struct ReentrantDrop {
+            clock: Arc<TokioClock>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantDrop {
+            fn drop(&mut self) {
+                // Re-entering `clock.schedule` and `clock.stop` acquires
+                // `clock.inner.heap`; before `RT-B6`, dropping `TimerAction`
+                // while `heap` was held deadlocked permanently.
+                let _ = self
+                    .clock
+                    .schedule(self.clock.now() + Duration::from_secs(1), Box::new(|| {}));
+                self.clock.stop();
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let clock = TokioClock::start(rt.handle());
+
+        // Part 1: Deterministic reproducer for `TokioClock::schedule` observing
+        // `stopped == true` AFTER locking `inner.heap`.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let heap_guard = clock.inner.heap.lock().unwrap_or_else(|p| p.into_inner());
+        let c_sched = Arc::clone(&clock);
+        let d_sched = Arc::clone(&dropped);
+        let handle = std::thread::spawn(move || {
+            let guard = ReentrantDrop {
+                clock: Arc::clone(&c_sched),
+                dropped: d_sched,
+            };
+            c_sched.schedule(
+                c_sched.now() + Duration::from_secs(10),
+                Box::new(move || {
+                    let _keep = guard;
+                }),
+            )
+        });
+        // Wait until `schedule()` passed the initial `stopped` fast check and
+        // incremented `next_seq` right before blocking on `heap.lock()`.
+        while clock.inner.next_seq.load(Ordering::Acquire) < 2 {
+            std::thread::yield_now();
+        }
+        clock.inner.stopped.store(true, Ordering::SeqCst);
+        drop(heap_guard);
+
+        let sched = handle.join().expect("schedule must not deadlock");
+        assert!(sched.is_cancelled());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(clock.raw_heap_len(), 0);
+        clock.stop();
+
+        // Part 2: Concurrent due-fire vs `Scheduled::cancel()` stress with a
+        // `TimerAction::drop` that re-enters `clock.schedule(...)`.
+        struct RescheduleOnDrop {
+            clock: Arc<TokioClock>,
+        }
+        impl Drop for RescheduleOnDrop {
+            fn drop(&mut self) {
+                let h = self
+                    .clock
+                    .schedule(self.clock.now() + Duration::from_secs(60), Box::new(|| {}));
+                h.cancel();
+            }
+        }
+
+        let clock2 = TokioClock::start(rt.handle());
+        for _ in 0..200 {
+            let guard = RescheduleOnDrop {
+                clock: Arc::clone(&clock2),
+            };
+            let h = clock2.schedule(
+                clock2.now(),
+                Box::new(move || {
+                    let _keep = guard;
+                }),
+            );
+            h.cancel();
+        }
+        clock2.stop();
     }
 }

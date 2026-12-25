@@ -1011,8 +1011,17 @@ impl ControlBlockHeader {
     /// Returns `true` only once the owning [`ActorSystem`] has reached
     /// `SYS_SHUTDOWN` (Phase B complete) or been dropped, allowing Phase A
     /// (`SYS_DRAINING`) in-flight request delegation/replies to finish (`R2-BUG-09`).
+    ///
+    /// Fast path (`RT-P1`): every live actor created by `ActorSystem` is
+    /// registered in `active_actors` and stamped with `SYSTEM_SHUTDOWN_BIT` (or
+    /// `CLOSED_BIT` before unregistering) strictly before `shutdown_state`
+    /// reaches `SYS_SHUTDOWN`. Checking the hot refcount bits first avoids
+    /// global `Weak::upgrade` + `Arc::drop` contention on every `delegate()`.
     #[inline]
     pub(crate) fn is_system_fully_shutdown(&self) -> bool {
+        if self.hot.0.refcount.push_reject_reason().is_none() {
+            return false;
+        }
         self.is_system_fully_shutdown_via_weak()
     }
 
@@ -3336,12 +3345,15 @@ unsafe fn vtable_push_response<P: Protocol>(
 // SAFETY: Caller must pass a live `ActorControlBlock<P, A>` header pointer with `weak_count >= 1`.
 unsafe fn vtable_trigger_unreachable<P: Protocol>(ptr: NonNull<ControlBlockHeader>) {
     // SAFETY: `ptr` is pinned by a live weak ref. Never touches `actor`!
+    // `CLOSED_BIT` was already set atomically in `RefCountCore::dec_strong`
+    // before invoking this hook, so pushing `Unreachable` BEFORE `close_inbox()`
+    // guarantees the signal is enqueued before the single wake inside
+    // `close_inbox()` (eliminating the race and redundant double `wake()`, `RT-B4`).
     let prefix = unsafe { ptr.cast::<ProtocolControlBlockPrefix<P>>().as_ref() };
-    prefix.mailbox.close_inbox();
     prefix
         .mailbox
         .push_control_for_control_block(ControlSignal::Unreachable);
-    prefix.mailbox.wake_slot().wake();
+    prefix.mailbox.close_inbox();
 }
 
 // SAFETY: Caller must pass a live `ActorControlBlock<P, A>` header pointer with `weak_count >= 1`.
@@ -4175,6 +4187,114 @@ mod tests {
         got_atts.sort_unstable();
         let expected_atts: Vec<usize> = (0..24usize).filter(|i| i % 2 == 1).collect();
         assert_eq!(got_atts, expected_atts);
+
+        drop(hdr);
+        drop(strong);
+        drop(anchor);
+    }
+
+    #[test]
+    fn rt_b4_unreachable_enqueues_control_before_single_wake_miri_safe() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let addr = ActorAddr::new(NodeId::new(1), ActorId::new(901));
+        let (strong, anchor) =
+            HostAnchor::<CbProto, u32>::allocate(addr, None, WakeSlot::new_async(), 7);
+
+        let waker_state = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&waker_state));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        // Transition the actor host to idle (`ACTIVE_BIT = 0`) and keep the
+        // parked `SingleNotified` alive so dropping the last strong ref
+        // triggers `vtable_trigger_unreachable` and wakes our counting waker.
+        assert_eq!(anchor.try_park_or_unreachable(), ParkDecision::Park);
+        let mut notified = anchor.mailbox().wake_slot().notified();
+        assert!(matches!(
+            Pin::new(&mut notified).poll(&mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(waker_state.0.load(Ordering::SeqCst), 0);
+
+        // Dropping the last strong ref invokes `vtable_trigger_unreachable`.
+        drop(strong);
+
+        assert_eq!(
+            waker_state.0.load(Ordering::SeqCst),
+            1,
+            "RT-B4: vtable_trigger_unreachable must emit exactly one wake"
+        );
+        // Consume the single wake permit before dropping `notified`, then
+        // verify no residual wake permit remains.
+        assert!(matches!(
+            Pin::new(&mut notified).poll(&mut cx),
+            Poll::Ready(())
+        ));
+        drop(notified);
+
+        let mut second_notified = anchor.mailbox().wake_slot().notified();
+        assert!(
+            matches!(Pin::new(&mut second_notified).poll(&mut cx), Poll::Pending),
+            "RT-B4: no residual wake permit may remain after consuming the single unreachable wake"
+        );
+        drop(second_notified);
+
+        assert!(anchor.mailbox().is_closed());
+        assert!(anchor.mailbox().has_aux_pending());
+        assert!(matches!(
+            anchor.mailbox().pop_control(),
+            Some(ControlSignal::Unreachable)
+        ));
+        assert!(!anchor.mailbox().has_aux_pending());
+        drop(anchor);
+    }
+
+    #[test]
+    fn rt_p1_is_system_fully_shutdown_fast_path_miri_safe() {
+        let addr = ActorAddr::new(NodeId::new(1), ActorId::new(902));
+        let (strong, anchor) =
+            HostAnchor::<CbProto, u32>::allocate(addr, None, WakeSlot::new_async(), 1);
+        let hdr = strong.weak_header();
+
+        // No `system_weak` attached -> both fast path (neither CLOSED nor
+        // SYSTEM_SHUTDOWN set) and cold path report `false` without UB.
+        assert!(
+            anchor
+                .header()
+                .hot
+                .0
+                .refcount
+                .push_reject_reason()
+                .is_none()
+        );
+        assert!(!hdr.is_system_fully_shutdown());
+
+        assert!(anchor.header().mark_system_shutting_down());
+        assert!(
+            anchor
+                .header()
+                .hot
+                .0
+                .refcount
+                .push_reject_reason()
+                .is_some()
+        );
+        assert!(!hdr.is_system_fully_shutdown());
+
+        assert!(anchor.header().mark_closed());
+        assert!(!hdr.is_system_fully_shutdown());
 
         drop(hdr);
         drop(strong);

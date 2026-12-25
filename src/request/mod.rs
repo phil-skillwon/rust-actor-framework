@@ -2089,4 +2089,117 @@ mod tests {
         });
         ts.shutdown().unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn req_b4_delegate_delayed_returns_system_shutdown_on_shutdown_and_broken_promise_on_cancel()
+     {
+        #[derive(Debug)]
+        struct RelayDelayed {
+            target: ActorRef<MathProto>,
+            val: u32,
+            delay: Duration,
+            cancel_immediately: bool,
+            armed: Arc<Notify>,
+        }
+
+        #[derive(Debug, Protocol)]
+        #[protocol(name = "raf.test.req.b4.relay")]
+        enum RelayProto {
+            #[request(reply = u32, deferred)]
+            RelayDelayed(RelayDelayed),
+        }
+
+        struct RelayActor;
+        impl Actor for RelayActor {
+            type Protocol = RelayProto;
+        }
+        impl RelayProtoHandler for RelayActor {
+            fn handle_relay_delayed(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                msg: RelayDelayed,
+                promise: ResponsePromise<u32>,
+            ) {
+                let sched = promise
+                    .delegate_delayed(&msg.target, Double(msg.val), msg.delay)
+                    .expect("delegate_delayed should schedule");
+                if msg.cancel_immediately {
+                    sched.cancel();
+                }
+                msg.armed.notify_one();
+            }
+        }
+
+        let cfg = ActorSystemConfig {
+            shutdown_timeout: Duration::from_millis(80),
+            ..ActorSystemConfig::default()
+        };
+        let sys = ActorSystem::new(cfg).unwrap();
+        let math = sys.spawn_ready(MathActor).await.unwrap();
+        let relay = sys.spawn_ready(RelayActor).await.unwrap();
+        let client = sys.async_client();
+
+        // 1. Explicit `Scheduled::cancel()` while running MUST still bounce `BrokenPromise`.
+        let armed_cancel = Arc::new(Notify::new());
+        let cancelled_res = client
+            .mail(RelayDelayed {
+                target: math.clone(),
+                val: 10,
+                delay: Duration::from_secs(60),
+                cancel_immediately: true,
+                armed: Arc::clone(&armed_cancel),
+            })
+            .request(&relay, Duration::from_secs(5))
+            .await;
+        assert_eq!(cancelled_res, Err(RequestError::BrokenPromise));
+
+        // 2. Pending `delegate_delayed` timers torn down by `ActorSystem::shutdown()`
+        //    (`SYS_SHUTDOWN` + `clk.stop()`) MUST resolve with `SystemShutdown`,
+        //    NOT bogus `BrokenPromise` (`REQ-B4`) across both `AsyncClient` and `ScopedActor`.
+        let armed_client = Arc::new(Notify::new());
+        let client_fut = client
+            .mail(RelayDelayed {
+                target: math.clone(),
+                val: 20,
+                delay: Duration::from_secs(60),
+                cancel_immediately: false,
+                armed: Arc::clone(&armed_client),
+            })
+            .request(&relay, Duration::from_secs(10));
+        armed_client.notified().await;
+
+        let armed_scoped = Arc::new(Notify::new());
+        let armed_scoped_bg = Arc::clone(&armed_scoped);
+        let sys_bg = sys.clone();
+        let math_bg = math.clone();
+        let relay_bg = relay.clone();
+        let scoped_handle = std::thread::spawn(move || {
+            let scoped = sys_bg.scoped();
+            let h = scoped
+                .mail(RelayDelayed {
+                    target: math_bg,
+                    val: 30,
+                    delay: Duration::from_secs(60),
+                    cancel_immediately: false,
+                    armed: armed_scoped_bg,
+                })
+                .request(&relay_bg, Duration::from_secs(10));
+            h.receive()
+        });
+        armed_scoped.notified().await;
+
+        sys.shutdown().await.unwrap();
+
+        assert_eq!(
+            client_fut.await,
+            Err(RequestError::SystemShutdown),
+            "AsyncClient pending delegate_delayed must observe SystemShutdown on shutdown"
+        );
+        assert_eq!(
+            scoped_handle.join().unwrap(),
+            Err(RequestError::SystemShutdown),
+            "ScopedActor pending delegate_delayed must observe SystemShutdown on shutdown"
+        );
+        assert_eq!(sys.active_pending_requests(), 0);
+    }
 }

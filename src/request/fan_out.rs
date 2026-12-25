@@ -310,12 +310,25 @@ impl<'c, R: Send + 'static> AsyncFanOutRequest<'c, R> {
         }
 
         // `REQ-P2`: Small fan-outs (`<= SMALL_FAN_OUT_DIRECT_POLL_LIMIT`) poll
-        // remaining slots directly with the parent `Waker` (0 `FanOutWakeSet`,
-        // 0 `slot_wakers` `Vec`, 0 `Arc<FanOutSlotWaker>`, 0 `Mutex` ops).
+        // only the surviving slot indices directly on the stack with the parent
+        // `Waker` (0 `FanOutWakeSet`, 0 `slot_wakers` `Vec`, 0 `Arc<FanOutSlotWaker>`,
+        // 0 `Mutex` ops, and O(remaining) even when `total >> 8`).
         if remaining <= SMALL_FAN_OUT_DIRECT_POLL_LIMIT {
+            let mut live_indices = [0usize; SMALL_FAN_OUT_DIRECT_POLL_LIMIT];
+            let mut live_len = 0usize;
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if slot.is_some() {
+                    live_indices[live_len] = idx;
+                    live_len += 1;
+                }
+            }
             return poll_fn(|cx| {
-                for idx in 0..total {
+                let mut pos = 0usize;
+                while pos < live_len {
+                    let idx = live_indices[pos];
                     let Some(slot) = self.slots[idx].as_mut() else {
+                        live_len -= 1;
+                        live_indices[pos] = live_indices[live_len];
                         continue;
                     };
                     match Pin::new(slot).poll(cx) {
@@ -323,6 +336,8 @@ impl<'c, R: Send + 'static> AsyncFanOutRequest<'c, R> {
                             self.slots[idx] = None;
                             results[idx] = Some(val);
                             completed += 1;
+                            live_len -= 1;
+                            live_indices[pos] = live_indices[live_len];
                             if completed == total {
                                 let out = results
                                     .drain(..)
@@ -336,7 +351,9 @@ impl<'c, R: Send + 'static> AsyncFanOutRequest<'c, R> {
                             self.cancel_all();
                             return Poll::Ready(Err(err));
                         }
-                        Poll::Pending => {}
+                        Poll::Pending => {
+                            pos += 1;
+                        }
                     }
                 }
                 Poll::Pending
@@ -478,11 +495,24 @@ impl<'c, R: Send + 'static> AsyncFanOutRequest<'c, R> {
             return self.slots[idx].take().expect("single slot present").await;
         }
 
-        // `REQ-P2`: Small fan-outs poll remaining slots directly with parent `cx`.
+        // `REQ-P2`: Small fan-outs poll only surviving indices directly on the
+        // stack with parent `cx` (O(remaining) even when `total >> 8`).
         if remaining <= SMALL_FAN_OUT_DIRECT_POLL_LIMIT {
+            let mut live_indices = [0usize; SMALL_FAN_OUT_DIRECT_POLL_LIMIT];
+            let mut live_len = 0usize;
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if slot.is_some() {
+                    live_indices[live_len] = idx;
+                    live_len += 1;
+                }
+            }
             return poll_fn(|cx| {
-                for idx in 0..total {
+                let mut pos = 0usize;
+                while pos < live_len {
+                    let idx = live_indices[pos];
                     let Some(slot) = self.slots[idx].as_mut() else {
+                        live_len -= 1;
+                        live_indices[pos] = live_indices[live_len];
                         continue;
                     };
                     match Pin::new(slot).poll(cx) {
@@ -495,13 +525,17 @@ impl<'c, R: Send + 'static> AsyncFanOutRequest<'c, R> {
                             self.slots[idx] = None;
                             last_err = Some(err);
                             remaining -= 1;
+                            live_len -= 1;
+                            live_indices[pos] = live_indices[live_len];
                             if remaining == 0 {
                                 return Poll::Ready(Err(last_err
                                     .take()
                                     .unwrap_or(RequestError::ReceiverDown)));
                             }
                         }
-                        Poll::Pending => {}
+                        Poll::Pending => {
+                            pos += 1;
+                        }
                     }
                 }
                 Poll::Pending

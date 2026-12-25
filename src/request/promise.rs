@@ -483,21 +483,37 @@ impl<R: Send + 'static> ResponsePromise<R> {
         let priority = route.priority();
         let strong_target = target.clone();
 
-        // Wrap `route` back in a `ResponsePromise<R>` inside the timer closure so
-        // cancelling the `Scheduled` handle before the timer fires cleanly drops
-        // the promise and bounces `RequestError::BrokenPromise` (rather than
-        // falsely claiming `ReceiverDown`!).
-        let mut pending_promise = ResponsePromise::<R>::from_raw_route(Some(route));
+        // Wrap `route` in a dedicated guard inside the timer closure so:
+        // - explicit `Scheduled::cancel()` while the system is running bounces
+        //   `RequestError::BrokenPromise` (rather than `ReceiverDown`);
+        // - `ActorSystem::shutdown()` Step 5 (`SYS_SHUTDOWN` -> `clk.stop()`)
+        //   bounces `RequestError::SystemShutdown` instead of bogus
+        //   `BrokenPromise` (`REQ-B4`).
+        struct DelayedDelegateGuard {
+            route: Option<RawReplyRoute>,
+        }
+        impl Drop for DelayedDelegateGuard {
+            fn drop(&mut self) {
+                if let Some(route) = self.route.take() {
+                    if route.is_system_shutting_down() {
+                        route.fail_request(RequestError::SystemShutdown);
+                    } else {
+                        route.fail_request(RequestError::BrokenPromise);
+                    }
+                }
+            }
+        }
+        let mut pending_guard = DelayedDelegateGuard { route: Some(route) };
         let Some(deadline) = clock.now().checked_add(delay) else {
-            // Delay overflows `Instant`; drop `pending_promise` (bouncing
+            // Delay overflows `Instant`; drop `pending_guard` (bouncing
             // `BrokenPromise` cleanly to the requester) and return cancelled.
-            drop(pending_promise);
+            drop(pending_guard);
             return Ok(Scheduled::cancelled());
         };
         let sched = clock.schedule(
             deadline,
             Box::new(move || {
-                let Some(route) = pending_promise.route.take() else {
+                let Some(route) = pending_guard.route.take() else {
                     return;
                 };
                 let _ =

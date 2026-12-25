@@ -322,13 +322,18 @@ impl ActorSystemInner {
         }
         #[cfg(feature = "remote")]
         self.remote.shutdown();
+        // Publish `SYS_SHUTDOWN` strictly before stopping the clock so any
+        // timer closure torn down by `clk.stop()` (such as `delegate_delayed`)
+        // observes `is_fully_shutdown() == true` and reports `SystemShutdown`
+        // instead of bogus `BrokenPromise`, and concurrent callers never race
+        // into a stopped clock before `SYS_SHUTDOWN` is visible (`REQ-B4`).
+        self.shutdown_state.store(SYS_SHUTDOWN, Ordering::SeqCst);
         if let Some(ref clk) = self.default_clock {
             clk.stop();
         }
         #[cfg(feature = "io")]
         self.abort_all_io_tasks();
         let _ = self.detached.close_and_abort_all();
-        self.shutdown_state.store(SYS_SHUTDOWN, Ordering::SeqCst);
         self.endpoint_dir
             .fail_all_pending(crate::error::RequestError::SystemShutdown);
         self.wake_all_scoped_parkers();
@@ -2413,18 +2418,21 @@ impl ActorSystem {
         // signaling full shutdown (without hanging on any deadlocked thread).
         self.reap_blocking_joins_on_shutdown().await;
 
-        // Step 5: Tear down remote listeners/connections, stop default clock,
-        // transition to `SYS_SHUTDOWN`, fail any residual in-flight pending
-        // requests & monitor waits across all endpoints, wake all `ScopedActor`
-        // parkers, and clear residual strong name entries.
+        // Step 5: Tear down remote listeners/connections, transition to
+        // `SYS_SHUTDOWN`, stop default clock (so timer closures torn down by
+        // `clk.stop()` such as `delegate_delayed` observe `SYS_SHUTDOWN`
+        // rather than reporting bogus `BrokenPromise`, `REQ-B4`), fail any
+        // residual in-flight pending requests & monitor waits across all
+        // endpoints, wake all `ScopedActor` parkers, and clear residual strong
+        // name entries.
         #[cfg(feature = "remote")]
         self.inner.remote.shutdown();
-        if let Some(ref clk) = self.inner.default_clock {
-            clk.stop();
-        }
         self.inner
             .shutdown_state
             .store(SYS_SHUTDOWN, Ordering::SeqCst);
+        if let Some(ref clk) = self.inner.default_clock {
+            clk.stop();
+        }
         self.inner
             .endpoint_dir
             .fail_all_pending(crate::error::RequestError::SystemShutdown);

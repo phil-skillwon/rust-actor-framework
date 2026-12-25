@@ -260,6 +260,12 @@ impl LocalRequesterCell {
         self.with_mut(|t| t.all_pending_ids())
     }
 
+    /// Returns `true` if `id` is still awaiting a reply (`REQ-P2`).
+    #[inline]
+    pub(crate) fn is_slot_pending(&self, id: MessageId) -> bool {
+        self.with_mut(|t| t.is_slot_pending(id))
+    }
+
     /// Delivers an inbound remote response frame after strictly verifying
     /// `(MessageId, PeerNodeId)` against the in-flight slot.
     #[allow(dead_code)]

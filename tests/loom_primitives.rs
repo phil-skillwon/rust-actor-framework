@@ -1274,3 +1274,87 @@ fn loom_reg_b4_sharded_requester_count_dekker_never_misses_active_requester() {
         );
     });
 }
+
+#[test]
+fn loom_req_b3_fan_out_wake_set_take_parent_waker_never_loses_wakeup() {
+    use loom::sync::Mutex;
+
+    // Exhaustive weak-memory proof for `FanOutWakeSet` (`REQ-B3`, `REQ-P2`):
+    // - Consumer (`poll_fn`): installs parent wake flag under `parent_waker`
+    //   mutex (`register_parent`), then drains `while any_ready.swap(false, AcqRel)`
+    //   and `word0.swap(0, AcqRel)`.
+    // - Two concurrent producers (`mark_ready(0)` and `mark_ready(1)`): set
+    //   their bit in `word0` (`Release`), set `any_ready` via RMW
+    //   `swap(true, Release)` (forming a C++20 release sequence so a single
+    //   consumer `any_ready.swap(false, AcqRel)` synchronizes-with EVERY
+    //   concurrent producer's `word0.fetch_or(Release)`), and `take()` the
+    //   parent waker under `parent_waker` mutex, waking the consumer at most
+    //   once per poll cycle (eliminating lock-held Waker::clone and duplicate
+    //   wakeup storms).
+    //
+    // In EVERY possible weak-memory interleaving, the consumer harvests BOTH
+    // bits (`seen == 0b11`) without ever losing a wakeup!
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let word0 = Arc::new(AtomicUsize::new(0));
+        let any_ready = Arc::new(AtomicBool::new(false));
+        let parent_waker = Arc::new(Mutex::new(false));
+        let woken = Arc::new(AtomicBool::new(false));
+
+        let spawn_marker = |bit: usize| {
+            let w0 = Arc::clone(&word0);
+            let ar = Arc::clone(&any_ready);
+            let pw = Arc::clone(&parent_waker);
+            let wk = Arc::clone(&woken);
+            thread::spawn(move || {
+                w0.fetch_or(1usize << bit, Ordering::Release);
+                ar.swap(true, Ordering::Release);
+                let took = {
+                    let mut g = pw.lock().unwrap();
+                    let prev = *g;
+                    *g = false;
+                    prev
+                };
+                if took {
+                    wk.swap(true, Ordering::Release);
+                }
+            })
+        };
+
+        let t0 = spawn_marker(0);
+        let t1 = spawn_marker(1);
+
+        let mut seen = 0usize;
+        let poll_once = |seen: &mut usize| {
+            // `register_parent`
+            {
+                let mut g = parent_waker.lock().unwrap();
+                *g = true;
+            }
+            while any_ready.swap(false, Ordering::AcqRel) {
+                *seen |= word0.swap(0, Ordering::AcqRel);
+            }
+        };
+
+        // Poll #1 runs concurrently with producers `t0` and `t1`.
+        poll_once(&mut seen);
+        // If woken during Poll #1, executor runs Poll #2 concurrently.
+        if woken.swap(false, Ordering::AcqRel) {
+            poll_once(&mut seen);
+        }
+
+        t0.join().unwrap();
+        t1.join().unwrap();
+
+        // After all producers complete, executor only polls again if woken!
+        if woken.swap(false, Ordering::AcqRel) {
+            poll_once(&mut seen);
+        }
+
+        assert_eq!(
+            seen, 0b11,
+            "REQ-B3 FanOutWakeSet lost a ready slot wakeup (seen={seen:#b})"
+        );
+    });
+}

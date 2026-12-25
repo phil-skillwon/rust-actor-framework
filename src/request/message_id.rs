@@ -33,6 +33,17 @@ const SHARD_MASK: u64 = 0x3F;
 const GEN_SHIFT: u32 = 32;
 
 /// Opaque 8-byte request correlation identifier.
+///
+/// # Example
+///
+/// ```
+/// use raf::MessageId;
+///
+/// let none = MessageId::NONE;
+/// assert!(none.is_none());
+/// assert_eq!(none.to_string(), "mid#none");
+/// assert_eq!(MessageId::default(), MessageId::NONE);
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 #[cfg_attr(feature = "remote", derive(serde::Serialize, serde::Deserialize))]
 #[repr(transparent)]

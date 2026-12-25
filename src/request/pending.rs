@@ -175,6 +175,12 @@ pub(crate) struct SlotGenSlab<T> {
     /// Monotonic generation lower bound (`>= 1`) assigned to newly pushed
     /// `SlabEntry` slots so idle compaction/truncation is 100% immune to ABA.
     min_next_gen: u32,
+    /// Capacity watermark above which `compact_idle_tail()` runs when `active == 0`.
+    /// Stored as `u32` (`MAX_SLOT_INDEX < u32::MAX`) so it packs into existing
+    /// tail padding without growing `size_of::<SlotGenSlab<T>>()`. Updated after
+    /// compaction so permanently retired (`u32::MAX`) tail slots never cause O(N)
+    /// compaction storms on every subsequent `remove()` (`REQ-B2`).
+    compact_threshold: u32,
 }
 
 impl<T> SlotGenSlab<T> {
@@ -196,6 +202,7 @@ impl<T> SlotGenSlab<T> {
             free_head: FREE_SENTINEL,
             active: 0,
             min_next_gen: init_gen.max(1),
+            compact_threshold: SLAB_IDLE_SHRINK_THRESHOLD as u32,
         }
     }
 
@@ -277,7 +284,7 @@ impl<T> SlotGenSlab<T> {
             entry.next_free = FREE_SENTINEL;
         }
         self.active -= 1;
-        if self.active == 0 && self.slots.capacity() > SLAB_IDLE_SHRINK_THRESHOLD {
+        if self.active == 0 && self.slots.capacity() > self.compact_threshold as usize {
             self.compact_idle_tail();
         }
         Some(val)
@@ -285,7 +292,9 @@ impl<T> SlotGenSlab<T> {
 
     /// Reclaims excess burst memory when `active == 0` while advancing
     /// `min_next_gen` past the maximum generation of any truncated tail slot
-    /// (`S3P-07`). Never truncates saturated (`u32::MAX`) slots.
+    /// (`S3P-07`). Never truncates saturated (`u32::MAX`) slots, and updates
+    /// `compact_threshold` so retained retired slots never trigger repeated
+    /// compaction on every subsequent `remove()` (`REQ-B2`).
     #[cold]
     fn compact_idle_tail(&mut self) {
         debug_assert_eq!(self.active, 0);
@@ -316,6 +325,11 @@ impl<T> SlotGenSlab<T> {
             }
         }
         self.free_head = head;
+        self.compact_threshold = self
+            .slots
+            .capacity()
+            .max(SLAB_IDLE_SHRINK_THRESHOLD)
+            .min(u32::MAX as usize) as u32;
     }
 
     /// Iterates over all occupied `(MessageId, &T)` entries.
@@ -364,7 +378,7 @@ impl<T> SlotGenSlab<T> {
             }
         }
         self.active = 0;
-        if self.slots.capacity() > SLAB_IDLE_SHRINK_THRESHOLD {
+        if self.slots.capacity() > self.compact_threshold as usize {
             self.compact_idle_tail();
         }
         out
@@ -982,41 +996,37 @@ impl PendingTable {
         None
     }
 
-    /// Polls a pending slot from [`crate::request::future::RequestFuture`].
+    /// Polls a pending slot from [`crate::request::future::RequestFuture`] with
+    /// a single slab lookup on the common `Pending` path (`REQ-P2`).
     pub(crate) fn poll_slot(&mut self, id: MessageId, cx: &mut Context<'_>) -> PollSlotOutcome {
-        let is_ready = match self.slab.get(id) {
-            Some(slot) => slot.outcome.is_some(),
-            None => return PollSlotOutcome::Cancelled,
+        let Some(slot) = self.slab.get_mut(id) else {
+            return PollSlotOutcome::Cancelled;
         };
 
-        if is_ready {
-            let mut slot = self
-                .slab
-                .remove(id)
-                .expect("slot verified present just above");
-            self.remove_ready_id(id);
-            self.release_quota_for_slot(&mut slot);
-            let outcome = slot
-                .outcome
-                .take()
-                .expect("slot outcome verified Some just above");
-            let released = slot.take_resources();
-            return PollSlotOutcome::Ready {
-                outcome,
-                _released: released,
+        if slot.outcome.is_none() {
+            let replaced_waker = match &mut slot.waker {
+                Some(existing) if existing.will_wake(cx.waker()) => None,
+                slot_waker => slot_waker.replace(cx.waker().clone()),
+            };
+            return PollSlotOutcome::Pending {
+                _replaced_waker: replaced_waker,
             };
         }
 
-        let slot = self
+        let mut slot = self
             .slab
-            .get_mut(id)
+            .remove(id)
             .expect("slot verified present just above");
-        let replaced_waker = match &mut slot.waker {
-            Some(existing) if existing.will_wake(cx.waker()) => None,
-            slot_waker => slot_waker.replace(cx.waker().clone()),
-        };
-        PollSlotOutcome::Pending {
-            _replaced_waker: replaced_waker,
+        self.remove_ready_id(id);
+        self.release_quota_for_slot(&mut slot);
+        let outcome = slot
+            .outcome
+            .take()
+            .expect("slot outcome verified Some just above");
+        let released = slot.take_resources();
+        PollSlotOutcome::Ready {
+            outcome,
+            _released: released,
         }
     }
 
@@ -1058,6 +1068,14 @@ impl PendingTable {
                 }
             })
             .collect()
+    }
+
+    /// Returns `true` if `id` is still awaiting a reply (used by shared
+    /// fan-out timeout timers so already-completed slots never receive stale
+    /// timeout envelopes, `REQ-P2`).
+    #[inline]
+    pub(crate) fn is_slot_pending(&self, id: MessageId) -> bool {
+        self.slab.get(id).is_some_and(|slot| slot.outcome.is_none())
     }
 
     /// Returns all active uncompleted `MessageId`s across all targets (used on
@@ -1342,5 +1360,52 @@ mod tests {
         }
         assert_eq!(table.stored_len(), 0);
         assert_eq!(sys_quota.active_total(), 0);
+    }
+
+    #[test]
+    fn req_b2_slab_retired_saturated_tail_updates_compact_threshold_miri_safe() {
+        // 1. Normal burst (> SLAB_IDLE_SHRINK_THRESHOLD = 128) shrinks back to
+        //    SLAB_IDLE_RETAIN_SLOTS and advances `min_next_gen` to prevent ABA.
+        let mut slab = SlotGenSlab::<u32>::new(0);
+        let mut ids = Vec::with_capacity(150);
+        for i in 0..150u32 {
+            ids.push(slab.insert(i).unwrap());
+        }
+        assert!(slab.slots.capacity() > SLAB_IDLE_SHRINK_THRESHOLD);
+        for id in ids {
+            assert!(slab.remove(id).is_some());
+        }
+        assert_eq!(slab.len(), 0);
+        assert_eq!(slab.slots.len(), SLAB_IDLE_RETAIN_SLOTS);
+        assert!(slab.min_next_gen >= 2);
+        assert_eq!(slab.compact_threshold as usize, SLAB_IDLE_SHRINK_THRESHOLD);
+
+        // 2. Saturated (`u32::MAX`) slot at index 140 (> 128) is retained across
+        //    compaction AND raises `compact_threshold >= slots.capacity()`, so
+        //    subsequent idle `remove()`s on slot 0 do NOT re-trigger O(N) compaction!
+        let mut ids2 = Vec::with_capacity(150);
+        for i in 0..150u32 {
+            ids2.push(slab.insert(i).unwrap());
+        }
+        slab.slots[140].generation = u32::MAX;
+        let retired_id = MessageId::pack(140, 0, u32::MAX);
+        for (idx, id) in ids2.into_iter().enumerate() {
+            let remove_id = if idx == 140 { retired_id } else { id };
+            assert!(slab.remove(remove_id).is_some());
+        }
+        assert_eq!(slab.len(), 0);
+        assert_eq!(slab.slots.len(), 141);
+        assert_eq!(slab.slots[140].generation, u32::MAX);
+        assert!(
+            slab.compact_threshold as usize >= slab.slots.capacity(),
+            "compact_threshold ({}) must cover retained capacity ({}) to prevent per-remove O(N) compaction",
+            slab.compact_threshold,
+            slab.slots.capacity()
+        );
+        // Subsequent single-slot insert/remove reuses slot 0 cleanly without shrinking.
+        let reused = slab.insert(777).unwrap();
+        assert_eq!(reused.slot_index(), 0);
+        assert_eq!(slab.remove(reused), Some(777));
+        assert_eq!(slab.slots.len(), 141);
     }
 }

@@ -1112,6 +1112,34 @@ impl<A: BlockingActor> BlockingMailEndpoint for BlockingCtx<A> {
         )
     }
 
+    fn schedule_fan_out_timeout(
+        &self,
+        mut message_ids: crate::request::fan_out::SmallFanOutIds,
+        priority: Priority,
+        deadline: Instant,
+    ) -> Scheduled {
+        let header = self.weak_header.clone();
+        self.system.clock().schedule(
+            deadline,
+            Box::new(move || {
+                if header.is_closed() {
+                    return;
+                }
+                let req_opt = header.requester();
+                while let Some(mid) = message_ids.pop_front() {
+                    if req_opt.is_none_or(|r| r.is_slot_pending(mid)) {
+                        let _ = header.push_response_if_open(ResponseEnvelope::new(
+                            mid,
+                            None,
+                            priority,
+                            Err(RequestError::Timeout),
+                        ));
+                    }
+                }
+            }),
+        )
+    }
+
     fn wait_for_response(
         &self,
         message_id: MessageId,

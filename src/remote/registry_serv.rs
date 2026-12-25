@@ -161,16 +161,19 @@ impl SystemServiceClient {
     /// from `local_nonce` so restarted incarnations of the same `NodeId` start
     /// from disjoint `MessageId` / `SpawnId` spaces (`R08`).
     pub(crate) fn with_nonce(local_nonce: InstanceNonce) -> Self {
-        // SplitMix64 avalanche fold to a non-zero 32-bit initial generation.
+        // SplitMix64 avalanche fold to a non-zero 31-bit initial generation
+        // (`1..=0x7FFF_FFFF`), preserving 2.14B randomized cross-incarnation seeds
+        // while guaranteeing at least 2.14B slot reuses before `u32::MAX`
+        // retirement (`R08`, `REQ-B2`).
         let mut z = local_nonce.as_u64().wrapping_add(0x9E37_79B9_7F4A_7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
-        let base_gen = ((z as u32) ^ ((z >> 32) as u32)).max(1);
+        let base_gen = (((z as u32) ^ ((z >> 32) as u32)) & 0x7FFF_FFFF).max(1);
         Self {
             shards: Arc::new(std::array::from_fn(|idx| {
-                let shard_gen = base_gen
-                    .wrapping_add((idx as u32).wrapping_mul(0x0101_0101))
+                let shard_gen = (base_gen.wrapping_add((idx as u32).wrapping_mul(0x0101_0101))
+                    & 0x7FFF_FFFF)
                     .max(1);
                 CachePadded::new(Mutex::new(SlotGenSlab::with_initial_gen(
                     idx as u8, shard_gen,
@@ -789,5 +792,57 @@ mod tests {
         assert_eq!(client.reserved.load(Ordering::Acquire), 0);
         assert!(client.shards.iter().all(|t| t.lock().unwrap().len() == 0));
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn req_b2_system_service_client_with_nonce_never_seeds_saturated_gen() {
+        let mut nonces: Vec<u64> = vec![
+            0,
+            1,
+            2,
+            42,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            u32::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        nonces.extend(100u64..600u64);
+
+        for raw in nonces {
+            let client = SystemServiceClient::with_nonce(InstanceNonce::new(raw));
+            for (shard_idx, shard) in client.shards.iter().enumerate() {
+                let mut slab = shard.lock().unwrap();
+                let id1 = slab
+                    .insert(ServiceSlot {
+                        state: ServiceState::Disconnecting,
+                        waker: None,
+                    })
+                    .ok()
+                    .expect("fresh slab insert");
+                assert_eq!(id1.shard_index(), shard_idx);
+                assert_eq!(id1.slot_index(), 0);
+                assert!(
+                    (1..=0x7FFF_FFFF).contains(&id1.generation()),
+                    "nonce {raw} shard {shard_idx} seeded out-of-range gen {}",
+                    id1.generation()
+                );
+                assert!(slab.remove(id1).is_some());
+                let id2 = slab
+                    .insert(ServiceSlot {
+                        state: ServiceState::Disconnecting,
+                        waker: None,
+                    })
+                    .ok()
+                    .expect("reused slab insert");
+                assert_eq!(
+                    id2.slot_index(),
+                    0,
+                    "nonce {raw} shard {shard_idx} unexpectedly retired slot 0 on first use"
+                );
+                assert_eq!(id2.generation(), id1.generation() + 1);
+                assert!(slab.remove(id2).is_some());
+            }
+        }
     }
 }

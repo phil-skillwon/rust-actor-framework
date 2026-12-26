@@ -98,6 +98,7 @@ pub(crate) fn build_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, A
             if let Some(msg) = mutator_error {
                 return Err(ActorError::with_message(ErrorCode::InvalidArgument, *msg));
             }
+            validate_alpn_protocols(&config.alpn_protocols)?;
             Ok(TlsAcceptor::from(Arc::clone(config)))
         }
         TlsServerConfigKind::Standard {
@@ -164,6 +165,7 @@ pub(crate) fn build_tls_client_config(
             if let Some(msg) = mutator_error {
                 return Err(ActorError::with_message(ErrorCode::InvalidArgument, *msg));
             }
+            validate_alpn_protocols(&config.alpn_protocols)?;
             Ok(Arc::clone(config))
         }
         TlsClientConfigKind::Standard(std_cfg) => {
@@ -805,6 +807,52 @@ mod tests {
             )
             .is_ok()
         );
+
+        // `W1R4-B2`: `from_rustls` custom configs must enforce the same ALPN bounds!
+        let base_srv = {
+            let id = TlsIdentity::from_pem(srv_cert.as_bytes(), srv_key.as_bytes()).unwrap();
+            let (certs, key) = id.clone_parts_internal();
+            ServerConfig::builder_with_provider(resolve_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap()
+        };
+        let base_cli = {
+            let roots = build_root_store(&ca).unwrap();
+            ClientConfig::builder_with_provider(resolve_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        for bad_custom in [
+            vec![Vec::new()],
+            vec![vec![b'x'; 256]],
+            vec![vec![b'a'; 255]; 65],
+        ] {
+            let mut raw_s = base_srv.clone();
+            raw_s.alpn_protocols = bad_custom.clone();
+            assert_eq!(
+                build_tls_acceptor(&TlsServerConfig::from_rustls(Arc::new(raw_s)))
+                    .err()
+                    .unwrap()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "W1R4-B2: TlsServerConfig::from_rustls must validate ALPN protocols"
+            );
+            let mut raw_c = base_cli.clone();
+            raw_c.alpn_protocols = bad_custom;
+            assert_eq!(
+                build_tls_client_config(&TlsClientConfig::from_rustls(Arc::new(raw_c)))
+                    .err()
+                    .unwrap()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "W1R4-B2: TlsClientConfig::from_rustls must validate ALPN protocols"
+            );
+        }
 
         // `W1R3-B4`: exact `MAX_ALPN_LIST_WIRE_LEN` (64 x 255B entries = 16_384 B)
         // must complete a real `rustls` TLS handshake without hitting `ClientHello`

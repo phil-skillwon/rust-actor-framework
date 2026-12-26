@@ -1382,6 +1382,7 @@ impl RemoteManager {
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
         if let Some(rec) = peers.get(&peer_node_id)
             && !rec.active.is_closed()
+            && rec.active.transport() == transport
         {
             let key = CanonicalHostKey((canonicalize_host(host), port, transport));
             self.host_to_peer
@@ -6733,6 +6734,27 @@ mod tests {
             node_b.remote_manager().peer_for_endpoint(ep_up_tcp),
             None,
             "W1R3-B3: stale Plain TCP endpoint must be purged after TLS upgrade"
+        );
+        // `W1R4-B3`: a late `record_host_to_peer_if_connected` for stale `Tcp`
+        // must NOT insert a mismatched-transport entry onto an active `Tls` peer!
+        node_up.remote_manager().record_host_to_peer_if_connected(
+            "stale-tcp.local",
+            9000,
+            TransportKind::Tcp,
+            node_b.node_id(),
+            ep_up_tcp,
+        );
+        assert!(
+            !node_up
+                .remote_manager()
+                .host_to_peer
+                .lock()
+                .unwrap()
+                .contains_key(
+                    &super::BorrowedHostKey("stale-tcp.local", 9000, TransportKind::Tcp)
+                        as &dyn super::HostKeyLookup
+                ),
+            "W1R4-B3: record_host_to_peer_if_connected must ignore mismatched transport after TLS upgrade"
         );
 
         node_up.shutdown().await.unwrap();

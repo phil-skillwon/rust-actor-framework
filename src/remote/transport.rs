@@ -40,6 +40,16 @@ pub(crate) enum TransportWriteHalf {
 }
 
 impl TransportStream {
+    /// Returns the transport security mode (`Tcp` or `Tls`) of this stream.
+    #[inline]
+    pub(crate) const fn transport_kind(&self) -> crate::remote::TransportKind {
+        match self {
+            Self::Plain(_) => crate::remote::TransportKind::Tcp,
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => crate::remote::TransportKind::Tls,
+        }
+    }
+
     /// Splits this stream into independent read and write halves for dedicated
     /// connection Reader and Writer tasks (lock-free on Plain TCP).
     #[allow(dead_code)]
@@ -224,6 +234,10 @@ pub(crate) fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener, ActorEr
         )
     })?;
 
+    // On Unix/POSIX, `SO_REUSEADDR` enables immediate re-bind across `TIME_WAIT`
+    // without allowing active listener hijacking; on Windows, `SO_REUSEADDR`
+    // permits another process to hijack an actively bound socket, so skip it.
+    #[cfg(not(windows))]
     socket.set_reuse_address(true).map_err(|err| {
         ActorError::with_message(
             ErrorCode::InvalidArgument,
@@ -327,5 +341,43 @@ mod tests {
         r.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"world");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn p3_transport_ipv6_loopback_and_connect_error_paths() {
+        // 1. Connecting to an unbound port fails with NoRouteToReceivingNode.
+        let listener =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let unused_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let refused = connect_tcp(unused_addr, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NoRouteToReceivingNode);
+
+        // 2. Zero timeout triggers ConnectionTimeout deterministically.
+        let listener2 =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let res = connect_tcp(addr2, Duration::ZERO).await;
+        if let Err(err) = res {
+            assert_eq!(err.code, ErrorCode::ConnectionTimeout);
+        }
+
+        // 3. IPv6 loopback bind + connect + nodelay if IPv6 is enabled on host.
+        if let Ok(v6_listener) = bind_tcp_listener(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            0,
+        )) {
+            let v6_addr = v6_listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = v6_listener.accept().await.unwrap();
+                configure_tcp_stream(&tcp).unwrap();
+                assert!(tcp.nodelay().unwrap());
+            });
+            let cli = connect_tcp(v6_addr, Duration::from_secs(2)).await.unwrap();
+            assert!(cli.nodelay().unwrap());
+            srv.await.unwrap();
+        }
     }
 }

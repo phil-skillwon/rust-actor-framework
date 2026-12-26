@@ -121,10 +121,12 @@ impl FrameKind {
     }
 
     /// Returns `true` if this frame belongs on the dedicated non-blocking
-    /// control/response writer lane (everything except `OneWay` and `Request`).
+    /// control/response writer lane (everything except `OneWay`, `Request`, and
+    /// outer `ReservedRouted` envelopes, whose inner `FrameKind` determines the
+    /// actual lane — `REM-B14`).
     #[inline]
     pub const fn is_control_or_response(self) -> bool {
-        !matches!(self, Self::OneWay | Self::Request)
+        !matches!(self, Self::OneWay | Self::Request | Self::ReservedRouted)
     }
 }
 
@@ -135,6 +137,19 @@ impl FrameKind {
 /// - `[2]`: `kind: u8` (`FrameKind`)
 /// - `[3]`: `flags: u8` (`frame_flags::*`)
 /// - `[4..8]`: `payload_len: u32` (body length immediately following these 8 bytes)
+///
+/// # Examples
+///
+/// ```
+/// use raf::remote::frame::{FRAME_HEADER_LEN, FrameHeader, FrameKind};
+///
+/// let hdr = FrameHeader::new(FrameKind::Ping, 0, 8);
+/// let raw = hdr.to_bytes();
+/// let decoded = FrameHeader::decode_and_validate(&raw, 64 * 1024)?;
+/// assert_eq!(decoded, hdr);
+/// assert_eq!(decoded.total_frame_len(), FRAME_HEADER_LEN + 8);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FrameHeader {
     pub wire_version: u16,
@@ -366,8 +381,13 @@ impl RoutedFrame {
         }
         let inner_len = u32::try_from(self.inner_payload.len())
             .map_err(|_| ActorError::new(ErrorCode::FrameTooLarge))?;
+        let inner_hdr = FrameHeader::new(self.inner_kind, self.inner_flags, inner_len);
+        let _ = FrameHeader::decode_and_validate(
+            &inner_hdr.to_bytes(),
+            ctx.system().config().max_frame_size,
+        )?;
         let raw = RawFrame {
-            header: FrameHeader::new(self.inner_kind, self.inner_flags, inner_len),
+            header: inner_hdr,
             body: self.inner_payload.clone(),
         };
         WireFrame::decode_raw(raw, ctx)
@@ -1147,6 +1167,7 @@ impl WireFrame {
                 if let Some(bc) = f.broadcaster {
                     bc.wire_encode(dst, ctx)?;
                 }
+                ctx.check_additional_budget(dst, f.payload.len())?;
                 wire_buf::put_bytes(dst, &f.payload);
             }
             Self::Request(f) => {
@@ -1160,6 +1181,7 @@ impl WireFrame {
                     w.put_u32_le(f.variant_id.as_u32());
                     w.put_u64_le(f.message_id.as_raw());
                 });
+                ctx.check_additional_budget(dst, f.payload.len())?;
                 wire_buf::put_bytes(dst, &f.payload);
             }
             Self::ResponseOk(f) => {
@@ -1168,6 +1190,7 @@ impl WireFrame {
                     w.put_u64_le(f.dest_actor.as_u64());
                     w.put_u64_le(f.message_id.as_raw());
                 });
+                ctx.check_additional_budget(dst, f.payload.len())?;
                 wire_buf::put_bytes(dst, &f.payload);
             }
             Self::ResponseErr(f) => {
@@ -1272,6 +1295,10 @@ impl WireFrame {
                 }
                 let inner_len = u32::try_from(r.inner_payload.len())
                     .map_err(|_| ActorError::new(ErrorCode::FrameTooLarge))?;
+                ctx.check_additional_budget(
+                    dst,
+                    ROUTED_ENVELOPE_HEADER_LEN.saturating_add(r.inner_payload.len()),
+                )?;
                 wire_buf::write_fixed_with(dst, ROUTED_ENVELOPE_HEADER_LEN, |w| {
                     w.put_u8(0);
                     w.put_u64_le(r.origin_node.as_u64());
@@ -1434,7 +1461,26 @@ impl WireFrame {
                 if dst_actor == ActorId::REGISTRY_SERV || dst_actor == ActorId::SPAWN_SERV {
                     return None;
                 }
-                Some((src_actor, dst_actor, b.len() - fixed_len - extra_mc))
+                // For multicast `OneWay` frames emitted by a remote `BroadcastActor`
+                // on `origin_node`, key offload FIFO by `broadcaster.actor_id` so
+                // `ProxyDown` / `ActorUnpublished` for that broadcaster drains its
+                // in-flight deliveries causally (`REM-B5`).
+                let eff_src = if extra_mc == 16 {
+                    let bc_node = NodeId::new(u64::from_le_bytes(
+                        b[fixed_len..fixed_len + 8].try_into().ok()?,
+                    ));
+                    let bc_actor = ActorId::new(u64::from_le_bytes(
+                        b[fixed_len + 8..fixed_len + 16].try_into().ok()?,
+                    ));
+                    (bc_node == routed.origin_node
+                        && bc_actor != ActorId::INVALID
+                        && !bc_actor.is_reserved_system())
+                    .then_some(bc_actor)
+                    .or(src_actor)
+                } else {
+                    src_actor
+                };
+                Some((eff_src, dst_actor, b.len() - fixed_len - extra_mc))
             }
             FrameKind::Request => {
                 if b.len() < 46 {
@@ -2014,16 +2060,54 @@ enum DecoderState {
 ///   instead grows progressively in `<= 64 KiB` chunks as bytes arrive.
 /// - Automatically shrinks/replaces oversized `BytesMut` allocations once a
 ///   large frame has been consumed and the buffer is empty.
+///
+/// # Examples
+///
+/// ```
+/// use bytes::BytesMut;
+/// use raf::{ActorSystem, ActorSystemConfig};
+/// use raf::codec::{DecodeCtx, EncodeCtx};
+/// use raf::remote::frame::{FrameDecoder, WireFrame};
+///
+/// let sys = ActorSystem::new(ActorSystemConfig {
+///     worker_threads: Some(1),
+///     ..Default::default()
+/// })?;
+///
+/// let mut wire = BytesMut::new();
+/// let mut enc = EncodeCtx::new(&sys);
+/// WireFrame::Ping { seq: 7 }.encode_into(&mut wire, &mut enc)?;
+///
+/// let mut decoder = FrameDecoder::new(64 * 1024);
+/// decoder.push_bytes(&wire);
+/// let raw = decoder.try_decode_next()?.expect("complete Ping frame");
+/// let mut dec = DecodeCtx::new(&sys);
+/// assert_eq!(WireFrame::decode_raw(raw, &mut dec)?, WireFrame::Ping { seq: 7 });
+///
+/// sys.shutdown_blocking()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct FrameDecoder {
     buf: BytesMut,
     state: DecoderState,
-    max_frame_size: usize,
-    shrink_threshold: usize,
+    /// Tracks whether `buf`'s underlying backing allocation ever grew beyond
+    /// `INITIAL_DECODER_CAP` since the last reset to a fresh `2 KiB` slab.
+    /// Packed alongside `active_read_cap: u32` so `FrameDecoder` remains
+    /// exactly 64 bytes (one cache line) on 64-bit targets while `can_shrink_on_idle`
+    /// and `shrink_if_idle()` reliably detach oversized `KIND_ARC` slabs even
+    /// when `split_to` exhausted tail capacity to `<= INITIAL_DECODER_CAP` or
+    /// `buf` is non-unique (`W1R4-B1`).
+    backing_oversized: bool,
     /// Adaptive read chunk size while `WaitingHeader` (`INITIAL_DECODER_CAP`..=`PROGRESSIVE_READ_CHUNK`):
     /// preserves 2 KiB idle RSS while doubling up to 64 KiB on back-to-back full
     /// reads to eliminate 32x syscall amplification on pipelined links (`G17-PERF-03`).
-    active_read_cap: usize,
+    active_read_cap: u32,
+    max_frame_size: usize,
+    shrink_threshold: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FrameDecoder>() == 64);
 
 impl FrameDecoder {
     /// Creates a new `FrameDecoder` with `max_frame_size` (clamped to
@@ -2040,9 +2124,10 @@ impl FrameDecoder {
         Self {
             buf: BytesMut::with_capacity(INITIAL_DECODER_CAP),
             state: DecoderState::WaitingHeader,
+            backing_oversized: false,
+            active_read_cap: INITIAL_DECODER_CAP as u32,
             max_frame_size: max_frame_size.clamp(FRAME_HEADER_LEN, HARD_MAX_FRAME_SIZE),
             shrink_threshold: shrink_threshold.max(INITIAL_DECODER_CAP),
-            active_read_cap: INITIAL_DECODER_CAP,
         }
     }
 
@@ -2070,6 +2155,9 @@ impl FrameDecoder {
     #[inline]
     pub fn push_bytes(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
+        if self.buf.capacity() > INITIAL_DECODER_CAP {
+            self.backing_oversized = true;
+        }
     }
 
     /// Attempts to extract the next complete, validated [`RawFrame`] from the
@@ -2096,6 +2184,9 @@ impl FrameDecoder {
                     let total_len = header.total_frame_len();
                     if self.buf.len() < total_len {
                         return Ok(None);
+                    }
+                    if self.buf.capacity() > INITIAL_DECODER_CAP {
+                        self.backing_oversized = true;
                     }
                     let frame_bytes = self.buf.split_to(total_len).freeze();
                     self.state = DecoderState::WaitingHeader;
@@ -2151,34 +2242,56 @@ impl FrameDecoder {
             // full untrusted `payload_len` upfront, while scaling `active_read_cap`
             // from `INITIAL_DECODER_CAP` up to `PROGRESSIVE_READ_CHUNK` on
             // back-to-back full reads so pipelined streams drain in O(1) reads, `G17-PERF-03`).
-            let read_cap = match self.state {
-                DecoderState::WaitingHeader => self.active_read_cap,
+            let active_cap = self.active_read_cap as usize;
+            let (desired_cap, min_needed, oversized_total) = match self.state {
+                DecoderState::WaitingHeader => (
+                    active_cap,
+                    FRAME_HEADER_LEN.saturating_sub(self.buf.len()).max(1),
+                    None,
+                ),
                 DecoderState::ReadingBody(hdr) => {
-                    let remaining = hdr.total_frame_len().saturating_sub(self.buf.len());
-                    remaining.clamp(self.active_read_cap, PROGRESSIVE_READ_CHUNK)
+                    let total_len = hdr.total_frame_len();
+                    let remaining = total_len.saturating_sub(self.buf.len());
+                    if total_len > self.shrink_threshold {
+                        // Oversized frame (`REM-B3`): never over-read past the
+                        // frame boundary. Prevents 16->32 MiB / 64->128 MiB
+                        // doubling on the tail chunk and guarantees `buf` is
+                        // empty upon extraction so `maybe_shrink_buffer` always
+                        // releases the multi-MiB slab even under pipelining!
+                        let cap = remaining.min(PROGRESSIVE_READ_CHUNK);
+                        (cap, cap, Some(total_len))
+                    } else {
+                        let cap = remaining.clamp(active_cap, PROGRESSIVE_READ_CHUNK);
+                        (cap, remaining.min(PROGRESSIVE_READ_CHUNK), None)
+                    }
                 }
             };
-            // Rewind an empty `BytesMut` in-place when unique so `reserve(read_cap)`
-            // reuses the existing 64 KiB slab instead of doubling to ~126 KiB (`PERF-03`).
-            if self.buf.is_empty() && self.buf.capacity() < read_cap {
-                let _ = self.buf.try_reclaim(read_cap);
+            // Rewind an empty `BytesMut` in-place when remaining slab space falls
+            // to half the target chunk (reusing healthy `> desired_cap / 2` slabs
+            // across multiple small frames without per-frame `try_reclaim` atomic
+            // checks, while preventing buffer doubling on burst drain, `REM-P1`).
+            if self.buf.is_empty() && self.buf.capacity() <= desired_cap / 2 {
+                let _ = self.buf.try_reclaim(desired_cap);
             }
             let can_shrink_on_idle = self.buf.is_empty()
                 && matches!(self.state, DecoderState::WaitingHeader)
-                && (self.buf.capacity() > INITIAL_DECODER_CAP
-                    || self.active_read_cap > INITIAL_DECODER_CAP);
+                && (self.backing_oversized
+                    || self.buf.capacity() > INITIAL_DECODER_CAP
+                    || active_cap > INITIAL_DECODER_CAP);
 
-            let n = if can_shrink_on_idle {
-                // Only reserve up to `read_cap` when hot; if the underlying
-                // stream returns `Poll::Pending` (transitioned from hot burst
-                // to idle), immediately shrink back to `INITIAL_DECODER_CAP`
-                // (`2 KiB`) before suspending so idle connections never retain
-                // 64–126 KiB buffers (`PERF-03`).
-                if self.buf.capacity() < read_cap {
-                    self.buf.reserve(read_cap);
-                }
+            let (n, used_read_cap) = if can_shrink_on_idle {
+                // Only reserve up to `desired_cap` when existing remaining slab
+                // capacity cannot satisfy > half the target chunk (preserving
+                // `2K->4K->...->64K` burst ramp-up without abandoning healthy
+                // slabs on hot pipelines, `REM-P1`).
+                let probe_cap = if self.buf.capacity() > desired_cap / 2 {
+                    desired_cap.min(self.buf.capacity())
+                } else {
+                    self.buf.reserve(desired_cap);
+                    desired_cap
+                };
                 let first_poll = {
-                    let mut limited = reader.take(read_cap as u64);
+                    let mut limited = reader.take(probe_cap as u64);
                     let mut read_fut = std::pin::pin!(limited.read_buf(&mut self.buf));
                     std::future::poll_fn(|cx| match read_fut.as_mut().poll(cx) {
                         std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
@@ -2187,19 +2300,47 @@ impl FrameDecoder {
                     .await
                 };
                 match first_poll {
-                    Some(res) => res,
+                    Some(res) => (res, probe_cap),
                     None => {
                         self.shrink_if_idle();
-                        let mut idle_limited = reader.take(INITIAL_DECODER_CAP as u64);
-                        idle_limited.read_buf(&mut self.buf).await
+                        let idle_cap = INITIAL_DECODER_CAP.min(self.buf.capacity());
+                        let mut idle_limited = reader.take(idle_cap as u64);
+                        (idle_limited.read_buf(&mut self.buf).await, idle_cap)
                     }
                 }
             } else {
-                self.buf.reserve(read_cap);
+                let spare = self.buf.capacity() - self.buf.len();
+                let read_cap = if !self.buf.is_empty() {
+                    if spare >= min_needed {
+                        desired_cap.min(spare)
+                    } else if let Some(total_len) = oversized_total
+                        && self.buf.len() >= (total_len / 2).saturating_sub(total_len / 16)
+                    {
+                        // Once >= ~44% of an oversized frame has been received on
+                        // the wire, reserve the exact remaining frame bytes so
+                        // `BytesMut` grows via in-place `realloc`/`mremap`
+                        // straight to `~total_len` in one step instead of
+                        // undershooting and exponentially doubling to `~2x total_len`
+                        // on the tail chunk (`REM-B3` / `REM-P1`).
+                        self.buf.reserve(total_len.saturating_sub(self.buf.len()));
+                        desired_cap
+                    } else {
+                        self.buf.reserve(desired_cap);
+                        desired_cap
+                    }
+                } else if spare > desired_cap / 2 {
+                    desired_cap.min(spare)
+                } else {
+                    self.buf.reserve(desired_cap);
+                    desired_cap
+                };
                 let mut limited = reader.take(read_cap as u64);
-                limited.read_buf(&mut self.buf).await
+                (limited.read_buf(&mut self.buf).await, read_cap)
+            };
+            if self.buf.capacity() > INITIAL_DECODER_CAP {
+                self.backing_oversized = true;
             }
-            .map_err(|io_err| {
+            let n = n.map_err(|io_err| {
                 ActorError::with_message(
                     ErrorCode::RemoteLinkUnreachable,
                     format!("connection read error: {io_err}"),
@@ -2209,17 +2350,16 @@ impl FrameDecoder {
                 // Peer closed stream: discard any incomplete trailing frame cleanly.
                 self.buf.clear();
                 self.state = DecoderState::WaitingHeader;
-                self.active_read_cap = INITIAL_DECODER_CAP;
-                self.maybe_shrink_buffer(0);
+                self.shrink_if_idle();
                 return Ok(None);
             }
-            if n >= read_cap {
+            if n >= used_read_cap {
                 self.active_read_cap = self
                     .active_read_cap
                     .saturating_mul(2)
-                    .min(PROGRESSIVE_READ_CHUNK);
-            } else if n < read_cap / 2 && self.active_read_cap > INITIAL_DECODER_CAP {
-                self.active_read_cap = (self.active_read_cap / 2).max(INITIAL_DECODER_CAP);
+                    .min(PROGRESSIVE_READ_CHUNK as u32);
+            } else if n < used_read_cap / 2 && self.active_read_cap > INITIAL_DECODER_CAP as u32 {
+                self.active_read_cap = (self.active_read_cap / 2).max(INITIAL_DECODER_CAP as u32);
             }
             // Refresh progress once a valid frame header has been parsed and
             // bytes continue to stream in for its body.
@@ -2237,13 +2377,26 @@ impl FrameDecoder {
     /// `2 KiB` when the decoder is idle with no buffered partial frame (`PERF-03`).
     #[inline]
     pub fn shrink_if_idle(&mut self) {
-        if self.buf.is_empty()
-            && matches!(self.state, DecoderState::WaitingHeader)
-            && (self.buf.capacity() > INITIAL_DECODER_CAP
-                || self.active_read_cap > INITIAL_DECODER_CAP)
-        {
-            self.buf = BytesMut::with_capacity(INITIAL_DECODER_CAP);
-            self.active_read_cap = INITIAL_DECODER_CAP;
+        if self.buf.is_empty() && matches!(self.state, DecoderState::WaitingHeader) {
+            if self.backing_oversized {
+                // Backing `Shared` slab exceeded `INITIAL_DECODER_CAP`: detach
+                // unconditionally even when `!is_unique()` and remaining tail
+                // capacity happens to equal `INITIAL_DECODER_CAP` (`W1R4-B1`).
+                self.buf = BytesMut::with_capacity(INITIAL_DECODER_CAP);
+                self.backing_oversized = false;
+            } else {
+                // Probe `INITIAL_DECODER_CAP + 1` first for callers/tests that
+                // grew `buf` externally, then attempt a zero-alloc rewind of a
+                // unique 2 KiB slab before replacing `self.buf` (`W1R3-B5`).
+                let _ = self.buf.try_reclaim(INITIAL_DECODER_CAP + 1);
+                if self.buf.capacity() < INITIAL_DECODER_CAP {
+                    let _ = self.buf.try_reclaim(INITIAL_DECODER_CAP);
+                }
+                if self.buf.capacity() != INITIAL_DECODER_CAP {
+                    self.buf = BytesMut::with_capacity(INITIAL_DECODER_CAP);
+                }
+            }
+            self.active_read_cap = INITIAL_DECODER_CAP as u32;
         }
     }
 
@@ -2260,7 +2413,8 @@ impl FrameDecoder {
             let mut fresh = BytesMut::with_capacity(INITIAL_DECODER_CAP.max(self.buf.len()));
             fresh.extend_from_slice(&self.buf);
             self.buf = fresh;
-            self.active_read_cap = INITIAL_DECODER_CAP;
+            self.backing_oversized = self.buf.capacity() > INITIAL_DECODER_CAP;
+            self.active_read_cap = INITIAL_DECODER_CAP as u32;
         }
     }
 }
@@ -2554,6 +2708,7 @@ mod tests {
         // Verify control/response lane separation
         assert!(!FrameKind::OneWay.is_control_or_response());
         assert!(!FrameKind::Request.is_control_or_response());
+        assert!(!FrameKind::ReservedRouted.is_control_or_response());
         assert!(FrameKind::ResponseOk.is_control_or_response());
         assert!(FrameKind::Ping.is_control_or_response());
         assert!(FrameKind::KillActor.is_control_or_response());
@@ -2767,7 +2922,7 @@ mod tests {
             max_requested: 0,
         };
         let mut dec = FrameDecoder::new(128 * 1024);
-        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP);
+        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP as u32);
 
         let raw = dec.read_next_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(raw.body.len(), 64 * 1024);
@@ -2800,6 +2955,438 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP);
+        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP as u32);
+    }
+
+    #[tokio::test]
+    async fn rem_b3_and_rem_p1_oversized_pipelined_shrink_no_split_realloc_and_wakeup_ramp() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct PatternReader {
+            data: Vec<u8>,
+            pos: usize,
+            pattern: Vec<usize>,
+            pat_idx: usize,
+            pending_once_at: Option<usize>,
+        }
+        impl AsyncRead for PatternReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.pending_once_at == Some(self.pos) {
+                    self.pending_once_at = None;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if self.pos >= self.data.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                let step = self.pattern[self.pat_idx % self.pattern.len()];
+                self.pat_idx += 1;
+                let n = buf.remaining().min(step).min(self.data.len() - self.pos);
+                buf.put_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Oversized frame (1 MiB, shrink_threshold = 256 KiB) followed by
+        //    32 pipelined 64 B frames (2 KiB > 1 KiB copy threshold):
+        //    never over-reads into trailing frames and immediately shrinks back
+        //    to 2 KiB after extracting the oversized frame (`REM-B3`).
+        let mut small = FrameHeader::new(FrameKind::OneWay, 0, 56)
+            .to_bytes()
+            .to_vec();
+        small.resize(64, 0xCC);
+        let big_total = 1024 * 1024usize;
+        let mut big = FrameHeader::new(FrameKind::OneWay, 0, (big_total - FRAME_HEADER_LEN) as u32)
+            .to_bytes()
+            .to_vec();
+        big.resize(big_total, 0xAA);
+
+        let mut stream = Vec::with_capacity(big_total + 32 * 64);
+        stream.extend_from_slice(&big);
+        for _ in 0..32 {
+            stream.extend_from_slice(&small);
+        }
+
+        let mut dec = FrameDecoder::with_shrink_threshold(16 * 1024 * 1024, 256 * 1024);
+        // Warm decoder up to 64 KiB first.
+        let mut warm = PatternReader {
+            data: small.repeat(2016),
+            pos: 0,
+            pattern: vec![65_536],
+            pat_idx: 0,
+            pending_once_at: None,
+        };
+        for _ in 0..2016 {
+            assert!(dec.read_next_frame(&mut warm).await.unwrap().is_some());
+        }
+        assert_eq!(dec.active_read_cap, PROGRESSIVE_READ_CHUNK as u32);
+
+        let mut reader = PatternReader {
+            data: stream,
+            pos: 0,
+            pattern: vec![65_536 - 128, 65_536],
+            pat_idx: 0,
+            pending_once_at: None,
+        };
+        let raw_big = dec.read_next_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(raw_big.body.len(), big_total - FRAME_HEADER_LEN);
+        assert_eq!(
+            dec.buffer_capacity(),
+            INITIAL_DECODER_CAP,
+            "REM-B3: oversized pipelined frame must not over-read and must shrink back to 2 KiB"
+        );
+        assert_eq!(dec.buffered_len(), 0);
+        for _ in 0..32 {
+            let f = dec.read_next_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(f.body.len(), 56);
+        }
+
+        // 2. Fragmented small frames (100 B + 156 B) must NOT reallocate 2 KiB -> 4 KiB
+        //    when existing spare capacity already fits the remaining bytes (`REM-P1`).
+        let mut f256 = FrameHeader::new(FrameKind::OneWay, 0, 248)
+            .to_bytes()
+            .to_vec();
+        f256.resize(256, 0x55);
+        let mut dec_small = FrameDecoder::new(16 * 1024 * 1024);
+        let mut split_reader = PatternReader {
+            data: f256.repeat(32),
+            pos: 0,
+            pattern: vec![100, 156],
+            pat_idx: 0,
+            pending_once_at: None,
+        };
+        for _ in 0..32 {
+            let f = dec_small
+                .read_next_frame(&mut split_reader)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f.body.len(), 248);
+            assert!(
+                dec_small.buffer_capacity() <= INITIAL_DECODER_CAP,
+                "REM-P1: fragmented 256B frames must stay within 2 KiB slab, got {}",
+                dec_small.buffer_capacity()
+            );
+        }
+
+        // 3. Idle-shrink wakeup scaling (`REM-P1`): after `can_shrink_on_idle` hits
+        //    `Poll::Pending` and shrinks `active_read_cap` from 64 KiB -> 2 KiB,
+        //    waking up with a full 2 KiB chunk must immediately ramp `active_read_cap`
+        //    to 4 KiB (not compare against stale pre-shrink 64 KiB!).
+        let mut dec_wake = FrameDecoder::new(16 * 1024 * 1024);
+        dec_wake.active_read_cap = PROGRESSIVE_READ_CHUNK as u32;
+        dec_wake.buf = BytesMut::with_capacity(PROGRESSIVE_READ_CHUNK);
+        let mut wake_reader = PatternReader {
+            data: small.repeat(64), // 4 KiB ready after one Pending
+            pos: 0,
+            pattern: vec![4096],
+            pat_idx: 0,
+            pending_once_at: Some(0),
+        };
+        let first = dec_wake
+            .read_next_frame(&mut wake_reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.body.len(), 56);
+        assert_eq!(
+            dec_wake.active_read_cap,
+            (INITIAL_DECODER_CAP * 2) as u32,
+            "REM-P1: full 2 KiB wakeup read after idle shrink must ramp active_read_cap to 4 KiB"
+        );
+    }
+
+    #[tokio::test]
+    async fn rem_b5_and_rem_b14_routed_broadcaster_offload_key_and_decode_inner_limit() {
+        let sys = ActorSystem::new(ActorSystemConfig {
+            max_frame_size: 256,
+            ..Default::default()
+        })
+        .unwrap();
+        let origin = NodeId::new(10);
+        let foreign = NodeId::new(20);
+        let final_node = NodeId::new(30);
+        let bc_actor = ActorId::new(777);
+        let orig_sender = ActorId::new(555);
+        let dst_actor = ActorId::new(888);
+
+        // 1. Multicast routed `OneWay` from `origin`'s BroadcastActor keys on `broadcaster.actor_id`.
+        let encode_one_way = |broadcaster: Option<ActorAddr>| {
+            let mut inner = BytesMut::new();
+            let mut enc = EncodeCtx::new(&sys);
+            WireFrame::OneWay(OneWayFrame {
+                source_actor: Some(orig_sender),
+                source_node: Some(foreign),
+                dest_actor: dst_actor,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: ProtocolId::new(1),
+                protocol_version: ProtocolVersion::V1,
+                codec_id: CodecId::RAF_BINARY,
+                variant_id: VariantId::new(1),
+                priority: Priority::Normal,
+                broadcaster,
+                payload: Bytes::from_static(b"hello-mc"),
+            })
+            .encode_into(&mut inner, &mut enc)
+            .unwrap();
+            let raw_hdr = FrameHeader::decode_and_validate(
+                inner[..FRAME_HEADER_LEN].try_into().unwrap(),
+                256,
+            )
+            .unwrap();
+            RoutedFrame {
+                origin_node: origin,
+                final_node,
+                hop_ttl: 3,
+                inner_kind: raw_hdr.kind,
+                inner_flags: raw_hdr.flags,
+                inner_payload: inner.freeze().slice(FRAME_HEADER_LEN..),
+            }
+        };
+
+        let routed_origin_bc = encode_one_way(Some(ActorAddr::new(origin, bc_actor)));
+        assert_eq!(
+            WireFrame::peek_routed_offload_meta(&routed_origin_bc),
+            Some((Some(bc_actor), dst_actor, 8))
+        );
+
+        let routed_foreign_bc = encode_one_way(Some(ActorAddr::new(foreign, bc_actor)));
+        assert_eq!(
+            WireFrame::peek_routed_offload_meta(&routed_foreign_bc),
+            Some((Some(orig_sender), dst_actor, 8))
+        );
+
+        // `W1R2-B5`: `broadcaster.actor_id == ActorId::INVALID` must fall back to `source_actor`.
+        let routed_invalid_bc = encode_one_way(Some(ActorAddr::new(origin, ActorId::INVALID)));
+        assert_eq!(
+            WireFrame::peek_routed_offload_meta(&routed_invalid_bc),
+            Some((Some(orig_sender), dst_actor, 8))
+        );
+
+        // 2. `RoutedFrame::decode_inner` enforces `ctx.system().config().max_frame_size` (`REM-B14`).
+        let oversized_routed = RoutedFrame {
+            origin_node: origin,
+            final_node,
+            hop_ttl: 2,
+            inner_kind: FrameKind::OneWay,
+            inner_flags: 0,
+            inner_payload: Bytes::from(vec![0u8; 300]),
+        };
+        let mut dctx = DecodeCtx::new(&sys);
+        assert_eq!(
+            oversized_routed.decode_inner(&mut dctx).unwrap_err().code,
+            ErrorCode::FrameTooLarge
+        );
+
+        // 3. `W1R2-P4`: `WireFrame::encode_into` rejects oversized payloads BEFORE
+        //    allocating/copying the payload bytes into `dst`.
+        let oversized_one_way = WireFrame::OneWay(OneWayFrame {
+            source_actor: None,
+            source_node: None,
+            dest_actor: dst_actor,
+            export_gen: ExportGeneration::INITIAL,
+            protocol_id: ProtocolId::new(1),
+            protocol_version: ProtocolVersion::V1,
+            codec_id: CodecId::RAF_BINARY,
+            variant_id: VariantId::new(1),
+            priority: Priority::Normal,
+            broadcaster: None,
+            payload: Bytes::from(vec![0x77u8; 64 * 1024]),
+        });
+        let mut dst = BytesMut::with_capacity(64);
+        let mut enc = EncodeCtx::new(&sys);
+        assert_eq!(
+            oversized_one_way
+                .encode_into(&mut dst, &mut enc)
+                .unwrap_err()
+                .code,
+            ErrorCode::FrameTooLarge
+        );
+        assert!(dst.is_empty());
+        assert!(
+            dst.capacity() < 1024,
+            "W1R2-P4: oversized WireFrame::encode_into must not allocate 64 KiB before rejecting, cap={}",
+            dst.capacity()
+        );
+
+        sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn w1r3_b5_shrink_if_idle_releases_exhausted_kind_arc_slabs() {
+        let make_frame_bytes = |payload_len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
+            let hdr = FrameHeader::new(FrameKind::OneWay, 0, payload_len as u32);
+            out.extend_from_slice(&hdr.to_bytes());
+            out.resize(FRAME_HEADER_LEN + payload_len, 0xAB);
+            out
+        };
+
+        // 1. Live-connection-style 256 KiB slab split down to exact `cap == 2048`:
+        //    `shrink_if_idle()` must rewind-probe and release the 256 KiB backing
+        //    instead of keeping it pinned because `2048 > 2048` is false!
+        let mut dec = FrameDecoder::new(32 * 1024 * 1024);
+        dec.buf = BytesMut::with_capacity(256 * 1024);
+        let exact_tail_frame =
+            make_frame_bytes(256 * 1024 - INITIAL_DECODER_CAP - FRAME_HEADER_LEN);
+        dec.buf.extend_from_slice(&exact_tail_frame);
+        let extracted = dec
+            .try_decode_next()
+            .unwrap()
+            .expect("decoded 254 KiB frame");
+        assert_eq!(dec.buffer_capacity(), INITIAL_DECODER_CAP);
+        drop(extracted); // `dec.buf` is now sole owner of the 256 KiB `KIND_ARC` slab.
+        dec.shrink_if_idle();
+        assert_eq!(dec.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert!(
+            !dec.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
+            "W1R3-B5: 256 KiB backing slab must have been freed by shrink_if_idle()"
+        );
+
+        // 2. Public `push_bytes`: oversized frame (> 256 KiB shrink_threshold)
+        //    followed by 32 x 64 B pipelined frames (`2048 B > PIPELINED_SHRINK_COPY_MAX`)
+        //    drains `cap` to `0` while pinning the oversized `KIND_ARC`.
+        //    `shrink_if_idle()` must release it!
+        #[cfg(miri)]
+        const BIG_FRAME_BYTES: usize = 512 * 1024;
+        #[cfg(not(miri))]
+        const BIG_FRAME_BYTES: usize = 16 * 1024 * 1024;
+        let mut dec_big = FrameDecoder::new(32 * 1024 * 1024);
+        let big_frame = make_frame_bytes(BIG_FRAME_BYTES - FRAME_HEADER_LEN);
+        let small_frame = make_frame_bytes(64 - FRAME_HEADER_LEN);
+        dec_big.push_bytes(&big_frame);
+        for _ in 0..32 {
+            dec_big.push_bytes(&small_frame);
+        }
+        let mut frames = Vec::with_capacity(33);
+        while let Some(f) = dec_big.try_decode_next().unwrap() {
+            frames.push(f);
+        }
+        assert_eq!(frames.len(), 33);
+        assert!(dec_big.buffer_capacity() < INITIAL_DECODER_CAP);
+        drop(frames);
+        dec_big.shrink_if_idle();
+        assert_eq!(dec_big.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert!(
+            !dec_big.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
+            "W1R3-B5: 16 MiB backing slab must have been freed by shrink_if_idle()"
+        );
+
+        // 3. Normal 2 KiB slab after one 64 B frame rewinds in-place with ZERO
+        //    reallocation when idle and unique.
+        let mut dec_small = FrameDecoder::new(64 * 1024);
+        let orig_ptr = dec_small.buf.as_ptr();
+        dec_small.push_bytes(&small_frame);
+        let f = dec_small.try_decode_next().unwrap().expect("decoded 64B");
+        drop(f);
+        assert_eq!(dec_small.buffer_capacity(), INITIAL_DECODER_CAP - 64);
+        dec_small.shrink_if_idle();
+        assert_eq!(dec_small.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert_eq!(
+            dec_small.buf.as_ptr(),
+            orig_ptr,
+            "W1R3-B5: unique 2 KiB slab must rewind in place with zero heap allocation"
+        );
+
+        // 4. `W1R4-B1` (part 1a): non-unique oversized `KIND_ARC` slab with exact
+        //    `cap == INITIAL_DECODER_CAP` must STILL detach immediately on
+        //    `shrink_if_idle()` while the extracted `RawFrame` is still alive!
+        let mut dec_non_unique = FrameDecoder::new(32 * 1024 * 1024);
+        dec_non_unique.buf = BytesMut::with_capacity(256 * 1024);
+        dec_non_unique.buf.extend_from_slice(&exact_tail_frame);
+        let held_frame = dec_non_unique
+            .try_decode_next()
+            .unwrap()
+            .expect("decoded 254 KiB frame");
+        assert_eq!(dec_non_unique.buffer_capacity(), INITIAL_DECODER_CAP);
+        let old_tail_ptr = dec_non_unique.buf.as_ptr();
+        // Keep `held_frame` alive (`!is_unique()`) while shrinking!
+        dec_non_unique.shrink_if_idle();
+        assert_eq!(dec_non_unique.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert_ne!(
+            dec_non_unique.buf.as_ptr(),
+            old_tail_ptr,
+            "W1R4-B1: non-unique oversized KIND_ARC at exact 2048 tail cap must detach on shrink_if_idle()"
+        );
+        drop(held_frame);
+        assert!(
+            !dec_non_unique.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
+            "W1R4-B1: detached buffer must be a fresh 2 KiB slab"
+        );
+
+        // 5. `W1R4-B1` (part 1b): TLS-sized 16 KiB chunk reads of a ~132 KiB frame
+        //    (`<= 256 KiB` shrink_threshold) can leave `cap in 1025..=2048` with
+        //    `active_read_cap == 2048`. Re-entering `read_next_frame` when the peer
+        //    goes idle (`Poll::Pending`) must still trigger `can_shrink_on_idle`!
+        struct ChunkedThenPendingReader {
+            data: Vec<u8>,
+            pos: usize,
+            chunks: Vec<usize>,
+            chunk_idx: usize,
+        }
+        impl tokio::io::AsyncRead for ChunkedThenPendingReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.chunk_idx >= self.chunks.len() {
+                    return std::task::Poll::Pending;
+                }
+                let want = self.chunks[self.chunk_idx]
+                    .min(self.data.len() - self.pos)
+                    .min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + want]);
+                self.pos += want;
+                if want == self.chunks[self.chunk_idx] || self.pos == self.data.len() {
+                    self.chunk_idx += 1;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let tls_frame = make_frame_bytes(133_668 - FRAME_HEADER_LEN);
+        let mut reader = ChunkedThenPendingReader {
+            data: tls_frame,
+            pos: 0,
+            chunks: vec![
+                2048, 16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384, 548,
+            ],
+            chunk_idx: 0,
+        };
+        let mut dec_tls = FrameDecoder::new(16 * 1024 * 1024);
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        {
+            let mut fut = std::pin::pin!(dec_tls.read_next_frame(&mut reader));
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Ok(Some(raw))) => {
+                    assert_eq!(raw.header.total_frame_len(), 133_668);
+                    drop(raw);
+                }
+                other => panic!("expected complete 133_668 B frame, got {other:?}"),
+            }
+        }
+        assert_eq!(dec_tls.active_read_cap, INITIAL_DECODER_CAP as u32);
+        assert!(dec_tls.buffer_capacity() <= INITIAL_DECODER_CAP);
+        // Poll next frame once -> hits `Poll::Pending` -> `can_shrink_on_idle` must shrink!
+        {
+            let mut fut = std::pin::pin!(dec_tls.read_next_frame(&mut reader));
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                std::task::Poll::Pending
+            ));
+        }
+        assert_eq!(dec_tls.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert!(
+            !dec_tls.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
+            "W1R4-B1: TLS-chunked 132 KiB slab must shrink immediately on idle poll"
+        );
     }
 }

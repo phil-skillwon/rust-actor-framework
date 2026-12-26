@@ -8,7 +8,7 @@
 //! connection establishment.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -26,9 +26,46 @@ const MAX_LABEL_LEN: usize = 63;
 /// Stagger delay between interleaved address-family dials (RFC 8305 Happy Eyeballs).
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 
+/// Returns `true` when `ip` (including IPv4-mapped IPv6 addresses such as
+/// `::ffff:0.0.0.0`, `::ffff:224.0.0.1`, or `::ffff:255.255.255.255`) is
+/// unspecified, multicast, or limited broadcast — and therefore forbidden as a
+/// dialable or advertised remote peer target (`REM-B1`).
+#[inline]
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
+    let check_ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    let is_broadcast = matches!(check_ip, IpAddr::V4(v4) if v4.is_broadcast());
+    check_ip.is_unspecified() || check_ip.is_multicast() || is_broadcast
+}
+
+/// Returns `true` when the final DNS label is all-decimal or `0x`/`0X` hex
+/// (WHATWG URL Standard "ends in a number" / RFC 3696 §2). OS resolvers such
+/// as glibc `getaddrinfo` / `inet_aton` interpret non-canonical numeric
+/// shorthand strings (e.g. `"0"`, `"0.0"`, `"0x0"`, `"224.1"`, `"0xffffffff"`,
+/// `"0377.0377.0377.0377"`) as IPv4 literals even though `IpAddr::from_str`
+/// rejects them (`REM-B1`).
+#[inline]
+fn ends_in_a_number(trimmed: &str) -> bool {
+    let last = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let b = last.as_bytes();
+    b.len() >= 2
+        && b[0] == b'0'
+        && (b[1] == b'x' || b[1] == b'X')
+        && b[2..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Validates an RFC 1123 DNS hostname (length `1..=253`, ASCII `[A-Za-z0-9.-]`,
 /// labels `1..=63` bytes neither starting nor ending with `-`, no empty labels,
-/// no control/whitespace/URI/port characters).
+/// no control/whitespace/URI/port characters, and no non-canonical `inet_aton`
+/// numeric IPv4 shorthand).
 pub(crate) fn validate_hostname_with_code(host: &str, code: ErrorCode) -> Result<(), ActorError> {
     if host.is_empty() || host.len() > MAX_HOSTNAME_LEN {
         return Err(ActorError::with_message(
@@ -88,6 +125,17 @@ pub(crate) fn validate_hostname_with_code(host: &str, code: ErrorCode) -> Result
         }
     }
 
+    // IP literals never legally take a DNS trailing root dot (e.g. `"127.0.0.1."`
+    // fails `rustls-pki-types::ServerName::try_from` after TCP connect, `W1R2-B6`).
+    if host.parse::<IpAddr>().is_err() && ends_in_a_number(trimmed) {
+        return Err(ActorError::with_message(
+            code,
+            format!(
+                "invalid hostname `{host}`: non-canonical numeric/shorthand IPv4 hostname is forbidden"
+            ),
+        ));
+    }
+
     Ok(())
 }
 
@@ -100,26 +148,21 @@ pub(crate) fn validate_hostname(host: &str) -> Result<(), ActorError> {
 /// Validates an untrusted wire hostname, returning `ErrorCode::SerializationFailed` on error.
 ///
 /// Rejects unroutable IPv4/IPv6 literal strings (`0.0.0.0`, multicast, broadcast)
-/// so a malicious peer cannot bypass `WireActorRef` socket IP validation via
-/// `FLAG_HOST_ADDR` (`R2-BUG-08`).
+/// and non-canonical `inet_aton` numeric shorthands (`"0"`, `"0.0"`, `"0x0"`,
+/// `"224.1"`, `"0xffffffff"`) so a malicious peer cannot bypass `WireActorRef`
+/// socket IP validation via `FLAG_HOST_ADDR` (`R2-BUG-08` / `REM-B1`).
 #[inline]
 pub(crate) fn validate_wire_hostname(host: &str) -> Result<(), ActorError> {
     validate_hostname_with_code(host, ErrorCode::SerializationFailed)?;
-    let trimmed = host.strip_suffix('.').unwrap_or(host);
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        let check_ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 => v4,
-        };
-        let is_broadcast = matches!(check_ip, IpAddr::V4(v4) if v4.is_broadcast());
-        if check_ip.is_unspecified() || check_ip.is_multicast() || is_broadcast {
-            return Err(ActorError::with_message(
-                ErrorCode::SerializationFailed,
-                format!(
-                    "invalid wire hostname `{host}`: unspecified, multicast, and broadcast IP literals are forbidden"
-                ),
-            ));
-        }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_forbidden_ip(ip)
+    {
+        return Err(ActorError::with_message(
+            ErrorCode::SerializationFailed,
+            format!(
+                "invalid wire hostname `{host}`: unspecified, multicast, and broadcast IP literals are forbidden"
+            ),
+        ));
     }
     Ok(())
 }
@@ -173,7 +216,21 @@ pub(crate) async fn resolve_endpoint(
     timeout: Duration,
 ) -> Result<Vec<SocketAddr>, ActorError> {
     match target {
-        EndpointAddr::Socket(addr) => Ok(vec![*addr]),
+        EndpointAddr::Socket(addr) => {
+            if addr.port() == 0 {
+                return Err(ActorError::with_message(
+                    ErrorCode::InvalidArgument,
+                    format!("target port for socket `{addr}` must be >= 1"),
+                ));
+            }
+            if is_forbidden_ip(addr.ip()) {
+                return Err(ActorError::with_message(
+                    ErrorCode::InvalidArgument,
+                    format!("target socket IP `{addr}` is unspecified, multicast, or broadcast"),
+                ));
+            }
+            Ok(vec![*addr])
+        }
         EndpointAddr::Host { host, port } => {
             if *port == 0 {
                 return Err(ActorError::with_message(
@@ -181,9 +238,18 @@ pub(crate) async fn resolve_endpoint(
                     format!("target port for host `{host}` must be >= 1"),
                 ));
             }
-            // Fast path: allow explicit IP literals passed to `tcp_host`/`tls_host`
-            // without incurring a DNS lookup.
+            // Fast path: allow explicit routable IP literals (without DNS
+            // trailing dot, `W1R2-B6`) passed to `tcp_host`/`tls_host` without
+            // incurring a DNS lookup, while rejecting forbidden IPs (`REM-B1`).
             if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_forbidden_ip(ip) {
+                    return Err(ActorError::with_message(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "target IP literal `{host}` is unspecified, multicast, or broadcast"
+                        ),
+                    ));
+                }
                 return Ok(vec![SocketAddr::new(ip, *port)]);
             }
             validate_hostname(host)?;
@@ -204,11 +270,13 @@ pub(crate) async fn resolve_endpoint(
                         )
                     })?;
 
-            let candidates = interleave_address_families(lookup_res);
+            // Filter unroutable/forbidden IPs returned by untrusted DNS responses (`REM-B1`).
+            let candidates =
+                interleave_address_families(lookup_res.filter(|a| !is_forbidden_ip(a.ip())));
             if candidates.is_empty() {
                 return Err(ActorError::with_message(
                     ErrorCode::NoRouteToReceivingNode,
-                    format!("DNS lookup for {host}:{port} returned zero addresses"),
+                    format!("DNS lookup for {host}:{port} returned zero routable addresses"),
                 ));
             }
             Ok(candidates)
@@ -226,18 +294,32 @@ pub(crate) async fn connect_tcp_endpoint(
     timeout: Duration,
 ) -> Result<(TcpStream, SocketAddr), ActorError> {
     if let EndpointAddr::Socket(addr) = target {
+        if addr.port() == 0 {
+            return Err(ActorError::with_message(
+                ErrorCode::InvalidArgument,
+                format!("target port for socket `{addr}` must be >= 1"),
+            ));
+        }
+        if is_forbidden_ip(addr.ip()) {
+            return Err(ActorError::with_message(
+                ErrorCode::InvalidArgument,
+                format!("target socket IP `{addr}` is unspecified, multicast, or broadcast"),
+            ));
+        }
         let stream = connect_tcp(*addr, timeout).await?;
         return Ok((stream, *addr));
     }
 
-    let deadline = Instant::now().checked_add(timeout);
+    // Use `tokio::time::Instant` consistently with `tokio::time::timeout` so
+    // paused virtual clocks never spin-loop on timeout expiry (`W1R2-B7`).
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
     let candidates = resolve_endpoint(target, timeout).await?;
 
     if candidates.len() == 1 {
         let addr = candidates[0];
         let rem = match deadline {
             Some(d) => {
-                let r = d.saturating_duration_since(Instant::now());
+                let r = d.saturating_duration_since(tokio::time::Instant::now());
                 if r.is_zero() {
                     return Err(ActorError::with_message(
                         ErrorCode::ConnectionTimeout,
@@ -260,7 +342,7 @@ pub(crate) async fn connect_tcp_endpoint(
 
     loop {
         if let Some(d) = deadline
-            && Instant::now() >= d
+            && tokio::time::Instant::now() >= d
         {
             pending.abort_all();
             return Err(ActorError::with_message(
@@ -290,17 +372,30 @@ pub(crate) async fn connect_tcp_endpoint(
             ));
         }
 
+        let has_more_candidates = next_idx < candidates.len();
         let wait_window = match deadline {
             Some(d) => {
-                let rem = d.saturating_duration_since(Instant::now());
-                if next_idx < candidates.len() {
-                    Some(rem.min(HAPPY_EYEBALLS_DELAY))
+                let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    pending.abort_all();
+                    return Err(ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!("TCP connect to {target} timed out after {timeout:?}"),
+                    ));
+                }
+                if has_more_candidates {
+                    // Split remaining budget across pending candidates so short
+                    // timeouts (<= 150 ms) still attempt secondary address
+                    // families instead of starving them (`W1R2-B7`).
+                    let remaining_cands = (candidates.len() - next_idx + 1) as u32;
+                    let fair_slice = (rem / remaining_cands).max(Duration::from_millis(1));
+                    Some(rem.min(HAPPY_EYEBALLS_DELAY.min(fair_slice)))
                 } else {
                     Some(rem)
                 }
             }
             None => {
-                if next_idx < candidates.len() {
+                if has_more_candidates {
                     Some(HAPPY_EYEBALLS_DELAY)
                 } else {
                     None
@@ -315,8 +410,13 @@ pub(crate) async fn connect_tcp_endpoint(
 
         match next_event {
             Ok(Some(Ok(Ok((stream, addr))))) => {
+                // Verify `TCP_NODELAY` before aborting remaining candidates so
+                // a peer-RST socket error can still fall back cleanly (`W1R2-B7`).
+                if let Err(err) = configure_tcp_stream(&stream) {
+                    last_err = Some((addr, std::io::Error::other(err.to_string())));
+                    continue;
+                }
                 pending.abort_all();
-                configure_tcp_stream(&stream)?;
                 return Ok((stream, addr));
             }
             Ok(Some(Ok(Err(err)))) => {
@@ -331,6 +431,13 @@ pub(crate) async fn connect_tcp_endpoint(
             }
             Ok(None) => {}
             Err(_) => {
+                if !has_more_candidates {
+                    pending.abort_all();
+                    return Err(ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!("TCP connect to {target} timed out after {timeout:?}"),
+                    ));
+                }
                 // Stagger window elapsed while earlier attempt(s) still pending;
                 // loop checks overall deadline and starts the next candidate.
             }
@@ -429,6 +536,193 @@ mod tests {
         let (stream, connected_addr) = connect_tcp_endpoint(&target, Duration::from_secs(5))
             .await
             .expect("localhost connect to IPv4 listener must succeed via Happy Eyeballs");
+        assert!(stream.nodelay().unwrap());
+        assert_eq!(connected_addr.port(), bound.port());
+        let _ = accept_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rem_b1_rejects_shorthand_ipv4_and_forbidden_ips() {
+        // Non-canonical `inet_aton` numeric shorthands must be rejected by BOTH
+        // config hostname validation and untrusted wire hostname validation.
+        for shorthand in [
+            "0",
+            "0.",
+            "0.0",
+            "0x0",
+            "0X0",
+            "0x7f000001",
+            "0xffffffff",
+            "224.1",
+            "127.1",
+            "0177.0.0.1",
+            "0377.0377.0377.0377",
+            "foo.123",
+            "foo.0x1",
+        ] {
+            assert_eq!(
+                validate_hostname(shorthand).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "validate_hostname must reject shorthand `{shorthand}`"
+            );
+            assert_eq!(
+                validate_wire_hostname(shorthand).unwrap_err().code,
+                ErrorCode::SerializationFailed,
+                "validate_wire_hostname must reject shorthand `{shorthand}`"
+            );
+        }
+
+        // Canonical forbidden IPv4/IPv6 literals (including IPv4-mapped IPv6).
+        for bad_ip in [
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "224.0.0.1",
+            "::ffff:224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected forbidden IP: {bad_ip}");
+            let ep = EndpointAddr::host(bad_ip, 9000);
+            assert_eq!(
+                resolve_endpoint(&ep, Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "resolve_endpoint must reject forbidden IP `{bad_ip}`"
+            );
+        }
+
+        // Trailing-dot IP literals (`"127.0.0.1."`, `"::1."`, `"0.0.0.0."`) and
+        // shorthands are rejected everywhere (`W1R2-B6`).
+        for bad_host in [
+            "127.0.0.1.",
+            "::1.",
+            "0.0.0.0.",
+            "0",
+            "0.0",
+            "0x0",
+            "224.1",
+            "0xffffffff",
+        ] {
+            assert_eq!(
+                validate_hostname(bad_host).unwrap_err().code,
+                ErrorCode::InvalidArgument,
+                "validate_hostname must reject `{bad_host}`"
+            );
+            assert_eq!(
+                validate_wire_hostname(bad_host).unwrap_err().code,
+                ErrorCode::SerializationFailed,
+                "validate_wire_hostname must reject `{bad_host}`"
+            );
+            assert_eq!(
+                resolve_endpoint(&EndpointAddr::host(bad_host, 9000), Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "resolve_endpoint must reject `{bad_host}`"
+            );
+            assert_eq!(
+                crate::config::ConnectConfig::tcp_host(bad_host, 9000)
+                    .validate()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "ConnectConfig::validate must reject host `{bad_host}`"
+            );
+        }
+
+        // Forbidden `EndpointAddr::Socket` and `ConnectConfig::tcp` targets are
+        // rejected across `ConnectConfig::validate`, `resolve_endpoint`, and
+        // `connect_tcp_endpoint` (`W1R2-B6`).
+        for bad_sock in [
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "[::ffff:0.0.0.0]:9000",
+            "224.0.0.1:9000",
+            "[ff02::1]:9000",
+            "255.255.255.255:9000",
+            "127.0.0.1:0",
+        ] {
+            let sock: SocketAddr = bad_sock.parse().unwrap();
+            assert_eq!(
+                crate::config::ConnectConfig::tcp(sock)
+                    .validate()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "ConnectConfig::validate must reject socket `{bad_sock}`"
+            );
+            assert_eq!(
+                resolve_endpoint(&EndpointAddr::Socket(sock), Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "resolve_endpoint must reject socket `{bad_sock}`"
+            );
+            assert_eq!(
+                connect_tcp_endpoint(&EndpointAddr::Socket(sock), Duration::from_secs(1))
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "connect_tcp_endpoint must reject socket `{bad_sock}`"
+            );
+        }
+        for bad_host_ip in [
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert_eq!(
+                crate::config::ConnectConfig::tcp_host(bad_host_ip, 9000)
+                    .validate()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument,
+                "ConnectConfig::validate must reject forbidden IP host `{bad_host_ip}`"
+            );
+        }
+
+        // Port 0 rejected.
+        assert_eq!(
+            resolve_endpoint(&EndpointAddr::host("127.0.0.1", 0), Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Routable canonical IPs remain accepted.
+        for ok_ip in ["127.0.0.1", "::1", "10.1.2.3", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = ok_ip.parse().unwrap();
+            assert!(!is_forbidden_ip(ip), "expected routable IP: {ok_ip}");
+            let addrs = resolve_endpoint(&EndpointAddr::host(ok_ip, 9000), Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(addrs, vec![SocketAddr::new(ip, 9000)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn w1r2_b7_happy_eyeballs_connects_within_short_sub_150ms_timeout() {
+        let listener =
+            bind_tcp_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let bound = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let target = EndpointAddr::from(("localhost", bound.port()));
+        // Short budget (< HAPPY_EYEBALLS_DELAY=150ms) must still stagger cleanly
+        // across ::1 / 127.0.0.1 without starving secondary families.
+        let (stream, connected_addr) = connect_tcp_endpoint(&target, Duration::from_millis(120))
+            .await
+            .expect("short-timeout Happy Eyeballs connect to IPv4 listener must succeed");
         assert!(stream.nodelay().unwrap());
         assert_eq!(connected_addr.port(), bound.port());
         let _ = accept_task.await.unwrap();

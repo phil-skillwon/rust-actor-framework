@@ -44,8 +44,20 @@ fn build_root_store(bundle: &TlsCaBundle) -> Result<Arc<RootCertStore>, ActorErr
     Ok(bundle.cached_root_store().get().map_or(built, Arc::clone))
 }
 
+/// Safe upper bound on total RFC 7301 ALPN `ProtocolNameList` wire bytes
+/// (`sum(1 + proto.len())`).
+///
+/// RFC 7301 adds a 2-byte list length prefix inside the extension's `u16`
+/// payload, and `rustls` encodes all `ClientHello` extensions (including PQ
+/// `X25519MLKEM768` KeyShare ~1.2 KiB, SNI <= 258 B, signature schemes, etc.)
+/// inside a single shared `u16` (`65,535` B) length prefix. Capping ALPN at
+/// `16 KiB` leaves `> 48 KiB` of headroom so `ClientHello` encoding never hits
+/// `rustls`'s `u16` length debug panic or release truncation (`W1R3-B4`).
+const MAX_ALPN_LIST_WIRE_LEN: usize = 16 * 1024;
+
 /// Validates RFC 7301 ALPN protocol entries (`1..=255` bytes each, aggregate
-/// wire-encoded length `sum(1 + len) <= u16::MAX`) before passing them to `rustls`.
+/// wire-encoded length `sum(1 + len) <= MAX_ALPN_LIST_WIRE_LEN`) before passing
+/// them to `rustls`.
 fn validate_alpn_protocols(alpn_protocols: &[Vec<u8>]) -> Result<(), ActorError> {
     let mut total_wire_len = 0usize;
     for (idx, proto) in alpn_protocols.iter().enumerate() {
@@ -59,12 +71,11 @@ fn validate_alpn_protocols(alpn_protocols: &[Vec<u8>]) -> Result<(), ActorError>
             ));
         }
         total_wire_len = total_wire_len.saturating_add(1 + proto.len());
-        if total_wire_len > u16::MAX as usize {
+        if total_wire_len > MAX_ALPN_LIST_WIRE_LEN {
             return Err(ActorError::with_message(
                 ErrorCode::InvalidArgument,
                 format!(
-                    "TLS ALPN protocol list total wire length {total_wire_len} exceeds RFC 7301 limit {}",
-                    u16::MAX
+                    "TLS ALPN protocol list total wire length {total_wire_len} exceeds safe limit {MAX_ALPN_LIST_WIRE_LEN}"
                 ),
             ));
         }
@@ -746,8 +757,8 @@ mod tests {
         assert_eq!(built_mut.alpn_protocols, vec![b"custom/2".to_vec()]);
     }
 
-    #[test]
-    fn p3_tls_alpn_validation_rejects_empty_and_oversized_entries() {
+    #[tokio::test]
+    async fn p3_tls_alpn_validation_rejects_empty_and_oversized_entries() {
         let pki = TestPki::new("raf-alpn-val-ca");
         let (srv_cert, srv_key) = pki.issue_leaf(
             vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))],
@@ -756,10 +767,19 @@ mod tests {
         );
         let ca = TlsCaBundle::from_pem(pki.ca_pem.as_bytes()).unwrap();
 
+        // Build `65_534` B (old `u16::MAX` limit would accept and panic in rustls!)
+        // and `MAX_ALPN_LIST_WIRE_LEN + 1` (`16_385` B).
+        let mut exact_65534 = vec![vec![b'a'; 255]; 255]; // 255 * 256 = 65_280
+        exact_65534.push(vec![b'b'; 253]); // + 254 = 65_534
+        let mut over_cap_by_1 = vec![vec![b'a'; 255]; 64]; // 64 * 256 = 16_384
+        over_cap_by_1.push(vec![b'z'; 1]); // + 2 = 16_386 > 16_384
+
         for bad_alpn in [
             vec![Vec::new()],
             vec![vec![b'x'; 256]],
             vec![vec![b'a'; 255]; 260],
+            exact_65534,
+            over_cap_by_1,
         ] {
             let id = TlsIdentity::from_pem(srv_cert.as_bytes(), srv_key.as_bytes()).unwrap();
             let srv_cfg = TlsServerConfig::new(id).with_alpn_protocols(bad_alpn.clone());
@@ -781,9 +801,35 @@ mod tests {
         );
         assert!(
             build_tls_client_config(
-                &TlsClientConfig::new(ca).with_alpn_protocols(vec![vec![b'z'; 255]])
+                &TlsClientConfig::new(ca.clone()).with_alpn_protocols(vec![vec![b'z'; 255]])
             )
             .is_ok()
         );
+
+        // `W1R3-B4`: exact `MAX_ALPN_LIST_WIRE_LEN` (64 x 255B entries = 16_384 B)
+        // must complete a real `rustls` TLS handshake without hitting `ClientHello`
+        // `u16` length debug panics or wire truncation!
+        let max_valid_alpn: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| {
+                let mut v = vec![b'p'; 255];
+                v[0] = b'0' + (i / 10);
+                v[1] = b'0' + (i % 10);
+                v
+            })
+            .collect();
+        let chosen = max_valid_alpn[63].clone();
+        let srv_cfg = TlsServerConfig::new(
+            TlsIdentity::from_pem(srv_cert.as_bytes(), srv_key.as_bytes()).unwrap(),
+        )
+        .with_alpn_protocols(vec![chosen.clone()]);
+        let cli_cfg = TlsClientConfig::new(ca).with_alpn_protocols(max_valid_alpn);
+        let (srv_res, cli_res) = run_tls_pair(srv_cfg, cli_cfg).await;
+        let srv_stream = srv_res.expect("max-cap ALPN TLS server accept");
+        let cli_stream = cli_res.expect("max-cap ALPN TLS client connect");
+        if let TransportStream::Tls(ref tls) = cli_stream {
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(chosen.as_slice()));
+        }
+        drop(srv_stream);
+        drop(cli_stream);
     }
 }

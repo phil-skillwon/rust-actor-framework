@@ -2362,7 +2362,19 @@ impl FrameDecoder {
     #[inline]
     pub fn shrink_if_idle(&mut self) {
         if self.buf.is_empty() && matches!(self.state, DecoderState::WaitingHeader) {
-            if self.buf.capacity() > INITIAL_DECODER_CAP {
+            // Probe `INITIAL_DECODER_CAP + 1` first: on a clean 2 KiB `KIND_VEC`
+            // this is an O(1) non-allocating no-op, whereas on a unique `KIND_ARC`
+            // backed by a `> 2 KiB` slab whose tail capacity was exhausted to
+            // `<= 2048` by `split_to`, it rewinds the pointer and exposes the true
+            // backing capacity (`> 2048`) so we release the oversized slab (`W1R3-B5`).
+            let _ = self.buf.try_reclaim(INITIAL_DECODER_CAP + 1);
+            // If tail capacity is still `< 2 KiB`, attempt a zero-alloc rewind of
+            // a unique 2 KiB slab before replacing `self.buf` (which also detaches
+            // any non-unique exhausted oversized `KIND_ARC` slice).
+            if self.buf.capacity() < INITIAL_DECODER_CAP {
+                let _ = self.buf.try_reclaim(INITIAL_DECODER_CAP);
+            }
+            if self.buf.capacity() != INITIAL_DECODER_CAP {
                 self.buf = BytesMut::with_capacity(INITIAL_DECODER_CAP);
             }
             self.active_read_cap = INITIAL_DECODER_CAP;
@@ -3185,5 +3197,82 @@ mod tests {
         );
 
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn w1r3_b5_shrink_if_idle_releases_exhausted_kind_arc_slabs() {
+        let make_frame_bytes = |payload_len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
+            let hdr = FrameHeader::new(FrameKind::OneWay, 0, payload_len as u32);
+            out.extend_from_slice(&hdr.to_bytes());
+            out.resize(FRAME_HEADER_LEN + payload_len, 0xAB);
+            out
+        };
+
+        // 1. Live-connection-style 256 KiB slab split down to exact `cap == 2048`:
+        //    `shrink_if_idle()` must rewind-probe and release the 256 KiB backing
+        //    instead of keeping it pinned because `2048 > 2048` is false!
+        let mut dec = FrameDecoder::new(32 * 1024 * 1024);
+        dec.buf = BytesMut::with_capacity(256 * 1024);
+        let exact_tail_frame =
+            make_frame_bytes(256 * 1024 - INITIAL_DECODER_CAP - FRAME_HEADER_LEN);
+        dec.buf.extend_from_slice(&exact_tail_frame);
+        let extracted = dec
+            .try_decode_next()
+            .unwrap()
+            .expect("decoded 254 KiB frame");
+        assert_eq!(dec.buffer_capacity(), INITIAL_DECODER_CAP);
+        drop(extracted); // `dec.buf` is now sole owner of the 256 KiB `KIND_ARC` slab.
+        dec.shrink_if_idle();
+        assert_eq!(dec.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert!(
+            !dec.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
+            "W1R3-B5: 256 KiB backing slab must have been freed by shrink_if_idle()"
+        );
+
+        // 2. Public `push_bytes`: oversized frame (> 256 KiB shrink_threshold)
+        //    followed by 32 x 64 B pipelined frames (`2048 B > PIPELINED_SHRINK_COPY_MAX`)
+        //    drains `cap` to `0` while pinning the oversized `KIND_ARC`.
+        //    `shrink_if_idle()` must release it!
+        #[cfg(miri)]
+        const BIG_FRAME_BYTES: usize = 512 * 1024;
+        #[cfg(not(miri))]
+        const BIG_FRAME_BYTES: usize = 16 * 1024 * 1024;
+        let mut dec_big = FrameDecoder::new(32 * 1024 * 1024);
+        let big_frame = make_frame_bytes(BIG_FRAME_BYTES - FRAME_HEADER_LEN);
+        let small_frame = make_frame_bytes(64 - FRAME_HEADER_LEN);
+        dec_big.push_bytes(&big_frame);
+        for _ in 0..32 {
+            dec_big.push_bytes(&small_frame);
+        }
+        let mut frames = Vec::with_capacity(33);
+        while let Some(f) = dec_big.try_decode_next().unwrap() {
+            frames.push(f);
+        }
+        assert_eq!(frames.len(), 33);
+        assert!(dec_big.buffer_capacity() < INITIAL_DECODER_CAP);
+        drop(frames);
+        dec_big.shrink_if_idle();
+        assert_eq!(dec_big.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert!(
+            !dec_big.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
+            "W1R3-B5: 16 MiB backing slab must have been freed by shrink_if_idle()"
+        );
+
+        // 3. Normal 2 KiB slab after one 64 B frame rewinds in-place with ZERO
+        //    reallocation when idle and unique.
+        let mut dec_small = FrameDecoder::new(64 * 1024);
+        let orig_ptr = dec_small.buf.as_ptr();
+        dec_small.push_bytes(&small_frame);
+        let f = dec_small.try_decode_next().unwrap().expect("decoded 64B");
+        drop(f);
+        assert_eq!(dec_small.buffer_capacity(), INITIAL_DECODER_CAP - 64);
+        dec_small.shrink_if_idle();
+        assert_eq!(dec_small.buffer_capacity(), INITIAL_DECODER_CAP);
+        assert_eq!(
+            dec_small.buf.as_ptr(),
+            orig_ptr,
+            "W1R3-B5: unique 2 KiB slab must rewind in place with zero heap allocation"
+        );
     }
 }

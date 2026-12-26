@@ -1750,13 +1750,13 @@ impl RemoteManager {
                     ));
                 }
 
-                // Register only locally dialed & verified endpoints in `endpoint_to_peer`
-                // (never untrusted self-asserted `peer_advertised`, `W1R2-B3`).
-                let mut endpoints = Vec::with_capacity(2);
-                endpoints.push(endpoint);
-                if connected_ep != endpoint {
-                    endpoints.push(connected_ep);
-                }
+                // Register ONLY the actually dialed & verified `connected_ep` in
+                // `endpoint_to_peer` (never untrusted `peer_advertised` and never
+                // an undialed `WireActorRef` fallback `endpoint` when dialing via
+                // `FLAG_HOST_ADDR`, `W1R2-B3` / `W1R3-B2`).
+                // Note: when `advertised_host.is_none()`, `dial_target` is
+                // `EndpointAddr::Socket(endpoint.addr)`, so `connected_ep == endpoint`.
+                let endpoints = [connected_ep];
                 let conn = self
                     .install_verified_connection(
                         sys,
@@ -3798,12 +3798,36 @@ impl RemoteManager {
                         .take()
                         .expect("pending_stream consumed at most once");
                     let result = if let Some(existing) = peers.get(&peer_node_id) {
-                        let same_direction = existing.active.initiated_by_us() == initiated_by_us;
-                        let keep_existing = if existing.active.is_closed()
-                            || existing.active.is_reader_draining()
+                        let existing_live =
+                            !existing.active.is_closed() && !existing.active.is_reader_draining();
+                        let existing_transport = existing.active.transport();
+                        let new_transport = stream.transport_kind();
+                        if existing_live
+                            && existing_transport == TransportKind::Tls
+                            && new_transport == TransportKind::Tcp
                         {
+                            // Never allow an unencrypted TCP connection to downgrade,
+                            // replace, or drain unauthenticated plaintext frames into
+                            // an active TLS peer (`W1R3-B3`).
+                            return Err(ActorError::with_message(
+                                ErrorCode::ProtocolMismatch,
+                                format!(
+                                    "refusing plain TCP connection for {peer_node_id} while an active TLS connection is established"
+                                ),
+                            ));
+                        }
+                        let same_direction = existing.active.initiated_by_us() == initiated_by_us;
+                        let keep_existing = if !existing_live {
                             // Never keep an already-closed or reader-draining dying socket
                             // over a freshly verified connection (`GLM-BUG-11`).
+                            false
+                        } else if existing_transport == TransportKind::Tcp
+                            && new_transport == TransportKind::Tls
+                        {
+                            // Deterministically prefer TLS over Plain TCP on both
+                            // endpoints so an explicit TLS upgrade supersedes an
+                            // existing plaintext connection symmetrically without
+                            // split-brain (`W1R3-B3`).
                             false
                         } else if same_direction {
                             // Deterministic symmetric tie-breaker for concurrent same-direction
@@ -3844,7 +3868,7 @@ impl RemoteManager {
                             handle.set_install_seq(
                                 self.next_install_seq.fetch_add(1, Ordering::Relaxed),
                             );
-                            let (old_active, mut reg_eps, prev_hosts) =
+                            let (old_active, mut reg_eps, mut prev_hosts) =
                                 match peers.remove(&peer_node_id) {
                                     Some(prev) => (
                                         Some(prev.active),
@@ -3856,6 +3880,47 @@ impl RemoteManager {
                                     None => (None, Vec::new(), Vec::new()),
                                 };
                             let conn_transport = handle.transport();
+                            // If upgrading/switching transport (e.g. Tcp -> Tls),
+                            // purge stale mismatched-transport endpoint/host cache
+                            // entries under canonical lock order (`W1R3-B3`).
+                            if old_active
+                                .as_ref()
+                                .is_some_and(|old| old.transport() != conn_transport)
+                            {
+                                if !reg_eps.is_empty() {
+                                    let mut ep_map = self
+                                        .endpoint_to_peer
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    reg_eps.retain(|ep| {
+                                        if ep.transport != conn_transport {
+                                            if ep_map.get(ep) == Some(&peer_node_id) {
+                                                ep_map.remove(ep);
+                                            }
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                }
+                                if !prev_hosts.is_empty() {
+                                    let mut host_map =
+                                        self.host_to_peer.lock().unwrap_or_else(|p| p.into_inner());
+                                    prev_hosts.retain(|hk| {
+                                        if hk.0.2 != conn_transport {
+                                            if host_map
+                                                .get(hk)
+                                                .is_some_and(|(nid, _)| *nid == peer_node_id)
+                                            {
+                                                host_map.remove(hk);
+                                            }
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
+                                }
+                            }
                             for &ep in endpoints_to_register {
                                 if ep.transport == conn_transport
                                     && !crate::remote::dns::is_forbidden_ip(ep.addr.ip())
@@ -6235,5 +6300,444 @@ mod tests {
         drop(stream2);
         node_b.shutdown().await.unwrap();
         node_a.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w1r3_b2_lazy_dial_with_host_addr_never_poisons_fallback_endpoint() {
+        use crate::remote::AdvertisedEndpoint;
+
+        let mk_cfg = |nid: u64, nonce: u64| ActorSystemConfig {
+            node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+            ..Default::default()
+        };
+        let node_a = ActorSystem::new(mk_cfg(8201, 1)).unwrap();
+        let node_b = ActorSystem::new(mk_cfg(8202, 1)).unwrap();
+        let node_c = ActorSystem::new(mk_cfg(8203, 1)).unwrap();
+
+        let ep_b = node_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_c = node_c
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        // A establishes a verified connection to B (`endpoint_to_peer[ep_b] == B`).
+        assert_eq!(
+            node_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap(),
+            node_b.node_id()
+        );
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(ep_b),
+            Some(node_b.node_id())
+        );
+
+        // Simulate a forged `WireActorRef` pointing to C via `FLAG_HOST_ADDR`
+        // (`127.0.0.1:ep_c.port`) while smuggling B's verified `ep_b` in the
+        // undialed fallback `endpoint` slot.
+        let conn_c = node_a
+            .remote_manager()
+            .perform_lazy_dial_verified(
+                &node_a,
+                node_c.node_id(),
+                ep_b,
+                Some((Arc::from("127.0.0.1"), ep_c.addr.port())),
+            )
+            .await
+            .expect("lazy dial to C via host_addr succeeds");
+        assert_eq!(conn_c.peer_node_id(), node_c.node_id());
+
+        // B's verified endpoint MUST NOT be hijacked to C, while C's dialed
+        // `connected_ep` IS registered to C!
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(ep_b),
+            Some(node_b.node_id()),
+            "W1R3-B2: undialed WireActorRef fallback endpoint must never hijack endpoint_to_peer"
+        );
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(ep_c),
+            Some(node_c.node_id())
+        );
+
+        // Also test an unregistered victim endpoint in the fallback slot.
+        let node_d = ActorSystem::new(mk_cfg(8204, 1)).unwrap();
+        let ep_d = node_d
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let victim_ep = AdvertisedEndpoint::tcp("127.0.0.1:49998".parse().unwrap());
+        let _ = node_a
+            .remote_manager()
+            .perform_lazy_dial_verified(
+                &node_a,
+                node_d.node_id(),
+                victim_ep,
+                Some((Arc::from("127.0.0.1"), ep_d.addr.port())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(victim_ep),
+            None,
+            "W1R3-B2: undialed fallback endpoint must never pre-poison unregistered endpoint_to_peer"
+        );
+
+        node_d.shutdown().await.unwrap();
+        node_c.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
+        node_a.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn w1r3_b3_tls_rejects_plain_downgrade_and_injection_and_allows_symmetric_tls_upgrade() {
+        use std::net::IpAddr;
+        use std::sync::atomic::AtomicUsize;
+
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, IsCa, KeyPair, SanType,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::RemoteProtocol;
+        use crate::config::{TlsCaBundle, TlsClientConfig, TlsIdentity, TlsServerConfig};
+        use crate::id::VariantId;
+        use crate::remote::TransportKind;
+        use crate::remote::frame::{OneWayFrame, WireFrame};
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(rcgen::DnType::CommonName, "RAF W1R3-B3 CA");
+        ca_params.distinguished_name = ca_dn;
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let sign_leaf = |cn: &str| -> (String, String) {
+            let mut p = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(rcgen::DnType::CommonName, cn);
+            p.distinguished_name = dn;
+            p.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+            let kp = KeyPair::generate().unwrap();
+            let cert = p.signed_by(&kp, &ca_cert, &ca_key).unwrap();
+            (cert.pem(), kp.serialize_pem())
+        };
+        let (srv_cert, srv_key) = sign_leaf("w1r3-srv");
+        let (cli_cert, cli_key) = sign_leaf("w1r3-cli");
+
+        let make_srv_tls = || {
+            TlsServerConfig::new(
+                TlsIdentity::from_pem(srv_cert.as_bytes(), srv_key.as_bytes()).unwrap(),
+            )
+            .with_client_ca(TlsCaBundle::from_pem(ca_pem.as_bytes()).unwrap())
+        };
+        let make_cli_tls = || {
+            TlsClientConfig::new(TlsCaBundle::from_pem(ca_pem.as_bytes()).unwrap()).with_identity(
+                TlsIdentity::from_pem(cli_cert.as_bytes(), cli_key.as_bytes()).unwrap(),
+            )
+        };
+
+        // --- Scenario 1 (`local_node_id > peer_node_id`): forged inbound Plain TCP
+        //     must NEVER downgrade/replace an active TLS connection! ---
+        let node_b = sys_with_id(8301, 11, 777);
+        let node_hi = sys_with_id(8302, 22, 777);
+        let ep_b_tls = node_b
+            .open(ListenConfig::tls(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                make_srv_tls(),
+            ))
+            .await
+            .unwrap();
+        let ep_hi_tcp = node_hi
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            node_hi
+                .connect(ConnectConfig::tls(ep_b_tls.addr, make_cli_tls()))
+                .await
+                .unwrap(),
+            node_b.node_id()
+        );
+        assert_eq!(
+            node_hi
+                .remote_manager()
+                .get_connection(node_b.node_id())
+                .unwrap()
+                .transport(),
+            TransportKind::Tls
+        );
+
+        let raw1 = crate::remote::transport::connect_tcp(ep_hi_tcp.addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut stream1 = crate::remote::transport::TransportStream::Plain(raw1);
+        let forged1 = crate::remote::handshake::LocalHandshakeIdentity {
+            application_id: node_hi.application_id(),
+            node_id: node_b.node_id(),
+            instance_nonce: node_b.instance_nonce(),
+            attempt_id: 999,
+            advertised_endpoint: None,
+        };
+        let _ = crate::remote::handshake::perform_client_handshake(
+            &mut stream1,
+            forged1,
+            &node_b,
+            Duration::from_secs(2),
+        )
+        .await;
+        // Server must reject and close the plaintext socket immediately!
+        let mut eof_buf = [0u8; 16];
+        let closed_ok = tokio::time::timeout(Duration::from_secs(2), async {
+            matches!(stream1.read(&mut eof_buf).await, Ok(0) | Err(_))
+        })
+        .await
+        .expect("forged plain TCP socket must be closed promptly");
+        assert!(closed_ok);
+        assert_eq!(
+            node_hi
+                .remote_manager()
+                .get_connection(node_b.node_id())
+                .unwrap()
+                .transport(),
+            TransportKind::Tls,
+            "W1R3-B3: active TLS peer must never be downgraded to plain TCP"
+        );
+        drop(stream1);
+
+        // --- Scenario 2 (`local_node_id < peer_node_id`): forged inbound Plain TCP
+        //     must NEVER enter the 2s drain loop to inject frames into a TLS peer! ---
+        #[derive(Clone, Debug)]
+        enum CountProto {
+            Bump,
+        }
+        impl Protocol for CountProto {
+            const WIRE_NAME: &'static str = "test.w1r3.count.v1";
+            const PROTOCOL_ID: ProtocolId = crate::protocol::stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Bump,
+                }
+            }
+        }
+        impl RemoteProtocol for CountProto {
+            fn encode_variant(
+                _: &Self,
+                _: &mut bytes::BytesMut,
+                _: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                _: VariantId,
+                _: &mut &[u8],
+                _: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self::Bump)
+            }
+        }
+        struct CountActor {
+            hits: Arc<AtomicUsize>,
+        }
+        impl Actor for CountActor {
+            type Protocol = CountProto;
+        }
+        impl HandlerDispatch for CountActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _: &mut Context<Self>,
+                _: Payload<CountProto>,
+                _: Option<RawReplyRoute>,
+            ) {
+                self.hits.fetch_add(1, Ordering::AcqRel);
+            }
+            async fn dispatch_async(
+                &mut self,
+                _: &mut Context<Self>,
+                _: Payload<CountProto>,
+                _: Option<RawReplyRoute>,
+            ) {
+                self.hits.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let node_lo = sys_with_id(8300, 33, 777);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count_ref = node_lo
+            .spawn_ready(CountActor {
+                hits: Arc::clone(&hits),
+            })
+            .await
+            .unwrap();
+        let ep_lo_tcp = node_lo
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        node_lo.publish(count_ref.clone(), ep_lo_tcp).await.unwrap();
+        assert_eq!(
+            node_lo
+                .connect(ConnectConfig::tls(ep_b_tls.addr, make_cli_tls()))
+                .await
+                .unwrap(),
+            node_b.node_id()
+        );
+
+        let raw2 = crate::remote::transport::connect_tcp(ep_lo_tcp.addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut stream2 = crate::remote::transport::TransportStream::Plain(raw2);
+        let forged2 = crate::remote::handshake::LocalHandshakeIdentity {
+            application_id: node_lo.application_id(),
+            node_id: node_b.node_id(),
+            instance_nonce: node_b.instance_nonce(),
+            attempt_id: 999,
+            advertised_endpoint: None,
+        };
+        let _ = crate::remote::handshake::perform_client_handshake(
+            &mut stream2,
+            forged2,
+            &node_b,
+            Duration::from_secs(2),
+        )
+        .await;
+        // Pipeline a forged OneWay frame immediately onto the plaintext socket.
+        let mut wire = bytes::BytesMut::new();
+        let mut enc = EncodeCtx::new(&node_b);
+        WireFrame::OneWay(OneWayFrame {
+            source_actor: None,
+            source_node: None,
+            dest_actor: count_ref.addr().actor_id,
+            export_gen: crate::id::ExportGeneration::INITIAL,
+            protocol_id: CountProto::PROTOCOL_ID,
+            protocol_version: ProtocolVersion::V1,
+            codec_id: CodecId::RAF_BINARY,
+            variant_id: VariantId::new(1),
+            priority: crate::mailbox::Priority::Normal,
+            broadcaster: None,
+            payload: Bytes::from_static(b"forged"),
+        })
+        .encode_into(&mut wire, &mut enc)
+        .unwrap();
+        let _ = stream2.write_all(&wire).await;
+        let closed2 = tokio::time::timeout(Duration::from_secs(2), async {
+            matches!(stream2.read(&mut eof_buf).await, Ok(0) | Err(_))
+        })
+        .await
+        .expect("forged plain TCP injection socket must close promptly");
+        assert!(closed2);
+        assert_eq!(
+            hits.load(Ordering::Acquire),
+            0,
+            "W1R3-B3: unauthenticated plain TCP frames must NEVER be drained/dispatched into a TLS peer"
+        );
+        assert_eq!(
+            node_lo
+                .remote_manager()
+                .get_connection(node_b.node_id())
+                .unwrap()
+                .transport(),
+            TransportKind::Tls
+        );
+        drop(stream2);
+
+        // --- Scenario 3 (`Tcp -> Tls` symmetric upgrade when `local_node_id > peer_node_id`):
+        //     B connects inbound Plain TCP to C first, then C explicitly calls
+        //     `connect(ConnectConfig::tls(...))` to B -> BOTH sides symmetrically
+        //     upgrade to TLS and purge stale TCP endpoint cache! ---
+        let node_up = sys_with_id(8305, 44, 777);
+        let ep_up_tcp = node_up
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            node_b
+                .connect(ConnectConfig::tcp(ep_up_tcp.addr))
+                .await
+                .unwrap(),
+            node_up.node_id()
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node_up
+                .remote_manager()
+                .get_connection(node_b.node_id())
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            node_up
+                .remote_manager()
+                .get_connection(node_b.node_id())
+                .unwrap()
+                .transport(),
+            TransportKind::Tcp
+        );
+        assert_eq!(
+            node_b.remote_manager().peer_for_endpoint(ep_up_tcp),
+            Some(node_up.node_id())
+        );
+
+        // Explicit TLS connect from `node_up (8305 > 8301)` MUST upgrade both sides!
+        assert_eq!(
+            node_up
+                .connect(ConnectConfig::tls(ep_b_tls.addr, make_cli_tls()))
+                .await
+                .unwrap(),
+            node_b.node_id()
+        );
+        assert_eq!(
+            node_up
+                .remote_manager()
+                .get_connection(node_b.node_id())
+                .unwrap()
+                .transport(),
+            TransportKind::Tls,
+            "W1R3-B3: explicit ConnectConfig::tls must upgrade existing Plain TCP connection"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node_b
+                .remote_manager()
+                .get_connection(node_up.node_id())
+                .is_none_or(|c| c.transport() != TransportKind::Tls)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("W1R3-B3: peer must symmetrically upgrade to TLS");
+        assert_eq!(
+            node_up.remote_manager().peer_for_endpoint(ep_b_tls),
+            Some(node_b.node_id())
+        );
+        assert_eq!(
+            node_b.remote_manager().peer_for_endpoint(ep_up_tcp),
+            None,
+            "W1R3-B3: stale Plain TCP endpoint must be purged after TLS upgrade"
+        );
+
+        node_up.shutdown().await.unwrap();
+        node_lo.shutdown().await.unwrap();
+        node_hi.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
     }
 }

@@ -774,44 +774,69 @@ impl ConnectionHandle {
             return Err(abort_err);
         }
 
-        // The writer ALREADY committed to writing `ResponseOk` onto the wire!
-        // Await its real I/O confirmation strictly within the remaining total
-        // deadline. Before closing the transport on timeout/expiry, check
-        // `rx.try_recv()` so a just-flushed `ResponseOk` wins without killing a
-        // live connection; if we must close, await `rx` to completion so a
-        // write that already completed right before `close()` still reports
-        // `Ok(())`, while a stalled write is immediately aborted by biased
-        // `close_notified` -> `fail_all_confirmations` (`REM-B4` / `W1R2-B2`).
-        let confirmed_before_close = match deadline {
+        self.await_committed_confirmation(&mut rx, deadline, abort_err)
+            .await
+    }
+
+    /// Awaits confirmation for a `CONFIRMED_COMMITTED` control frame without
+    /// ever double-polling a terminated `oneshot::Receiver` (`W1R3-B1`), while
+    /// preserving `REM-B4` / `W1R2-B2` semantics:
+    /// - `Ok(Ok(()))` -> already flushed cleanly, return `Ok(())` without closing;
+    /// - `Ok(Err(())) | Err(Closed)` -> writer already failed/dropped `tx`,
+    ///   close and return `Err(abort_err)` immediately;
+    /// - `Err(Empty)` -> write is still in-flight; close the transport and
+    ///   await `rx` to completion so a just-completed write still returns
+    ///   `Ok(())`, while a stalled write is aborted by biased `close_notified`
+    ///   -> `fail_all_confirmations`.
+    async fn await_committed_confirmation(
+        &self,
+        rx: &mut tokio::sync::oneshot::Receiver<Result<(), ()>>,
+        deadline: Option<tokio::time::Instant>,
+        abort_err: ActorError,
+    ) -> Result<(), ActorError> {
+        match deadline {
             Some(d) => {
                 let remaining = d.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    matches!(rx.try_recv(), Ok(Ok(())))
+                    match rx.try_recv() {
+                        Ok(Ok(())) => return Ok(()),
+                        Ok(Err(())) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                            self.close();
+                            return Err(abort_err);
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                    }
                 } else {
-                    match tokio::time::timeout(remaining, &mut rx).await {
-                        Ok(Ok(Ok(()))) => true,
-                        Ok(_) => return Err(abort_err),
-                        Err(_) => matches!(rx.try_recv(), Ok(Ok(()))),
+                    match tokio::time::timeout(remaining, &mut *rx).await {
+                        Ok(Ok(Ok(()))) => return Ok(()),
+                        Ok(_) => {
+                            self.close();
+                            return Err(abort_err);
+                        }
+                        Err(_) => match rx.try_recv() {
+                            Ok(Ok(())) => return Ok(()),
+                            Ok(Err(()))
+                            | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                                self.close();
+                                return Err(abort_err);
+                            }
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                        },
                     }
                 }
-            }
-            None => {
-                return match (&mut rx).await {
+                self.close();
+                match (&mut *rx).await {
                     Ok(Ok(())) => Ok(()),
-                    _ => {
-                        self.close();
-                        Err(abort_err)
-                    }
-                };
+                    _ => Err(abort_err),
+                }
             }
-        };
-        if confirmed_before_close {
-            return Ok(());
-        }
-        self.close();
-        match (&mut rx).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(abort_err),
+            None => match (&mut *rx).await {
+                Ok(Ok(())) => Ok(()),
+                _ => {
+                    self.close();
+                    Err(abort_err)
+                }
+            },
         }
     }
 
@@ -2117,10 +2142,27 @@ impl OrderedOffloadRouter {
         if !self.lanes.is_empty()
             && let Some(lane) = self.lanes.get(&key).cloned()
         {
-            // Backpressure: if offload buffers are saturated, pause reading from
-            // the TCP socket until active lanes drain below budget.
-            if !self.has_capacity(cost, false)
-                && self
+            // Check liveness BEFORE waiting on global offload capacity so a stale
+            // finished lane never head-of-line blocks small inline frames behind
+            // unrelated saturated offload lanes (`W1R3-B6`).
+            let still_active = {
+                let mut st = lane.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !st.running && st.queue.is_empty() {
+                    false
+                } else if self.has_capacity(cost, false) {
+                    self.shared.pending_bytes.fetch_add(cost, Ordering::AcqRel);
+                    st.queue.push_back((frame, cost));
+                    return false;
+                } else {
+                    true
+                }
+            };
+            if !still_active {
+                self.lanes.remove(&key);
+            } else {
+                // Backpressure: lane is genuinely active and offload buffers are
+                // saturated; pause reading from the TCP socket until budget frees.
+                if self
                     .wait_for_capacity(
                         cost,
                         false,
@@ -2132,17 +2174,18 @@ impl OrderedOffloadRouter {
                         last_seen_ms,
                     )
                     .await
-            {
-                return true;
+                {
+                    return true;
+                }
+                let mut st = lane.state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.running || !st.queue.is_empty() {
+                    self.shared.pending_bytes.fetch_add(cost, Ordering::AcqRel);
+                    st.queue.push_back((frame, cost));
+                    return false;
+                }
+                drop(st);
+                self.lanes.remove(&key);
             }
-            let mut st = lane.state.lock().unwrap_or_else(|p| p.into_inner());
-            if st.running || !st.queue.is_empty() {
-                self.shared.pending_bytes.fetch_add(cost, Ordering::AcqRel);
-                st.queue.push_back((frame, cost));
-                return false;
-            }
-            drop(st);
-            self.lanes.remove(&key);
         }
 
         if !start_lane {
@@ -3015,6 +3058,198 @@ mod offload_tests {
         .expect("REM-B15: protocol violation must immediately close handle and cancel offloads");
         shared.active_lanes.store(0, Ordering::Release);
 
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w1r3_b1_and_b6_confirmed_control_failed_try_recv_no_panic_and_idle_lane_no_hol_stall()
+    {
+        use crate::config::ActorSystemConfig;
+        use crate::id::{CodecId, ExportGeneration, ProtocolId, ProtocolVersion, VariantId};
+        use crate::remote::frame::OneWayFrame;
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            large_frame_decode_offload_bytes: Some(64 * 1024),
+            ..Default::default()
+        })
+        .unwrap();
+
+        async fn make_live_handle(
+            sys: &ActorSystem,
+        ) -> (Arc<ConnectionHandle>, tokio::net::TcpStream) {
+            let listener = crate::remote::transport::bind_tcp_listener(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0,
+            ))
+            .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+            let client_sock = crate::remote::transport::connect_tcp(addr, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let peer_sock = accept_task.await.unwrap();
+            let h = ConnectionHandle::spawn(
+                sys.clone(),
+                NodeId::new(9801),
+                InstanceNonce::new(1),
+                1,
+                true,
+                TransportStream::Plain(client_sock),
+                FrameDecoder::new(64 * 1024),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _, _| {}),
+            );
+            (h, peer_sock)
+        }
+
+        // 1. `W1R3-B1`: expired deadline when writer already sent `Err(())` MUST
+        //    return `Err(abort_err)` without double-polling `rx` (no panic).
+        let (h1, _peer1) = make_live_handle(&sys).await;
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel::<Result<(), ()>>();
+        tx1.send(Err(())).unwrap();
+        let err1 = h1
+            .await_committed_confirmation(
+                &mut rx1,
+                Some(tokio::time::Instant::now()),
+                ActorError::new(ErrorCode::RequestTimeout),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::RequestTimeout);
+        assert!(h1.is_closed());
+
+        // 2. `W1R3-B1`: expired deadline when writer dropped `tx` (`Closed`) MUST
+        //    return `Err(abort_err)` without panicking.
+        let (h2, _peer2) = make_live_handle(&sys).await;
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel::<Result<(), ()>>();
+        drop(tx2);
+        let err2 = h2
+            .await_committed_confirmation(
+                &mut rx2,
+                Some(tokio::time::Instant::now()),
+                ActorError::new(ErrorCode::RequestTimeout),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::RequestTimeout);
+        assert!(h2.is_closed());
+
+        // 3. `W1R3-B1` / `W1R2-B2`: expired deadline when writer ALREADY flushed
+        //    `Ok(())` returns `Ok(())` WITHOUT closing the live connection!
+        let (h3, _peer3) = make_live_handle(&sys).await;
+        let (tx3, mut rx3) = tokio::sync::oneshot::channel::<Result<(), ()>>();
+        tx3.send(Ok(())).unwrap();
+        h3.await_committed_confirmation(
+            &mut rx3,
+            Some(tokio::time::Instant::now()),
+            ActorError::new(ErrorCode::RequestTimeout),
+        )
+        .await
+        .expect("already-flushed confirmation must return Ok");
+        assert!(
+            !h3.is_closed(),
+            "already-flushed confirmation must not close a live connection"
+        );
+
+        // 4. `W1R3-B1` / `W1R2-B2`: expired deadline with still-pending (`Empty`)
+        //    `rx` closes the transport and awaits `rx`, returning `Ok(())` if the
+        //    in-flight write completes right as close happens.
+        let (h4, _peer4) = make_live_handle(&sys).await;
+        let (tx4, mut rx4) = tokio::sync::oneshot::channel::<Result<(), ()>>();
+        let h4_watch = Arc::clone(&h4);
+        let finisher = tokio::spawn(async move {
+            while !h4_watch.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            let _ = tx4.send(Ok(()));
+        });
+        h4.await_committed_confirmation(
+            &mut rx4,
+            Some(tokio::time::Instant::now()),
+            ActorError::new(ErrorCode::RequestTimeout),
+        )
+        .await
+        .expect("late-completing committed write must still return Ok");
+        finisher.await.unwrap();
+        assert!(h4.is_closed());
+
+        // 5. `W1R3-B6`: stale finished offload lane in `OrderedOffloadRouter::lanes`
+        //    MUST NOT head-of-line block a small inline frame behind unrelated
+        //    saturated offload lanes (`pending_bytes == MAX_OFFLOAD_PENDING_BYTES`).
+        let shared = Arc::clone(h3.offload.as_ref().unwrap());
+        let idle_key = (NodeId::new(9801), Some(ActorId::new(10)), ActorId::new(20));
+        let mut lanes = HashMap::new();
+        lanes.insert(
+            idle_key,
+            Arc::new(OrderedOffloadLane {
+                state: Mutex::new(OrderedLaneState {
+                    queue: VecDeque::new(),
+                    running: false,
+                }),
+            }),
+        );
+        let mut offloader = OrderedOffloadRouter {
+            lanes,
+            shared: Arc::clone(&shared),
+        };
+        // Saturate global offload budget with an unrelated lane.
+        shared.active_lanes.store(1, Ordering::Release);
+        shared
+            .pending_bytes
+            .store(MAX_OFFLOAD_PENDING_BYTES, Ordering::Release);
+
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let delivered_cb = Arc::clone(&delivered);
+        let on_inbound: InboundFrameFn = Arc::new(move |_h, _frame| {
+            delivered_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let small_frame = WireFrame::OneWay(OneWayFrame {
+            source_actor: Some(ActorId::new(10)),
+            source_node: None,
+            dest_actor: ActorId::new(20),
+            export_gen: ExportGeneration::INITIAL,
+            protocol_id: ProtocolId::new(1),
+            protocol_version: ProtocolVersion::V1,
+            codec_id: CodecId::RAF_BINARY,
+            variant_id: VariantId::new(1),
+            priority: Priority::Normal,
+            broadcaster: None,
+            payload: Bytes::from_static(b"tiny-inline"),
+        });
+        let close_notified = h3.close_wake.notified();
+        tokio::pin!(close_notified);
+        let mut hb_tick = tokio::time::interval(Duration::from_secs(60));
+        let mut next_ping_seq = 1u64;
+        let start = Instant::now();
+        let last_seen_ms = AtomicU64::new(0);
+
+        let closed = tokio::time::timeout(
+            Duration::from_millis(250),
+            offloader.dispatch(
+                &h3,
+                &on_inbound,
+                64 * 1024,
+                64,
+                small_frame,
+                &mut close_notified,
+                &mut hb_tick,
+                &mut next_ping_seq,
+                start,
+                &last_seen_ms,
+            ),
+        )
+        .await
+        .expect("W1R3-B6: stale idle lane must not stall small inline frame behind saturated offload budget");
+        assert!(!closed);
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+        assert!(
+            !offloader.lanes.contains_key(&idle_key),
+            "W1R3-B6: stale idle lane must be pruned immediately"
+        );
+        // Clean up simulated unrelated lane counters before teardown.
+        shared.active_lanes.store(0, Ordering::Release);
+        shared.pending_bytes.store(0, Ordering::Release);
+        h3.close();
         sys.shutdown().await.unwrap();
     }
 }

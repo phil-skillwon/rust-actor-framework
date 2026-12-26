@@ -356,10 +356,7 @@ pub(crate) async fn connect_tcp_endpoint(
             next_idx += 1;
             pending.spawn(async move {
                 match TcpStream::connect(addr).await {
-                    Ok(stream) => match socket2::SockRef::from(&stream).set_nodelay(true) {
-                        Ok(()) => Ok((stream, addr)),
-                        Err(err) => Err((addr, err)),
-                    },
+                    Ok(stream) => Ok((stream, addr)),
                     Err(err) => Err((addr, err)),
                 }
             });

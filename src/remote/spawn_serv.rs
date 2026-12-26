@@ -951,6 +951,74 @@ impl SpawnServ {
         let entries = Arc::clone(&self.entries);
         let sys_task = sys.internal_view();
 
+        // `W2R4-B9`: Register the requester node monitor and construct
+        // `CoordinatorCleanupGuard` SYNCHRONOUSLY on the reader thread BEFORE
+        // spawning `run_spawn_coordinator` (SPEC §15.5 A+ orphan-actor guarantee):
+        // 1. If the connection drops right behind this request (before Tokio polls
+        //    the spawned task) and the same-nonce client reconnects, `node_mon_id`
+        //    has ALREADY fired `cancel_tx`, preventing an independent orphan actor!
+        // 2. If the spawned task is aborted/dropped before its first poll,
+        //    `cleanup_guard` still cleans up `Initializing` and any `extra_waiters`!
+        let node_mon_id = allocate_node_monitor_id();
+        let cancel_on_disconnect = cancel_tx.clone();
+        sys.register_node_monitor(
+            node_mon_id,
+            key.peer,
+            Box::new(move |_nd| {
+                let disc_err = ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    format!(
+                        "requester node {} disconnected during remote_spawn",
+                        key.peer
+                    ),
+                );
+                cancel_on_disconnect.send_if_modified(|slot| {
+                    if slot.is_none() {
+                        *slot = Some(disc_err);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }),
+        );
+
+        // For direct spawns, immediately verify the requester's incarnation is
+        // still the active direct connection right after registering `node_mon_id`
+        // so a fast same-node restart cannot slip between disconnect and register.
+        if !allow_routed_reply
+            && let Some(expected_nonce) = key.peer_nonce
+            && !sys
+                .remote_manager()
+                .is_active_peer_incarnation(key.peer, expected_nonce)
+        {
+            let disc_err = ActorError::with_message(
+                ErrorCode::RemoteLinkUnreachable,
+                format!(
+                    "requester node {} incarnation {} is no longer active during remote_spawn",
+                    key.peer, expected_nonce
+                ),
+            );
+            cancel_tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(disc_err);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
+        let cleanup_guard = CoordinatorCleanupGuard {
+            sys: sys.internal_view(),
+            entries: Arc::clone(&entries),
+            key,
+            allow_routed_reply,
+            node_mon_id,
+            spawned: None,
+            completed: false,
+        };
+
         // Spawn non-blocking coordinator task so SpawnServ handles concurrent spawns!
         sys.handle().spawn(async move {
             run_spawn_coordinator(
@@ -969,6 +1037,7 @@ impl SpawnServ {
                 factory_fn,
                 cancel_tx,
                 cancel_rx,
+                cleanup_guard,
             )
             .await;
         });
@@ -1661,41 +1730,9 @@ async fn run_spawn_coordinator(
     factory_fn: ErasedFactoryFn,
     cancel_tx: watch::Sender<Option<ActorError>>,
     mut cancel_rx: watch::Receiver<Option<ActorError>>,
+    mut cleanup_guard: CoordinatorCleanupGuard,
 ) {
-    // Monitor requester node throughout `Initializing` and `ResponsePending`!
-    let node_mon_id = allocate_node_monitor_id();
-    let cancel_on_disconnect = cancel_tx.clone();
-    sys.register_node_monitor(
-        node_mon_id,
-        key.peer,
-        Box::new(move |_nd| {
-            let disc_err = ActorError::with_message(
-                ErrorCode::RemoteLinkUnreachable,
-                format!(
-                    "requester node {} disconnected during remote_spawn",
-                    key.peer
-                ),
-            );
-            cancel_on_disconnect.send_if_modified(|slot| {
-                if slot.is_none() {
-                    *slot = Some(disc_err);
-                    true
-                } else {
-                    false
-                }
-            });
-        }),
-    );
-
-    let mut cleanup_guard = CoordinatorCleanupGuard {
-        sys: sys.internal_view(),
-        entries: Arc::clone(&entries),
-        key,
-        allow_routed_reply,
-        node_mon_id,
-        spawned: None,
-        completed: false,
-    };
+    let node_mon_id = cleanup_guard.node_mon_id;
 
     // Check if already cancelled before invoking factory!
     if let Some(err) = cancel_rx.borrow().clone() {
@@ -2857,5 +2894,178 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::ActorSystemShutdown);
+    }
+
+    /// `W2R4-B9`: `SpawnServ::handle_inbound_request` MUST register its requester
+    /// `node_mon_id` SYNCHRONOUSLY before spawning `run_spawn_coordinator`, so an
+    /// immediate disconnect followed by a same-`InstanceNonce` reconnect before the
+    /// spawned coordinator task is ever polled cancels the spawn cleanly with ZERO
+    /// leaked independent orphan actor (SPEC §15.5 A+).
+    #[tokio::test]
+    async fn w2r4_b9_spawn_serv_registers_node_monitor_before_first_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::AdvertisedEndpoint;
+        use crate::codec::{EncodeCtx, WireEncode};
+        use crate::config::{ActorSystemConfig, ConnectConfig, ListenConfig};
+        use crate::remote::frame::RequestFrame;
+
+        // Attach `srv` to the current-thread `#[tokio::test]` runtime so
+        // `handle_inbound_request`'s spawned coordinator task CANNOT execute
+        // its first poll until we explicitly yield/await — deterministically
+        // reproducing the synchronous reader-loop RST + `on_connection_closed`
+        // + same-`InstanceNonce` reconnect interleaving!
+        let srv = ActorSystem::with_handle(
+            tokio::runtime::Handle::current(),
+            ActorSystemConfig::default(),
+        )
+        .unwrap();
+        let cli = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let fc = Arc::clone(&factory_calls);
+        srv.register_factory::<CounterArgs, CounterActor, _>(
+            "w2r4_b9_orphan_guard",
+            move |args| {
+                fc.fetch_add(1, Ordering::SeqCst);
+                Ok(CounterActor {
+                    val: args.base,
+                    gate: None,
+                })
+            },
+            crate::config::FactoryOptions::default(),
+        )
+        .unwrap();
+
+        let ep_srv = srv
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let _ = cli.connect(ConnectConfig::tcp(ep_srv.addr)).await.unwrap();
+
+        // Wait until `srv` has installed the inbound connection from `cli`.
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv.remote_manager().get_connection(cli.node_id()).is_none()
+            && tokio::time::Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let conn_srv_to_cli = srv
+            .remote_manager()
+            .get_connection(cli.node_id())
+            .expect("srv connected to cli");
+        let cli_nonce = conn_srv_to_cli.peer_nonce();
+        let cli_node = cli.node_id();
+
+        let mut enc = EncodeCtx::new(&cli);
+        let mut args_buf = BytesMut::new();
+        CounterArgs { base: 7 }
+            .encode_spawn_args(&mut args_buf, &mut enc)
+            .unwrap();
+        let mut req_payload = BytesMut::new();
+        "w2r4_b9_orphan_guard"
+            .to_owned()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        Option::<AdvertisedEndpoint>::None
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_PROTOCOL_ID
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_PROTOCOL_VERSION
+            .as_u32()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_CODEC_ID
+            .as_u16()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::PROTOCOL_ID
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::PROTOCOL_VERSION
+            .as_u32()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::CODEC_ID
+            .as_u16()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        5_000u64.wire_encode(&mut req_payload, &mut enc).unwrap();
+        args_buf
+            .freeze()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        cli_nonce
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+
+        let spawn_mid = MessageId::from_raw(909_091);
+        let baseline_monitors = srv.remote_manager().node_monitor_count_for_test(cli_node);
+        // Dispatch `handle_inbound_request` synchronously AND immediately disconnect
+        // WITHOUT yielding first — simulating TCP RST right behind the request frame!
+        srv.remote_manager().spawn_serv().handle_inbound_request(
+            &srv,
+            cli_node,
+            Some(cli_nonce),
+            RequestFrame {
+                source_actor: Some(ActorId::SPAWN_SERV),
+                dest_actor: ActorId::SPAWN_SERV,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: SPAWN_SERV_PROTOCOL_ID,
+                protocol_version: SPAWN_SERV_PROTOCOL_VERSION,
+                codec_id: SPAWN_SERV_CODEC_ID,
+                variant_id: VARIANT_REMOTE_SPAWN,
+                message_id: spawn_mid,
+                priority: Priority::High,
+                payload: req_payload.freeze(),
+            },
+        );
+        // Monitor MUST ALREADY be registered synchronously BEFORE any `.await`!
+        assert_eq!(
+            srv.remote_manager().node_monitor_count_for_test(cli_node),
+            baseline_monitors + 1,
+            "W2R4-B9: SpawnServ must register node_mon_id synchronously before spawning coordinator"
+        );
+
+        // Immediately invoke `on_connection_closed` synchronously BEFORE
+        // yielding to the spawned coordinator task (matching `run_reader_loop`
+        // exiting on TCP RST right behind the request frame), then reconnect
+        // the EXACT SAME `cli` (same `InstanceNonce`)!
+        conn_srv_to_cli.close();
+        srv.remote_manager().on_connection_closed_for_test(
+            &srv,
+            cli_node,
+            conn_srv_to_cli.attempt_id(),
+            ActorError::new(ErrorCode::RemoteLinkUnreachable),
+        );
+        // Reconnect same client (same `InstanceNonce`)!
+        let _ = cli.connect(ConnectConfig::tcp(ep_srv.addr)).await.unwrap();
+        // Wait for the coordinator task to run and finish cleanly.
+        let dl_done = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv.remote_manager().node_monitor_count_for_test(cli_node) > baseline_monitors
+            && tokio::time::Instant::now() < dl_done
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Also yield a bit to confirm `factory_fn` is never invoked.
+        tokio::task::yield_now().await;
+        // Factory MUST NOT have spawned an independent orphan actor!
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            0,
+            "W2R4-B9: immediate disconnect + same-nonce reconnect must cancel spawn with zero orphan actors"
+        );
+        assert_eq!(
+            srv.remote_manager().export_table().exported_actor_count(),
+            0
+        );
+
+        cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 }

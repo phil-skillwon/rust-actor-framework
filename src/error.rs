@@ -270,6 +270,21 @@ impl ExitReason {
     pub const fn is_abnormal(&self) -> bool {
         !self.is_normal()
     }
+
+    /// Returns a compact clone with long diagnostic strings stripped when
+    /// encoding `ProxyDown` or `LinkExited` exceeds frame size limits (`W2R4-B6`),
+    /// preserving exact failure semantics (`ErrorCode` or `PanicError::unknown`).
+    #[cfg(feature = "remote")]
+    #[inline]
+    pub(crate) fn stripped_diagnostic(&self) -> Option<Self> {
+        match self {
+            Self::Failed(err) if err.message.is_some() => {
+                Some(Self::Failed(ActorError::new(err.code)))
+            }
+            Self::Panic(err) if err.summary.is_some() => Some(Self::Panic(PanicError::unknown())),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ExitReason {

@@ -819,7 +819,13 @@ impl ExportTable {
     }
 
     /// Rolls back one specific newly-added binding when the actor concurrently
-    /// entered `on_exit` or terminated before publish completed (`R2`).
+    /// entered `on_exit` or terminated before publish completed (`R2`, `W2R4-B10`).
+    ///
+    /// If rolling back removes the last binding for `actor_id`, bumps its
+    /// `ExportGeneration`, drains any concurrent `ProxyWatch` watchers, and
+    /// emits `ExportLifecycleEvent::Unpublished` strictly outside all locks so
+    /// neither remote watchers nor inbound links are ever stranded if
+    /// `on_actor_terminated` later observes no remaining `ExportRecord`.
     ///
     /// Drops strong references and detaches `NameTable` hooks strictly OUTSIDE
     /// every lock (`R5`).
@@ -829,7 +835,7 @@ impl ExportTable {
         actor_id: ActorId,
         binding: ExportBinding,
     ) {
-        let (dropped_target, dropped_hot, name_cleanup) = {
+        let (dropped_target, dropped_hot, name_cleanup, rollback_event) = {
             let mut st = self.state.write().unwrap_or_else(|p| p.into_inner());
             let mut cleanup: Option<NameTableCleanup> = None;
             let ep = binding.endpoint();
@@ -857,6 +863,7 @@ impl ExportTable {
 
             let mut dropped_target = None;
             let mut dropped_hot = None;
+            let mut rollback_event = None;
             let mut remove_record = false;
             if let Some(rec) = st.records.get_mut(&actor_id) {
                 if let Some(pos) = rec.bindings.iter().rposition(|b| *b == binding) {
@@ -865,17 +872,27 @@ impl ExportTable {
                 remove_record = rec.bindings.is_empty();
             }
             if remove_record && let Some(rec) = st.records.remove(&actor_id) {
+                st.generations.insert(actor_id, rec.export_gen.next());
+                let watchers = self.take_watchers_for_actor(actor_id);
                 dropped_target = Some(rec.target);
                 dropped_hot = self.remove_hot_target(actor_id);
+                rollback_event = Some(ExportLifecycleEvent::Unpublished {
+                    source: actor_id,
+                    invalidated_gen: rec.export_gen,
+                    watchers,
+                });
             }
             st.unindex_actor_endpoint_if_unused(ep, actor_id);
-            (dropped_target, dropped_hot, cleanup)
+            (dropped_target, dropped_hot, cleanup, rollback_event)
         };
         if let Some(c) = name_cleanup {
             c.run();
         }
         drop(dropped_hot);
         drop(dropped_target);
+        if let Some(ev) = rollback_event {
+            self.emit_event(ev);
+        }
     }
 
     /// Publishes `actor` as the default actor on `endpoint` (does NOT occupy the
@@ -3083,5 +3100,98 @@ mod tests {
 
         sys_a.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
+    }
+
+    /// `W2R4-B10`: When `rollback_failed_publish` removes the last binding for an
+    /// actor whose `publish` raced with `on_exit`, it MUST bump `ExportGeneration`,
+    /// drain any concurrent `ProxyWatch` watchers, and emit
+    /// `ExportLifecycleEvent::Unpublished` so remote watchers are NEVER stranded
+    /// when `on_actor_terminated` later observes no remaining `ExportRecord`.
+    #[tokio::test]
+    async fn w2r4_b10_rollback_failed_publish_notifies_concurrent_watchers() {
+        use super::{ExportBinding, ExportTable};
+        use crate::id::{ActorId, InstanceNonce};
+
+        let srv = sys_node(77, 7700);
+        let ep = srv
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let actor = srv.spawn_ready(CalcActor).await.unwrap();
+        let actor_id = actor.addr().actor_id;
+
+        let table = ExportTable::new(srv.node_id());
+        let recorded = Arc::new(Mutex::new(
+            Vec::<(ActorId, ExportGeneration, Vec<NodeId>)>::new(),
+        ));
+        let rec_cb = Arc::clone(&recorded);
+        table.set_lifecycle_notifier(Arc::new(move |ev| {
+            if let ExportLifecycleEvent::Unpublished {
+                source,
+                invalidated_gen,
+                watchers,
+            } = ev
+            {
+                rec_cb
+                    .lock()
+                    .unwrap()
+                    .push((source, invalidated_gen, watchers));
+            }
+        }));
+
+        // Publish actor so `st.records` holds the single `DefaultSlot(ep)` binding.
+        table.publish_default(&srv, actor.clone(), ep).unwrap();
+        let watcher_peer = NodeId::new(909);
+        assert!(
+            table
+                .add_proxy_watcher(
+                    actor_id,
+                    ExportGeneration::INITIAL,
+                    watcher_peer,
+                    Some(InstanceNonce::new(123)),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            table.export_gen_and_has_watcher_for_test(actor_id, watcher_peer),
+            Some((ExportGeneration::INITIAL, true))
+        );
+
+        // Simulate `install_terminate_hook_if_needed` returning `false` while actor is
+        // entering `on_exit`, triggering `rollback_failed_publish`!
+        table.rollback_failed_publish(&srv, actor_id, ExportBinding::DefaultSlot(ep));
+
+        // 1. Watchers MUST have been drained and notified via `Unpublished`.
+        let events = recorded.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![(actor_id, ExportGeneration::INITIAL, vec![watcher_peer])],
+            "W2R4-B10: rollback_failed_publish must emit Unpublished to concurrent watchers"
+        );
+        assert!(
+            !table
+                .watchers
+                .lock()
+                .unwrap()
+                .by_actor
+                .contains_key(&actor_id),
+            "W2R4-B10: watchers must be drained on rollback"
+        );
+        // 2. Generation MUST have bumped so re-publishing gets a fresh ExportGeneration.
+        assert_eq!(
+            table
+                .state
+                .read()
+                .unwrap()
+                .generations
+                .get(&actor_id)
+                .copied(),
+            Some(ExportGeneration::INITIAL.next())
+        );
+        // 3. Subsequent `on_actor_terminated` MUST be a clean no-op with zero duplicate events.
+        table.on_actor_terminated(actor_id, ExitReason::Normal, Some(&srv));
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+
+        srv.shutdown().await.unwrap();
     }
 }

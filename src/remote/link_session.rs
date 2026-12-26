@@ -18,7 +18,7 @@ use crate::actor::Exit;
 use crate::error::{ActorError, ErrorCode, ExitReason};
 use crate::id::{ActorAddr, ActorId, ExportGeneration, InstanceNonce, NodeId};
 use crate::remote::frame::WireFrame;
-use crate::remote::proxy::ProxyControlBlock;
+use crate::remote::proxy::{ProxyCloseKind, ProxyControlBlock};
 use crate::runtime::ActorSystem;
 use crate::runtime::control_block::{AttachmentId, LocalWeakHeader};
 
@@ -56,17 +56,16 @@ impl Hasher for LocalIdHasher {
 }
 
 type LocalIdMap<V> = HashMap<ActorId, V, BuildHasherDefault<LocalIdHasher>>;
+type PeerEdgeMap = HashMap<NodeId, (HashSet<(ActorId, ActorId)>, usize)>;
 
-/// Inline single-edge storage for `local_edges` (`W2-P6`, `W2R2-P1`),
+/// Inline single-edge storage for `local_edges` (`W2-P6`, `W2R2-P1`, `W2R4-P1`),
 /// eliminating a heap `HashSet` allocation on the common 1-remote-link-per-actor
-/// path while boxing `Many` to keep inline footprint at `<= 24 B`.
+/// path while boxing `(HashSet, peak)` to keep inline footprint at `<= 24 B`
+/// and guarantee `hashbrown` tombstone-safe sparse shrinking.
 enum SmallEdgeSet {
     Empty,
     One((NodeId, ActorId)),
-    // Intentionally boxed so the common `One` variant keeps `SmallEdgeSet` at
-    // `<= 24 B` inline instead of paying the 48 B inline `HashSet` footprint.
-    #[allow(clippy::box_collection)]
-    Many(Box<HashSet<(NodeId, ActorId)>>),
+    Many(Box<(HashSet<(NodeId, ActorId)>, usize)>),
 }
 
 impl SmallEdgeSet {
@@ -77,14 +76,18 @@ impl SmallEdgeSet {
             Self::One(cur) => {
                 if *cur != item {
                     let prev = *cur;
-                    let mut set = Box::new(HashSet::with_capacity(4));
+                    let mut set = HashSet::with_capacity(4);
                     set.insert(prev);
                     set.insert(item);
-                    *self = Self::Many(set);
+                    *self = Self::Many(Box::new((set, 2)));
                 }
             }
-            Self::Many(set) => {
-                set.insert(item);
+            Self::Many(inner) => {
+                inner.0.insert(item);
+                let len = inner.0.len();
+                if len > inner.1 {
+                    inner.1 = len;
+                }
             }
         }
     }
@@ -101,20 +104,21 @@ impl SmallEdgeSet {
                     false
                 }
             }
-            Self::Many(set) => {
-                set.remove(item);
-                if set.is_empty() {
+            Self::Many(inner) => {
+                inner.0.remove(item);
+                if inner.0.is_empty() {
                     *self = Self::Empty;
                     true
-                } else if set.len() == 1 {
-                    let only = *set.iter().next().expect("len == 1");
+                } else if inner.0.len() == 1 {
+                    let only = *inner.0.iter().next().expect("len == 1");
                     *self = Self::One(only);
                     false
                 } else {
-                    if set.capacity() > SPARSE_MAP_SHRINK_CAP
-                        && set.len().saturating_mul(4) < set.capacity()
-                    {
-                        set.shrink_to(set.len().saturating_mul(2));
+                    let len = inner.0.len();
+                    if inner.1 > SPARSE_MAP_SHRINK_CAP && len.saturating_mul(4) < inner.1 {
+                        let target = len.saturating_mul(2);
+                        inner.0.shrink_to(target);
+                        inner.1 = target;
                     }
                     false
                 }
@@ -127,7 +131,7 @@ impl SmallEdgeSet {
         match self {
             Self::Empty => true,
             Self::One(_) => false,
-            Self::Many(set) => set.is_empty(),
+            Self::Many(inner) => inner.0.is_empty(),
         }
     }
 
@@ -140,20 +144,41 @@ impl SmallEdgeSet {
                     *self = Self::Empty;
                 }
             }
-            Self::Many(set) => {
-                set.retain(f);
-                if set.is_empty() {
+            Self::Many(inner) => {
+                inner.0.retain(f);
+                if inner.0.is_empty() {
                     *self = Self::Empty;
-                } else if set.len() == 1 {
-                    let only = *set.iter().next().expect("len == 1");
+                } else if inner.0.len() == 1 {
+                    let only = *inner.0.iter().next().expect("len == 1");
                     *self = Self::One(only);
-                } else if set.capacity() > SPARSE_MAP_SHRINK_CAP
-                    && set.len().saturating_mul(4) < set.capacity()
-                {
-                    set.shrink_to(set.len().saturating_mul(2));
+                } else {
+                    let len = inner.0.len();
+                    if inner.1 > SPARSE_MAP_SHRINK_CAP && len.saturating_mul(4) < inner.1 {
+                        let target = len.saturating_mul(2);
+                        inner.0.shrink_to(target);
+                        inner.1 = target;
+                    }
                 }
             }
         }
+    }
+}
+
+/// Returns `true` iff an existing inbound link edge with `inbound_nonce`
+/// belongs to the same peer incarnation (or pre-upgrade routed session) as a
+/// proxy with `proxy_bound_nonce` (`W2R4-B2`).
+#[inline]
+const fn inbound_nonce_matches_proxy(
+    inbound_nonce: Option<InstanceNonce>,
+    proxy_bound_nonce: Option<InstanceNonce>,
+) -> bool {
+    match (inbound_nonce, proxy_bound_nonce) {
+        (Some(in_n), Some(out_n)) => in_n.as_u64() == out_n.as_u64(),
+        // A routed/unbound proxy MUST NEVER wipe a pinned direct inbound edge.
+        (Some(_), None) => false,
+        // A routed inbound edge (`None`) belongs to the same live peer node
+        // across both routed and direct-upgraded proxies.
+        (None, _) => true,
     }
 }
 
@@ -216,57 +241,76 @@ const SPARSE_MAP_SHRINK_CAP: usize = 1024;
 
 struct LinkSessionState {
     edges: HashMap<LinkEdgeKey, LinkEdgeEntry>,
-    /// Secondary index by remote `NodeId` storing `(remote_actor, local_actor)`
-    /// (`WL-P5`: eliminates O(N_global) disconnect scans and redundant `peer_edge_counts`).
-    peer_edges: HashMap<NodeId, HashSet<(ActorId, ActorId)>>,
+    /// Secondary index by remote `NodeId` storing `((remote_actor, local_actor) set, peak)`
+    /// (`WL-P5`, `W2R4-P1`: eliminates O(N_global) disconnect scans and guarantees
+    /// `hashbrown` tombstone-safe sparse shrinking).
+    peer_edges: PeerEdgeMap,
     /// Secondary index by local `ActorId` storing `(peer_node, remote_actor)`
     /// (`WL-P5`, `W2-P6`: inline `SmallEdgeSet` + fast `LocalIdHasher`).
     local_edges: LocalIdMap<SmallEdgeSet>,
     /// Active revocable termination hook per local `ActorId` (detached immediately
     /// when `local_edges` for that actor empties).
     hooks: LocalIdMap<LocalHookSlot>,
-    /// High-water mark of `edges.len()` since last empty-table shrink (`W2-P6`),
-    /// avoiding `hashbrown` tombstone `capacity()` under-reporting on empty drain.
+    /// High-water marks since last shrink (`W2-P6`, `W2R4-P1`), avoiding
+    /// `hashbrown` tombstone `capacity()` under-reporting on both empty and
+    /// sparse drains.
     peak_edges: usize,
+    peak_peer_edges: usize,
+    peak_local_edges: usize,
+    peak_hooks: usize,
     next_hook_gen: u64,
     next_outbound_gen: u64,
 }
 
 impl LinkSessionState {
     /// Reclaims excess hash-table capacity with hysteresis after burst spikes
-    /// (`W2-P6`) so 65k-edge churn never permanently pins tens of MiB.
+    /// (`W2-P6`, `W2R4-P1`) using explicit high-water marks immune to
+    /// `hashbrown` tombstone `capacity()` under-reporting.
     #[inline]
     fn maybe_shrink_maps(&mut self) {
         if self.edges.is_empty() {
-            if self.peak_edges > EMPTY_MAP_SHRINK_CAP {
+            if self.peak_edges > EMPTY_MAP_SHRINK_CAP
+                || self.peak_peer_edges > EMPTY_MAP_SHRINK_CAP
+                || self.peak_local_edges > EMPTY_MAP_SHRINK_CAP
+                || self.peak_hooks > EMPTY_MAP_SHRINK_CAP
+            {
                 self.edges.shrink_to_fit();
                 self.peer_edges.shrink_to_fit();
                 self.local_edges.shrink_to_fit();
                 self.hooks.shrink_to_fit();
                 self.peak_edges = 0;
+                self.peak_peer_edges = 0;
+                self.peak_local_edges = 0;
+                self.peak_hooks = 0;
             }
         } else {
-            if self.edges.capacity() > SPARSE_MAP_SHRINK_CAP
-                && self.edges.len().saturating_mul(4) < self.edges.capacity()
+            if self.peak_edges > SPARSE_MAP_SHRINK_CAP
+                && self.edges.len().saturating_mul(4) < self.peak_edges
             {
-                self.edges.shrink_to(self.edges.len().saturating_mul(2));
+                let target = self.edges.len().saturating_mul(2);
+                self.edges.shrink_to(target);
+                self.peak_edges = target;
             }
-            if self.peer_edges.capacity() > SPARSE_MAP_SHRINK_CAP
-                && self.peer_edges.len().saturating_mul(4) < self.peer_edges.capacity()
+            if self.peak_peer_edges > SPARSE_MAP_SHRINK_CAP
+                && self.peer_edges.len().saturating_mul(4) < self.peak_peer_edges
             {
-                self.peer_edges
-                    .shrink_to(self.peer_edges.len().saturating_mul(2));
+                let target = self.peer_edges.len().saturating_mul(2);
+                self.peer_edges.shrink_to(target);
+                self.peak_peer_edges = target;
             }
-            if self.local_edges.capacity() > SPARSE_MAP_SHRINK_CAP
-                && self.local_edges.len().saturating_mul(4) < self.local_edges.capacity()
+            if self.peak_local_edges > SPARSE_MAP_SHRINK_CAP
+                && self.local_edges.len().saturating_mul(4) < self.peak_local_edges
             {
-                self.local_edges
-                    .shrink_to(self.local_edges.len().saturating_mul(2));
+                let target = self.local_edges.len().saturating_mul(2);
+                self.local_edges.shrink_to(target);
+                self.peak_local_edges = target;
             }
-            if self.hooks.capacity() > SPARSE_MAP_SHRINK_CAP
-                && self.hooks.len().saturating_mul(4) < self.hooks.capacity()
+            if self.peak_hooks > SPARSE_MAP_SHRINK_CAP
+                && self.hooks.len().saturating_mul(4) < self.peak_hooks
             {
-                self.hooks.shrink_to(self.hooks.len().saturating_mul(2));
+                let target = self.hooks.len().saturating_mul(2);
+                self.hooks.shrink_to(target);
+                self.peak_hooks = target;
             }
         }
     }
@@ -292,14 +336,27 @@ fn insert_edge_locked(
         if len > st.peak_edges {
             st.peak_edges = len;
         }
-        st.peer_edges
+        let peer_entry = st
+            .peer_edges
             .entry(key.peer_node)
-            .or_default()
-            .insert((key.remote_actor, key.local_actor));
+            .or_insert_with(|| (HashSet::new(), 0));
+        peer_entry.0.insert((key.remote_actor, key.local_actor));
+        let peer_set_len = peer_entry.0.len();
+        if peer_set_len > peer_entry.1 {
+            peer_entry.1 = peer_set_len;
+        }
+        let peer_edges_len = st.peer_edges.len();
+        if peer_edges_len > st.peak_peer_edges {
+            st.peak_peer_edges = peer_edges_len;
+        }
         st.local_edges
             .entry(key.local_actor)
             .or_insert(SmallEdgeSet::Empty)
             .insert((key.peer_node, key.remote_actor));
+        let local_edges_len = st.local_edges.len();
+        if local_edges_len > st.peak_local_edges {
+            st.peak_local_edges = local_edges_len;
+        }
         let hook_gen = if !st.hooks.contains_key(&key.local_actor) {
             st.next_hook_gen = st.next_hook_gen.wrapping_add(1).max(1);
             let gen_id = st.next_hook_gen;
@@ -311,6 +368,10 @@ fn insert_edge_locked(
                     attachment_id: None,
                 },
             );
+            let hooks_len = st.hooks.len();
+            if hooks_len > st.peak_hooks {
+                st.peak_hooks = hooks_len;
+            }
             Some(gen_id)
         } else {
             None
@@ -323,19 +384,19 @@ fn insert_edge_locked(
 
 #[inline]
 fn remove_peer_edge_locked(
-    peer_edges: &mut HashMap<NodeId, HashSet<(ActorId, ActorId)>>,
+    peer_edges: &mut PeerEdgeMap,
     peer_node: NodeId,
     remote_actor: ActorId,
     local_actor: ActorId,
 ) {
-    if let Some(set) = peer_edges.get_mut(&peer_node) {
+    if let Some((set, peak)) = peer_edges.get_mut(&peer_node) {
         set.remove(&(remote_actor, local_actor));
         if set.is_empty() {
             peer_edges.remove(&peer_node);
-        } else if set.capacity() > SPARSE_MAP_SHRINK_CAP
-            && set.len().saturating_mul(4) < set.capacity()
-        {
-            set.shrink_to(set.len().saturating_mul(2));
+        } else if *peak > SPARSE_MAP_SHRINK_CAP && set.len().saturating_mul(4) < *peak {
+            let target = set.len().saturating_mul(2);
+            set.shrink_to(target);
+            *peak = target;
         }
     }
 }
@@ -441,6 +502,9 @@ impl LinkSessionTable {
                     local_edges: LocalIdMap::default(),
                     hooks: LocalIdMap::default(),
                     peak_edges: 0,
+                    peak_peer_edges: 0,
+                    peak_local_edges: 0,
+                    peak_hooks: 0,
                     next_hook_gen: 0,
                     next_outbound_gen: 0,
                 }),
@@ -481,19 +545,45 @@ impl LinkSessionTable {
         };
 
         // Check if proxy is already closed before inserting.
-        // `W2R3-B7`: If closed due to real death (`!is_unpublish_only`), also
-        // remove any pre-existing inbound edge atomically under `inner.state` so
-        // a trailing `LinkExited { export_gen: None }` cannot deliver a second
-        // duplicate `ControlSignal::LinkedExit`.
-        if let Some((reason, is_unpublish_only)) = proxy.closed_reason_and_unpublish() {
-            let (detached_hook, exit_seq) = if !is_unpublish_only {
+        // `W2R3-B7` & `W2R4-B2`: Remove a pre-existing edge atomically under
+        // `inner.state` ONLY when this proxy closed from confirmed remote death
+        // (`ProxyCloseKind::RemoteDeath`), `existing` is NOT owned by a different
+        // live/newer proxy, AND `existing.inbound_nonce` matches this proxy's
+        // incarnation! A stale closed `TransportOrLocal`/`Unpublished` proxy
+        // MUST NEVER wipe a live newer proxy edge or a different-incarnation
+        // inbound edge.
+        if let Some((reason, close_kind)) = proxy.closed_reason_and_kind() {
+            let mut drop_outside_lock: Option<Arc<ProxyControlBlock>> = None;
+            let (detached_hook, exit_seq) = if close_kind == ProxyCloseKind::RemoteDeath {
+                let proxy_nonce = proxy.bound_peer_nonce();
                 let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-                let hook = remove_edge_locked(&mut st, &key).and_then(|(_, h)| h);
+                let should_remove = if let Some(existing) = st.edges.get(&key) {
+                    let proxy_matches = match &existing.proxy {
+                        None => true,
+                        Some(w) if std::ptr::eq(w.as_ptr(), Arc::as_ptr(proxy)) => true,
+                        Some(w) => {
+                            let upgraded = w.upgrade();
+                            let dead = upgraded.is_none();
+                            drop_outside_lock = upgraded;
+                            dead
+                        }
+                    };
+                    proxy_matches
+                        && inbound_nonce_matches_proxy(existing.inbound_nonce, proxy_nonce)
+                } else {
+                    false
+                };
+                let hook = if should_remove {
+                    remove_edge_locked(&mut st, &key).and_then(|(_, h)| h)
+                } else {
+                    None
+                };
                 st.maybe_shrink_maps();
                 (hook, local_header.record_queued_linked_exit(remote_addr))
             } else {
                 (None, local_header.record_queued_linked_exit(remote_addr))
             };
+            drop(drop_outside_lock);
             if let Some((hdr, att_id)) = detached_hook {
                 hdr.detach_on_terminate(att_id);
             }
@@ -588,17 +678,17 @@ impl LinkSessionTable {
 
         before_add_link();
 
-        if let Some((reason, is_unpublish_only)) = proxy.add_link(local_addr, my_gen) {
+        if let Some((reason, close_kind)) = proxy.add_link(local_addr, my_gen) {
             // Raced with proxy termination / peer disconnect -> deliver fallback
             // Exit ONLY if this call still owns `my_gen` on the outbound half
             // (preventing duplicate LinkedExit when `on_peer_disconnected` or
             // `on_proxy_terminated` already fired it, and never disturbing a
             // newer re-established generation).
-            // `W2R3-B7`: Preserve a pre-existing `inbound` half ONLY when the
-            // proxy closed due to `terminate_unpublished()` (`is_unpublish_only`),
-            // matching `on_proxy_terminated`. On real death (`ProxyDown`), remove
-            // the entire edge so a trailing `LinkExited { export_gen: None }`
-            // cannot deliver a duplicate `ControlSignal::LinkedExit`.
+            // `W2R3-B7` & `W2R4-B2`: Remove a pre-existing `inbound` half ONLY
+            // on confirmed `ProxyCloseKind::RemoteDeath` (`ProxyDown`) matching
+            // this proxy's incarnation; preserve `existing.is_inbound()` for
+            // `Unpublished`, `TransportOrLocal`, or mismatched-incarnation edges.
+            let proxy_nonce = proxy.bound_peer_nonce();
             let mut detached_hook = None;
             let exit_seq = {
                 let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -606,7 +696,10 @@ impl LinkSessionTable {
                     && existing.proxy.is_some()
                     && existing.outbound_gen == my_gen
                 {
-                    if is_unpublish_only && existing.is_inbound() {
+                    let keep_inbound = existing.is_inbound()
+                        && (close_kind != ProxyCloseKind::RemoteDeath
+                            || !inbound_nonce_matches_proxy(existing.inbound_nonce, proxy_nonce));
+                    if keep_inbound {
                         existing.proxy = None;
                         existing.outbound_export_gen = None;
                         existing.outbound_gen = 0;
@@ -702,12 +795,14 @@ impl LinkSessionTable {
         if !still_owned {
             proxy.remove_link_if_gen(local_addr, my_gen);
         } else if !send_ok {
-            // `W2-B18` & `W2R3-B7`: Dispatching `LinkEstablish` failed (e.g.,
-            // proxy closed, route vanished, or connecting control cap reached).
-            // Preserve `existing.is_inbound()` ONLY when `proxy` did NOT close
-            // from real death (`is_unpublish_only == true` or still open).
-            let closed = proxy.closed_reason_and_unpublish();
-            let preserve_inbound = closed.as_ref().is_none_or(|(_, is_unpub)| *is_unpub);
+            // `W2-B18`, `W2R3-B7`, `W2R4-B2`: Dispatching `LinkEstablish` failed.
+            // Remove a pre-existing `inbound` half ONLY when `proxy` closed from
+            // confirmed `ProxyCloseKind::RemoteDeath` matching this incarnation.
+            let closed = proxy.closed_reason_and_kind();
+            let remote_death = closed
+                .as_ref()
+                .is_some_and(|(_, kind)| *kind == ProxyCloseKind::RemoteDeath);
+            let proxy_nonce = proxy.bound_peer_nonce();
             let mut detached_hook = None;
             let exit_seq = {
                 let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -715,7 +810,10 @@ impl LinkSessionTable {
                     && existing.proxy.is_some()
                     && existing.outbound_gen == my_gen
                 {
-                    if preserve_inbound && existing.is_inbound() {
+                    let keep_inbound = existing.is_inbound()
+                        && (!remote_death
+                            || !inbound_nonce_matches_proxy(existing.inbound_nonce, proxy_nonce));
+                    if keep_inbound {
                         existing.proxy = None;
                         existing.outbound_export_gen = None;
                         existing.outbound_gen = 0;
@@ -987,7 +1085,10 @@ impl LinkSessionTable {
                         }
                     }
                 } else {
-                    let peer_cnt = st.peer_edges.get(&peer_node).map_or(0, HashSet::len);
+                    let peer_cnt = st
+                        .peer_edges
+                        .get(&peer_node)
+                        .map_or(0, |(set, _)| set.len());
                     if st.edges.len() >= MAX_LINK_EDGES_GLOBAL
                         || peer_cnt >= MAX_LINK_EDGES_PER_PEER
                     {
@@ -1128,12 +1229,15 @@ impl LinkSessionTable {
     }
 
     /// Handles an inbound `WireFrame::LinkRemove` from `peer_node`
-    /// (`R3-BUG-05`, `BUG-05`, `W2-B6`, `W2R2-B11`).
+    /// (`R3-BUG-05`, `BUG-05`, `W2-B6`, `W2R2-B11`, `W2R4-B3`: validates peer/route
+    /// liveness atomically inside `wire_order -> peers.read() -> static_routes.read() -> state`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_inbound_remove(
         &self,
         sys: &ActorSystem,
         peer_node: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        routed_ingress_peer: Option<NodeId>,
         remote_actor: ActorId,
         local_actor: ActorId,
         revoke_both: bool,
@@ -1148,76 +1252,85 @@ impl LinkSessionTable {
             let _wire = self.inner.lock_wire_order(key);
             let mut notify_peer_outbound_cancelled = false;
             let mut upgraded_pcb: Option<Arc<ProxyControlBlock>> = None;
-            let (removed, detached_cb) = {
-                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-                // `W2R3-B6`: Reject BOTH mismatched `Some(stale_nonce)` AND
-                // delayed routed `None` frames against a pinned direct edge!
-                let nonce_ok = if let Some(existing) = st.edges.get(&key) {
-                    if existing
-                        .inbound_nonce
-                        .is_some_and(|n| Some(n) != peer_nonce)
-                    {
-                        false
-                    } else if let Some(ref w) = existing.proxy
-                        && let Some(pcb) = w.upgrade()
-                    {
-                        let ok = pcb.bound_peer_nonce().is_none_or(|n| Some(n) == peer_nonce);
-                        upgraded_pcb = Some(pcb);
-                        ok
-                    } else {
-                        true
-                    }
-                } else {
-                    true
-                };
-                let r = if !nonce_ok {
-                    None
-                } else if !revoke_both {
-                    if let Some(existing) = st.edges.get_mut(&key) {
-                        if existing.proxy.is_some() {
-                            // A 1-direction `LinkRemove(revoke_both = false)` cancels ONLY
-                            // the peer's earlier inbound half (even if already cleared),
-                            // preserving our active outbound link (`R2-BUG-06` / `R3-BUG-05`).
-                            existing.inbound_export_gen = None;
-                            existing.inbound_nonce = None;
-                            None
+            let (removed, detached_cb) = sys
+                .remote_manager()
+                .with_live_peer_source_locked(
+                    sys,
+                    peer_node,
+                    peer_nonce,
+                    routed_ingress_peer,
+                    || {
+                        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                        // `W2R3-B6`: Reject BOTH mismatched `Some(stale_nonce)` AND
+                        // delayed routed `None` frames against a pinned direct edge!
+                        let nonce_ok = if let Some(existing) = st.edges.get(&key) {
+                            if existing
+                                .inbound_nonce
+                                .is_some_and(|n| Some(n) != peer_nonce)
+                            {
+                                false
+                            } else if let Some(ref w) = existing.proxy
+                                && let Some(pcb) = w.upgrade()
+                            {
+                                let ok =
+                                    pcb.bound_peer_nonce().is_none_or(|n| Some(n) == peer_nonce);
+                                upgraded_pcb = Some(pcb);
+                                ok
+                            } else {
+                                true
+                            }
                         } else {
+                            true
+                        };
+                        let r = if !nonce_ok {
+                            None
+                        } else if !revoke_both {
+                            if let Some(existing) = st.edges.get_mut(&key) {
+                                if existing.proxy.is_some() {
+                                    // A 1-direction `LinkRemove(revoke_both = false)` cancels ONLY
+                                    // the peer's earlier inbound half (even if already cleared),
+                                    // preserving our active outbound link (`R2-BUG-06` / `R3-BUG-05`).
+                                    existing.inbound_export_gen = None;
+                                    existing.inbound_nonce = None;
+                                    None
+                                } else {
+                                    remove_edge_locked(&mut st, &key)
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            if let Some(existing) = st.edges.get(&key)
+                                && existing.proxy.is_some()
+                            {
+                                // `BUG-05` & `W2-B6`: Whenever `revoke_both == true` removes
+                                // an edge with an active outbound half (`proxy.is_some()`,
+                                // regardless of whether `inbound_export_gen` is also set),
+                                // send ONE compensating 1-direction `LinkRemove(revoke_both = false)`
+                                // under `wire_order` so any in-flight `LinkEstablish` we
+                                // already emitted cannot strand a one-sided zombie edge on
+                                // the peer (and `revoke_both = false` is guaranteed loop-free).
+                                notify_peer_outbound_cancelled = true;
+                            }
                             remove_edge_locked(&mut st, &key)
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    if let Some(existing) = st.edges.get(&key)
-                        && existing.proxy.is_some()
-                    {
-                        // `BUG-05` & `W2-B6`: Whenever `revoke_both == true` removes
-                        // an edge with an active outbound half (`proxy.is_some()`,
-                        // regardless of whether `inbound_export_gen` is also set),
-                        // send ONE compensating 1-direction `LinkRemove(revoke_both = false)`
-                        // under `wire_order` so any in-flight `LinkEstablish` we
-                        // already emitted cannot strand a one-sided zombie edge on
-                        // the peer (and `revoke_both = false` is guaranteed loop-free).
-                        notify_peer_outbound_cancelled = true;
-                    }
-                    remove_edge_locked(&mut st, &key)
-                };
-                // `W2R3-B1`: Linearize watermark suppression + hook detachment
-                // strictly INSIDE `inner.state` so a post-remove relink + death
-                // cannot have its new `LinkedExit` swallowed!
-                let cb = match &r {
-                    Some((_, Some((hdr, att_id)))) => {
-                        hdr.detach_on_terminate_and_suppress_linked_exit(*att_id, remote_addr)
-                    }
-                    Some((entry, None)) => {
-                        entry.local_header.suppress_queued_linked_exit(remote_addr);
-                        None
-                    }
-                    None => None,
-                };
-                st.maybe_shrink_maps();
-                (r.map(|(entry, _)| entry), cb)
-            };
+                        };
+                        // `W2R3-B1`: Linearize watermark suppression + hook detachment
+                        // strictly INSIDE `inner.state` so a post-remove relink + death
+                        // cannot have its new `LinkedExit` swallowed!
+                        let cb = match &r {
+                            Some((_, Some((hdr, att_id)))) => hdr
+                                .detach_on_terminate_and_suppress_linked_exit(*att_id, remote_addr),
+                            Some((entry, None)) => {
+                                entry.local_header.suppress_queued_linked_exit(remote_addr);
+                                None
+                            }
+                            None => None,
+                        };
+                        st.maybe_shrink_maps();
+                        (r.map(|(entry, _)| entry), cb)
+                    },
+                )
+                .unwrap_or((None, None));
             if notify_peer_outbound_cancelled {
                 let frame = WireFrame::LinkRemove {
                     local_actor,
@@ -1257,11 +1370,15 @@ impl LinkSessionTable {
 
     /// Handles an inbound `WireFrame::LinkExited` from `peer_node`, removing
     /// the session edge and delivering `ControlSignal::LinkedExit` strictly
-    /// in connection stream order (`W2-B7`, `W2-B9`, `W2-B17`, `W2R2-B5`, `W2R2-B11`).
+    /// in connection stream order (`W2-B7`, `W2-B9`, `W2-B17`, `W2R2-B5`, `W2R2-B11`,
+    /// `W2R4-B3`: validates peer/route liveness atomically with `inner.state`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_inbound_exited(
         &self,
+        sys: &ActorSystem,
         peer_node: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        routed_ingress_peer: Option<NodeId>,
         source_actor: ActorId,
         target_actor: ActorId,
         reason: ExitReason,
@@ -1286,82 +1403,86 @@ impl LinkSessionTable {
             );
         let mut detached_hook = None;
         let mut upgraded_pcb: Option<Arc<ProxyControlBlock>> = None;
-        let delivery = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-            // `W2R3-B6`: Reject BOTH mismatched `Some(stale_nonce)` AND
-            // delayed routed `None` frames against a pinned direct edge!
-            let nonce_ok = if let Some(existing) = st.edges.get(&key) {
-                if existing
-                    .inbound_nonce
-                    .is_some_and(|n| Some(n) != peer_nonce)
-                {
-                    false
-                } else if let Some(ref w) = existing.proxy
-                    && let Some(pcb) = w.upgrade()
-                {
-                    let ok = pcb.bound_peer_nonce().is_none_or(|n| Some(n) == peer_nonce);
-                    upgraded_pcb = Some(pcb);
-                    ok
-                } else {
-                    true
-                }
-            } else {
-                true
-            };
-            let result = if !nonce_ok {
-                None
-            } else if is_unpublish {
-                if let Some(existing) = st.edges.get_mut(&key) {
-                    // `W2-B9` & `W2R2-B18`: Discard stale `LinkExited(ActorUnpublished)`
-                    // tagged with an older `ExportGeneration` when our active proxy
-                    // already targets a newer `ExportGeneration` (zero `Weak::upgrade`
-                    // under `state` via `outbound_export_gen`).
-                    if let Some(eg) = export_gen
-                        && existing.outbound_export_gen.is_some_and(|cur| cur != eg)
+        let delivery = sys
+            .remote_manager()
+            .with_live_peer_source_locked(sys, peer_node, peer_nonce, routed_ingress_peer, || {
+                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                // `W2R3-B6`: Reject BOTH mismatched `Some(stale_nonce)` AND
+                // delayed routed `None` frames against a pinned direct edge!
+                let nonce_ok = if let Some(existing) = st.edges.get(&key) {
+                    if existing
+                        .inbound_nonce
+                        .is_some_and(|n| Some(n) != peer_nonce)
                     {
-                        None
-                    } else if existing.is_inbound() {
-                        // `W2-B7`: Remote actor was only unpublished (still alive with
-                        // an active inbound link to our local actor). Clear ONLY the
-                        // outbound proxy half if present; if `proxy` was already cleared
-                        // by `on_proxy_terminated(is_unpublish_only = true)`, keep the
-                        // live inbound edge intact and do NOT deliver a duplicate `Exit`.
-                        if existing.proxy.take().is_some() {
-                            existing.outbound_export_gen = None;
-                            let out_gen = std::mem::take(&mut existing.outbound_gen);
-                            let seq = existing.local_header.record_queued_linked_exit(source_addr);
-                            Some((existing.local_header.clone(), Some(out_gen), seq))
-                        } else {
-                            None
-                        }
+                        false
+                    } else if let Some(ref w) = existing.proxy
+                        && let Some(pcb) = w.upgrade()
+                    {
+                        let ok = pcb.bound_peer_nonce().is_none_or(|n| Some(n) == peer_nonce);
+                        upgraded_pcb = Some(pcb);
+                        ok
                     } else {
-                        remove_edge_locked(&mut st, &key).map(|(entry, hook)| {
-                            detached_hook = hook;
-                            let seq = entry.local_header.record_queued_linked_exit(source_addr);
-                            (
-                                entry.local_header,
-                                entry.proxy.map(|_| entry.outbound_gen),
-                                seq,
-                            )
-                        })
+                        true
                     }
                 } else {
+                    true
+                };
+                let result = if !nonce_ok {
                     None
-                }
-            } else {
-                remove_edge_locked(&mut st, &key).map(|(entry, hook)| {
-                    detached_hook = hook;
-                    let seq = entry.local_header.record_queued_linked_exit(source_addr);
-                    (
-                        entry.local_header,
-                        entry.proxy.map(|_| entry.outbound_gen),
-                        seq,
-                    )
-                })
-            };
-            st.maybe_shrink_maps();
-            result
-        };
+                } else if is_unpublish {
+                    if let Some(existing) = st.edges.get_mut(&key) {
+                        // `W2-B9` & `W2R2-B18`: Discard stale `LinkExited(ActorUnpublished)`
+                        // tagged with an older `ExportGeneration` when our active proxy
+                        // already targets a newer `ExportGeneration` (zero `Weak::upgrade`
+                        // under `state` via `outbound_export_gen`).
+                        if let Some(eg) = export_gen
+                            && existing.outbound_export_gen.is_some_and(|cur| cur != eg)
+                        {
+                            None
+                        } else if existing.is_inbound() {
+                            // `W2-B7`: Remote actor was only unpublished (still alive with
+                            // an active inbound link to our local actor). Clear ONLY the
+                            // outbound proxy half if present; if `proxy` was already cleared
+                            // by `on_proxy_terminated(Unpublished)`, keep the live inbound
+                            // edge intact and do NOT deliver a duplicate `Exit`.
+                            if existing.proxy.take().is_some() {
+                                existing.outbound_export_gen = None;
+                                let out_gen = std::mem::take(&mut existing.outbound_gen);
+                                let seq =
+                                    existing.local_header.record_queued_linked_exit(source_addr);
+                                Some((existing.local_header.clone(), Some(out_gen), seq))
+                            } else {
+                                None
+                            }
+                        } else {
+                            remove_edge_locked(&mut st, &key).map(|(entry, hook)| {
+                                detached_hook = hook;
+                                let seq = entry.local_header.record_queued_linked_exit(source_addr);
+                                (
+                                    entry.local_header,
+                                    entry.proxy.map(|_| entry.outbound_gen),
+                                    seq,
+                                )
+                            })
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    remove_edge_locked(&mut st, &key).map(|(entry, hook)| {
+                        detached_hook = hook;
+                        let seq = entry.local_header.record_queued_linked_exit(source_addr);
+                        (
+                            entry.local_header,
+                            entry.proxy.map(|_| entry.outbound_gen),
+                            seq,
+                        )
+                    })
+                };
+                st.maybe_shrink_maps();
+                result
+            })
+            .flatten();
         if let Some((hdr, att_id)) = detached_hook {
             hdr.detach_on_terminate(att_id);
         }
@@ -1388,7 +1509,7 @@ impl LinkSessionTable {
     /// atomically under `peers` and dispatch strictly outside locks).
     pub(crate) fn take_for_peer(&self, peer_node: NodeId) -> RemovedPeerLinks {
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(peer_set) = st.peer_edges.remove(&peer_node) else {
+        let Some((peer_set, _)) = st.peer_edges.remove(&peer_node) else {
             return RemovedPeerLinks::default();
         };
         let mut detach_hooks = Vec::new();
@@ -1439,28 +1560,22 @@ impl LinkSessionTable {
         }
     }
 
-    /// Fires `Exit { reason: RemoteLinkUnreachable }` to every locally linked
-    /// actor associated with `peer_node` when the connection drops.
-    pub(crate) fn on_peer_disconnected(&self, peer_node: NodeId) {
-        let affected = self.take_for_peer(peer_node);
-        Self::dispatch_peer_disconnected(affected);
-    }
-
     /// Delivers `ControlSignal::LinkedExit` exactly once for all local actors
     /// linked to a remote proxy that just terminated (e.g., `ActorUnpublished`,
     /// `ProxyDown`, or lazy-connect failure), deduplicating against any
     /// concurrent `LinkExited` / `on_peer_disconnected` via edge ownership.
     ///
-    /// `is_unpublish_only` is `true` ONLY for non-fatal export revocations
-    /// (`ActorUnpublished` / newer-`ExportGeneration` proxy eviction) so a real
-    /// actor terminating with propagated `ExitReason::Failed(ActorUnpublished)`
-    /// via `ProxyDown` tears down the entire edge (`W2R2-B5`).
+    /// `close_kind` distinguishes confirmed remote actor death (`ProxyDown`) from
+    /// export revocations (`ActorUnpublished`) and local/transport teardowns so
+    /// only confirmed matching-incarnation remote deaths tear down a pre-existing
+    /// inbound half (`W2R2-B5`, `W2R4-B2`).
     pub(crate) fn on_proxy_terminated(
         &self,
         remote_addr: ActorAddr,
+        proxy_bound_nonce: Option<InstanceNonce>,
         linked_locals: &HashMap<ActorAddr, u64>,
         reason: &ExitReason,
-        is_unpublish_only: bool,
+        close_kind: ProxyCloseKind,
     ) {
         if linked_locals.is_empty() {
             return;
@@ -1482,10 +1597,15 @@ impl LinkSessionTable {
                 if !owns_gen {
                     continue;
                 }
-                let hdr = if is_unpublish_only
-                    && let Some(existing) = st.edges.get_mut(&key)
-                    && existing.is_inbound()
-                {
+                let keep_inbound = st.edges.get(&key).is_some_and(|existing| {
+                    existing.is_inbound()
+                        && (close_kind != ProxyCloseKind::RemoteDeath
+                            || !inbound_nonce_matches_proxy(
+                                existing.inbound_nonce,
+                                proxy_bound_nonce,
+                            ))
+                });
+                let hdr = if keep_inbound && let Some(existing) = st.edges.get_mut(&key) {
                     existing.proxy = None;
                     existing.outbound_export_gen = None;
                     existing.outbound_gen = 0;
@@ -1659,9 +1779,10 @@ impl LinkSessionTable {
                             ExitAffected::Empty
                         }
                     }
-                    Some(SmallEdgeSet::Many(set)) => {
+                    Some(SmallEdgeSet::Many(inner)) => {
+                        let set = inner.0;
                         let mut out = Vec::with_capacity(set.len());
-                        for (peer_node, remote_actor) in *set {
+                        for (peer_node, remote_actor) in set {
                             let k = LinkEdgeKey {
                                 peer_node,
                                 remote_actor,
@@ -1684,12 +1805,38 @@ impl LinkSessionTable {
                 out
             };
             let sys_opt = weak_sys.upgrade().map(ActorSystem::from_inner);
+            let stripped_reason = reason.stripped_diagnostic();
             let dispatch_one = |key: LinkEdgeKey, entry: LinkEdgeEntry| {
-                let frame = WireFrame::LinkExited {
-                    source_actor: key.local_actor,
-                    target_actor: key.remote_actor,
-                    reason: reason.clone(),
-                    export_gen: None,
+                let send_attempt = |pcb_opt: &Option<Arc<ProxyControlBlock>>,
+                                    exit_reason: ExitReason|
+                 -> bool {
+                    let frame = WireFrame::LinkExited {
+                        source_actor: key.local_actor,
+                        target_actor: key.remote_actor,
+                        reason: exit_reason,
+                        export_gen: None,
+                    };
+                    let sent_via_proxy = pcb_opt
+                        .as_ref()
+                        .is_some_and(|pcb| pcb.send_control_frame(frame.clone()));
+                    if sent_via_proxy {
+                        return true;
+                    }
+                    if (entry.is_inbound() || entry.proxy.is_none())
+                        && let Some(ref s) = sys_opt
+                    {
+                        // `W2R2-B11`: Prefer `pcb.bound_peer_nonce()` over
+                        // `entry.inbound_nonce` on upgraded bidirectional edges.
+                        let fallback_nonce = pcb_opt
+                            .as_ref()
+                            .and_then(|p| p.bound_peer_nonce())
+                            .or(entry.inbound_nonce);
+                        return s
+                            .remote_manager()
+                            .send_control_frame_or_routed(s, key.peer_node, fallback_nonce, &frame)
+                            .is_ok();
+                    }
+                    false
                 };
                 // `WL-B1` & `BUG-05`: Serialize `LinkExited` enqueue under
                 // `wire_order` so it ALWAYS follows any in-flight `LinkEstablish`
@@ -1699,25 +1846,13 @@ impl LinkSessionTable {
                 let pcb_opt = entry.proxy.as_ref().and_then(Weak::upgrade);
                 {
                     let _wire = inner.lock_wire_order(key);
-                    let sent_via_proxy = pcb_opt
-                        .as_ref()
-                        .is_some_and(|pcb| pcb.send_control_frame(frame.clone()));
-                    if !sent_via_proxy
-                        && (entry.is_inbound() || entry.proxy.is_none())
-                        && let Some(ref s) = sys_opt
+                    // `W2R4-B6`: If encoding `LinkExited` fails (e.g., oversized
+                    // diagnostic string exceeds `max_frame_size` or routed `-23 B`),
+                    // retry once with the diagnostic text stripped!
+                    if !send_attempt(&pcb_opt, reason.clone())
+                        && let Some(ref stripped) = stripped_reason
                     {
-                        // `W2R2-B11`: Prefer `pcb.bound_peer_nonce()` over
-                        // `entry.inbound_nonce` on upgraded bidirectional edges.
-                        let fallback_nonce = pcb_opt
-                            .as_ref()
-                            .and_then(|p| p.bound_peer_nonce())
-                            .or(entry.inbound_nonce);
-                        let _ = s.remote_manager().send_control_frame_or_routed(
-                            s,
-                            key.peer_node,
-                            fallback_nonce,
-                            &frame,
-                        );
+                        let _ = send_attempt(&pcb_opt, stripped.clone());
                     }
                 }
                 if let Some(pcb) = pcb_opt {
@@ -1763,17 +1898,31 @@ impl LinkSessionTable {
         reason: ExitReason,
         export_gen: Option<ExportGeneration>,
     ) {
-        let _ = sys.remote_manager().send_control_frame_or_routed(
-            sys,
-            peer_node,
-            expected_nonce,
-            &WireFrame::LinkExited {
-                source_actor,
-                target_actor,
-                reason,
-                export_gen,
-            },
-        );
+        let stripped = reason.stripped_diagnostic();
+        let frame = WireFrame::LinkExited {
+            source_actor,
+            target_actor,
+            reason,
+            export_gen,
+        };
+        if sys
+            .remote_manager()
+            .send_control_frame_or_routed(sys, peer_node, expected_nonce, &frame)
+            .is_err()
+            && let Some(s_reason) = stripped
+        {
+            let _ = sys.remote_manager().send_control_frame_or_routed(
+                sys,
+                peer_node,
+                expected_nonce,
+                &WireFrame::LinkExited {
+                    source_actor,
+                    target_actor,
+                    reason: s_reason,
+                    export_gen,
+                },
+            );
+        }
     }
 }
 
@@ -2328,6 +2477,7 @@ mod tests {
                     &sys_a,
                     b_addr.node_id,
                     pcb.bound_peer_nonce(),
+                    None,
                     b_addr.actor_id,
                     a_id,
                     true,
@@ -2398,6 +2548,7 @@ mod tests {
                     &sys_a,
                     b_addr.node_id,
                     pcb2.bound_peer_nonce(),
+                    None,
                     b_addr.actor_id,
                     a_id,
                     true,
@@ -2835,8 +2986,10 @@ mod tests {
             .expect("B->A barrier");
         assert_eq!(sessions_a.len(), 1);
         sessions_a.handle_inbound_exited(
+            &sys_a,
             sys_b.node_id(),
             Some(conn_a.peer_nonce()),
+            None,
             b_id,
             a_id,
             ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
@@ -2870,6 +3023,7 @@ mod tests {
             &sys_a,
             sys_b.node_id(),
             Some(conn_a.peer_nonce()),
+            None,
             b_id,
             a_id,
             true,
@@ -2931,8 +3085,10 @@ mod tests {
 
         // Stale gen1 `LinkExited(ActorUnpublished)` arrives on A -> MUST be ignored!
         sessions_a.handle_inbound_exited(
+            &sys_a,
             sys_b.node_id(),
             Some(conn_a.peer_nonce()),
+            None,
             b_id,
             a_id,
             ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
@@ -3196,8 +3352,10 @@ mod tests {
         a_exits.lock().unwrap().clear();
 
         sessions_a.handle_inbound_exited(
+            &sys_a,
             sys_b.node_id(),
             Some(conn_a_to_b.peer_nonce()),
+            None,
             b_id,
             a_id,
             ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
@@ -3304,13 +3462,16 @@ mod tests {
             &sys_a,
             sys_b.node_id(),
             Some(stale_b_nonce),
+            None,
             b_id,
             a_id,
             true,
         );
         sessions_a.handle_inbound_exited(
+            &sys_a,
             sys_b.node_id(),
             Some(stale_b_nonce),
+            None,
             b_id,
             a_id,
             ExitReason::Kill,
@@ -3325,6 +3486,7 @@ mod tests {
             &sys_a,
             sys_b.node_id(),
             Some(live_b_nonce),
+            None,
             b_id,
             a_id,
             true,
@@ -3611,8 +3773,25 @@ mod tests {
                 "W2R3-B3: delayed routed LinkEstablish(None) must not graft onto direct-bound outbound edge"
             );
         }
-        sessions_a.handle_inbound_remove(&sys_a, sys_b.node_id(), None, b_id, a_id, true);
-        sessions_a.handle_inbound_exited(sys_b.node_id(), None, b_id, a_id, ExitReason::Kill, None);
+        sessions_a.handle_inbound_remove(
+            &sys_a,
+            sys_b.node_id(),
+            None,
+            Some(sys_c.node_id()),
+            b_id,
+            a_id,
+            true,
+        );
+        sessions_a.handle_inbound_exited(
+            &sys_a,
+            sys_b.node_id(),
+            None,
+            Some(sys_c.node_id()),
+            b_id,
+            a_id,
+            ExitReason::Kill,
+            None,
+        );
         assert_eq!(
             sessions_a.len(),
             1,
@@ -3646,8 +3825,8 @@ mod tests {
         assert_eq!(sessions_a.len(), 1);
         a_exits.lock().unwrap().clear();
 
-        // Terminate `pcb_b` with real abnormal death (`is_unpublish_only == false`).
-        pcb_b.terminate(ExitReason::Failed(ActorError::new(
+        // Terminate `pcb_b` with confirmed remote actor death (`ProxyDown` -> `RemoteDeath`).
+        pcb_b.terminate_remote_down(ExitReason::Failed(ActorError::new(
             ErrorCode::RemoteLinkUnreachable,
         )));
         sessions_a.establish_outbound(&a_hdr, &pcb_b);
@@ -3658,8 +3837,10 @@ mod tests {
         );
         // Trailing `LinkExited { export_gen: None }` arrives -> MUST NOT deliver duplicate!
         sessions_a.handle_inbound_exited(
+            &sys_a,
             sys_b.node_id(),
             Some(live_b_nonce),
+            None,
             b_id,
             a_id,
             ExitReason::Failed(ActorError::new(ErrorCode::RemoteLinkUnreachable)),
@@ -3702,5 +3883,574 @@ mod tests {
         sys_a.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
         sys_c.shutdown().await.unwrap();
+    }
+
+    /// Pass-4 deterministic regressions covering:
+    /// - `W2R4-B2`: Stale closed proxy (`TransportOrLocal` or `RemoteDeath`) MUST NOT
+    ///   wipe a live newer proxy's link edge, leak `proxy_new.links`, or destroy a
+    ///   mismatched-incarnation direct inbound link edge.
+    /// - `W2R4-B3`: Stale dead-incarnation direct `LinkRemove` / `LinkExited` frames
+    ///   MUST NOT tear down a newly-established live `Routed` link edge.
+    /// - `W2R4-B6`: Oversized `ExitReason::Failed` / `ExitReason::Panic` diagnostic
+    ///   strings fall back to stripped diagnostics so `LinkExited` and `ProxyDown`
+    ///   still reach the remote peer under tight `max_frame_size`.
+    /// - `W2R4-P1`: All 6 `LinkSessionState` hash tables shrink sparsely despite
+    ///   `hashbrown` tombstone `capacity()` under-reporting at 7/8 full-bucket peaks.
+    #[tokio::test]
+    async fn w2r4_b2_b3_b6_p1_link_session_regressions() {
+        use std::collections::HashMap;
+
+        use super::{
+            LinkEdgeEntry, LinkEdgeKey, ProxyCloseKind, SmallEdgeSet, insert_edge_locked,
+            remove_edge_locked,
+        };
+        use crate::config::ConnectConfig;
+        use crate::id::{ActorId, InstanceNonce, NodeId};
+
+        // ── 1. `W2R4-B2`: Stale closed proxy MUST NOT destroy live newer proxy edge
+        //    or mismatched-incarnation direct inbound edge!
+        {
+            let sys_a = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let sys_b = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let ep_b = sys_b
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+            let a_exits = Arc::new(Mutex::new(Vec::new()));
+            let a_actor = sys_a
+                .spawn_ready(TrappingActor {
+                    exits: Arc::clone(&a_exits),
+                })
+                .await
+                .unwrap();
+            let b_actor = sys_b
+                .spawn_ready(TrappingActor {
+                    exits: Arc::new(Mutex::new(Vec::new())),
+                })
+                .await
+                .unwrap();
+            sys_b.publish(b_actor.clone(), ep_b).await.unwrap();
+
+            let proxy_new = sys_a
+                .remote_actor::<LinkProto>(ConnectConfig::tcp(ep_b.addr))
+                .await
+                .unwrap();
+            let pcb_new = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_existing(proxy_new.addr())
+                .expect("live pcb_new");
+            let a_hdr = a_actor.local_weak_header();
+            let sessions_a = sys_a.remote_manager().link_sessions();
+            let conn_ab = sys_a
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+
+            // Establish live link with `pcb_new`.
+            sessions_a.establish_outbound(&a_hdr, &pcb_new);
+            conn_ab
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(sessions_a.len(), 1);
+            assert_eq!(pcb_new.link_count(), 1);
+
+            // Fabricate a stale closed `proxy_old` (`TransportOrLocal`) targeting the
+            // exact same `b_actor.addr()` and call `establish_outbound(&a_hdr, &pcb_old)`.
+            let wire_b = crate::codec::WireActorRef {
+                addr: b_actor.addr(),
+                protocol_id: LinkProto::PROTOCOL_ID,
+                export_gen: ExportGeneration::INITIAL,
+                endpoint: ep_b,
+                advertised_host: None,
+            };
+            let pcb_old = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .allocate_closed_with_bound_nonce_for_test::<LinkProto>(
+                    &sys_a,
+                    wire_b.clone(),
+                    InstanceNonce::new(0x1111_2222),
+                );
+            sessions_a.establish_outbound(&a_hdr, &pcb_old);
+
+            // Live `pcb_new` edge, hook, and `pcb_new.links` MUST remain 100% intact!
+            assert_eq!(
+                sessions_a.len(),
+                1,
+                "W2R4-B2: stale closed TransportOrLocal proxy must not delete live pcb_new edge"
+            );
+            assert_eq!(pcb_new.link_count(), 1);
+            assert!(
+                sessions_a
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .hooks
+                    .contains_key(&a_actor.addr().actor_id),
+                "W2R4-B2: stale closed proxy must not detach local actor's live termination hook"
+            );
+
+            // Even a `RemoteDeath`-closed older proxy (`bound_nonce == live_nonce`) MUST NOT
+            // delete live `pcb_new`'s edge!
+            let pcb_old_death = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .allocate_closed_with_bound_nonce_for_test::<LinkProto>(
+                    &sys_a,
+                    wire_b,
+                    conn_ab.peer_nonce(),
+                );
+            pcb_old_death.terminate_remote_down(ExitReason::Kill);
+            sessions_a.establish_outbound(&a_hdr, &pcb_old_death);
+            assert_eq!(
+                sessions_a.len(),
+                1,
+                "W2R4-B2: older proxy must never wipe a live newer proxy's edge"
+            );
+
+            // Clean unlink of `pcb_new` drops `pcb_new.link_count()` to 0 cleanly.
+            sessions_a.remove_outbound(&a_hdr, &pcb_new);
+            assert_eq!(sessions_a.len(), 0);
+            assert_eq!(pcb_new.link_count(), 0);
+
+            // Part B: Direct inbound edge pinned to `live_nonce`; unbound routed proxy
+            // closing with `TransportOrLocal` (`NoRouteToReceivingNode`) MUST preserve
+            // the live direct inbound edge!
+            let ep_a = sys_a
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            sys_a.publish(a_actor.clone(), ep_a).await.unwrap();
+            sessions_a.handle_inbound_establish(
+                &sys_a,
+                sys_b.node_id(),
+                Some(conn_ab.peer_nonce()),
+                None,
+                b_actor.addr().actor_id,
+                a_actor.addr().actor_id,
+                ExportGeneration::INITIAL,
+            );
+            assert_eq!(sessions_a.len(), 1);
+            let mut linked_map = HashMap::new();
+            let fake_gen = {
+                let mut st = sessions_a.inner.state.lock().unwrap();
+                let key = LinkEdgeKey {
+                    peer_node: sys_b.node_id(),
+                    remote_actor: b_actor.addr().actor_id,
+                    local_actor: a_actor.addr().actor_id,
+                };
+                let e = st.edges.get_mut(&key).unwrap();
+                e.proxy = Some(Arc::downgrade(&pcb_old));
+                e.outbound_gen = 99;
+                99u64
+            };
+            linked_map.insert(a_actor.addr(), fake_gen);
+            sessions_a.on_proxy_terminated(
+                b_actor.addr(),
+                None, // unbound routed proxy
+                &linked_map,
+                &ExitReason::Failed(ActorError::new(ErrorCode::NoRouteToReceivingNode)),
+                ProxyCloseKind::TransportOrLocal,
+            );
+            assert_eq!(
+                sessions_a.len(),
+                1,
+                "W2R4-B2: TransportOrLocal teardown of unbound proxy must preserve pinned direct inbound edge"
+            );
+
+            drop(proxy_new);
+            drop(pcb_new);
+            sys_a.shutdown().await.unwrap();
+            sys_b.shutdown().await.unwrap();
+        }
+
+        // ── 2. `W2R4-B3`: Stale dead-incarnation direct `LinkRemove` / `LinkExited`
+        //    MUST NOT tear down a newly-established live `Routed` link edge!
+        {
+            let cfg = ActorSystemConfig {
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            let sys_a = ActorSystem::new(cfg.clone()).unwrap();
+            let sys_b = ActorSystem::new(cfg.clone()).unwrap();
+            let sys_c = ActorSystem::new(cfg).unwrap();
+
+            let ep_a = sys_a
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            let ep_b = sys_b
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            let ep_c = sys_c
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+            let a_actor = sys_a
+                .spawn_ready(TrappingActor {
+                    exits: Arc::new(Mutex::new(Vec::new())),
+                })
+                .await
+                .unwrap();
+            let c_actor = sys_c
+                .spawn_ready(TrappingActor {
+                    exits: Arc::new(Mutex::new(Vec::new())),
+                })
+                .await
+                .unwrap();
+            sys_a.publish(a_actor.clone(), ep_a).await.unwrap();
+            sys_c.publish(c_actor.clone(), ep_c).await.unwrap();
+
+            let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+            let _ = sys_b.connect(ConnectConfig::tcp(ep_c.addr)).await.unwrap();
+            sys_a.add_route(sys_c.node_id(), sys_b.node_id()).unwrap();
+            sys_c.add_route(sys_a.node_id(), sys_b.node_id()).unwrap();
+
+            let sessions_a = sys_a.remote_manager().link_sessions();
+            sessions_a.handle_inbound_establish(
+                &sys_a,
+                sys_c.node_id(),
+                None,
+                Some(sys_b.node_id()),
+                c_actor.addr().actor_id,
+                a_actor.addr().actor_id,
+                ExportGeneration::INITIAL,
+            );
+            assert_eq!(sessions_a.len(), 1);
+
+            let dead_direct_nonce = InstanceNonce::new(0xCAFE_BABE_9999);
+            sessions_a.handle_inbound_remove(
+                &sys_a,
+                sys_c.node_id(),
+                Some(dead_direct_nonce),
+                None,
+                c_actor.addr().actor_id,
+                a_actor.addr().actor_id,
+                true,
+            );
+            sessions_a.handle_inbound_exited(
+                &sys_a,
+                sys_c.node_id(),
+                Some(dead_direct_nonce),
+                None,
+                c_actor.addr().actor_id,
+                a_actor.addr().actor_id,
+                ExitReason::Kill,
+                None,
+            );
+            assert_eq!(
+                sessions_a.len(),
+                1,
+                "W2R4-B3: dead-incarnation direct LinkRemove/LinkExited must not tear down live Routed link"
+            );
+
+            sys_a.shutdown().await.unwrap();
+            sys_b.shutdown().await.unwrap();
+            sys_c.shutdown().await.unwrap();
+        }
+
+        // ── 3. `W2R4-B6`: Oversized `ExitReason` diagnostic string MUST fall back
+        //    to stripped diagnostic so `LinkExited` and `ProxyDown` still deliver!
+        {
+            #[derive(Clone, Debug)]
+            enum TriggerFailProto {
+                Trigger,
+            }
+            impl Protocol for TriggerFailProto {
+                const WIRE_NAME: &'static str = "raf.test.w2r4.trigger_fail";
+                const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+                const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+                const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+                type BlockingMessage = Self;
+                fn into_blocking_message(_: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                    Self::Trigger
+                }
+                fn encode_remote_variant(
+                    &self,
+                    dst: &mut BytesMut,
+                    ctx: &mut EncodeCtx<'_>,
+                ) -> Result<VariantId, ActorError> {
+                    <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+                }
+            }
+            impl crate::protocol::OneWayMessage<TriggerFailProto> for TriggerFailProto {
+                fn into_protocol(self) -> TriggerFailProto {
+                    self
+                }
+            }
+            impl RemoteProtocol for TriggerFailProto {
+                fn encode_variant(
+                    _: &Self,
+                    _: &mut BytesMut,
+                    _: &mut EncodeCtx<'_>,
+                ) -> Result<VariantId, ActorError> {
+                    Ok(VariantId::new(1))
+                }
+                fn decode_variant(
+                    variant_id: VariantId,
+                    _: &mut &[u8],
+                    _: &mut DecodeCtx<'_>,
+                ) -> Result<Self, ActorError> {
+                    if variant_id == VariantId::new(1) {
+                        Ok(Self::Trigger)
+                    } else {
+                        Err(ActorError::new(ErrorCode::ProtocolMismatch))
+                    }
+                }
+            }
+            struct FailOnTriggerActor;
+            impl Actor for FailOnTriggerActor {
+                type Protocol = TriggerFailProto;
+            }
+            impl HandlerDispatch for FailOnTriggerActor {
+                const IS_SYNC: bool = true;
+                fn dispatch_sync(
+                    &mut self,
+                    ctx: &mut Context<Self>,
+                    _payload: Payload<TriggerFailProto>,
+                    _reply_route: Option<RawReplyRoute>,
+                ) {
+                    let huge = "E".repeat(1024);
+                    ctx.quit(ExitReason::Failed(ActorError::with_message(
+                        ErrorCode::InvalidArgument,
+                        huge,
+                    )));
+                }
+                async fn dispatch_async(
+                    &mut self,
+                    _ctx: &mut Context<Self>,
+                    _payload: Payload<TriggerFailProto>,
+                    _reply_route: Option<RawReplyRoute>,
+                ) {
+                }
+            }
+
+            let cfg = ActorSystemConfig {
+                max_frame_size: 512,
+                ..Default::default()
+            };
+            let sys_a = ActorSystem::new(cfg.clone()).unwrap();
+            let sys_b = ActorSystem::new(cfg).unwrap();
+            let ep_b = sys_b
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+            let a_exits = Arc::new(Mutex::new(Vec::new()));
+            let a_actor = sys_a
+                .spawn_ready(TrappingActor {
+                    exits: Arc::clone(&a_exits),
+                })
+                .await
+                .unwrap();
+            let b_actor = sys_b.spawn_ready(FailOnTriggerActor).await.unwrap();
+            sys_b.publish(b_actor.clone(), ep_b).await.unwrap();
+
+            let proxy_b = sys_a
+                .remote_actor::<TriggerFailProto>(ConnectConfig::tcp(ep_b.addr))
+                .await
+                .unwrap();
+            let pcb_b = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_existing(proxy_b.addr())
+                .unwrap();
+            let a_hdr = a_actor.local_weak_header();
+            sys_a
+                .remote_manager()
+                .link_sessions()
+                .establish_outbound(&a_hdr, &pcb_b);
+            let conn_ab = sys_a
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+            conn_ab
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+
+            // Trigger FailOnTriggerActor to quit with a 1024-byte diagnostic string (> 512 B max_frame_size)!
+            sys_a
+                .async_client()
+                .mail(TriggerFailProto::Trigger)
+                .send(&proxy_b)
+                .unwrap();
+
+            // Both `ProxyDown` (proxy termination) and `LinkExited` (linked actor exit)
+            // MUST arrive with stripped `Failed(InvalidArgument)` instead of hanging!
+            let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while (a_exits.lock().unwrap().is_empty()
+                || sys_a
+                    .remote_manager()
+                    .proxy_registry()
+                    .is_proxy_alive(proxy_b.addr()))
+                && tokio::time::Instant::now() < dl
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !sys_a
+                    .remote_manager()
+                    .proxy_registry()
+                    .is_proxy_alive(proxy_b.addr()),
+                "W2R4-B6: ProxyDown with oversized diagnostic must fall back to stripped ExitReason"
+            );
+            let exits = a_exits.lock().unwrap().clone();
+            assert_eq!(exits.len(), 1);
+            assert_eq!(
+                exits[0].reason,
+                ExitReason::Failed(ActorError::new(ErrorCode::InvalidArgument)),
+                "W2R4-B6: LinkExited with oversized diagnostic must preserve ErrorCode via stripped fallback"
+            );
+
+            drop(proxy_b);
+            drop(pcb_b);
+            sys_a.shutdown().await.unwrap();
+            sys_b.shutdown().await.unwrap();
+        }
+
+        // ── 4. `W2R4-P1`: Tombstone-safe sparse shrink across ALL 6 `LinkSessionState`
+        //    hash tables (`edges`, `peer_edges`, inner `peer_edges[p]`, `local_edges`,
+        //    `SmallEdgeSet::Many`, `hooks`) at 7/8 full-bucket boundary (`1_792` -> `10`)!
+        {
+            let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let a0 = sys
+                .spawn_ready(TrappingActor {
+                    exits: Arc::new(Mutex::new(Vec::new())),
+                })
+                .await
+                .unwrap();
+            let a0_hdr = a0.local_weak_header();
+            let sessions = sys.remote_manager().link_sessions();
+
+            {
+                let mut st = sessions.inner.state.lock().unwrap();
+                // (a) 1,792 distinct peers + 1,792 distinct local actors (fills `edges`,
+                //     `peer_edges`, `local_edges`, `hooks` to 7/8 of 2,048 buckets).
+                for i in 0..1_792u64 {
+                    let key = LinkEdgeKey {
+                        peer_node: NodeId::new(100_000 + i),
+                        remote_actor: ActorId::new(1_000 + i),
+                        local_actor: ActorId::new(20_000 + i),
+                    };
+                    insert_edge_locked(
+                        &mut st,
+                        key,
+                        LinkEdgeEntry {
+                            local_header: a0_hdr.clone(),
+                            inbound_export_gen: Some(ExportGeneration::INITIAL),
+                            inbound_nonce: None,
+                            proxy: None,
+                            outbound_export_gen: None,
+                            outbound_gen: 0,
+                        },
+                    );
+                }
+                for i in 10..1_792u64 {
+                    let key = LinkEdgeKey {
+                        peer_node: NodeId::new(100_000 + i),
+                        remote_actor: ActorId::new(1_000 + i),
+                        local_actor: ActorId::new(20_000 + i),
+                    };
+                    let _ = remove_edge_locked(&mut st, &key);
+                    st.maybe_shrink_maps();
+                }
+                assert_eq!(st.edges.len(), 10);
+                assert!(
+                    st.peak_edges <= 1_024
+                        && st.edges.capacity() <= 1_024
+                        && st.edges.capacity() > 10,
+                    "W2R4-P1: edges sparse shrink must fire despite tombstones (peak={}, cap={})",
+                    st.peak_edges,
+                    st.edges.capacity()
+                );
+                assert!(
+                    st.peak_peer_edges <= 1_024
+                        && st.peer_edges.capacity() <= 1_024
+                        && st.peer_edges.capacity() > 10,
+                    "W2R4-P1: peer_edges sparse shrink must fire despite tombstones (peak={}, cap={})",
+                    st.peak_peer_edges,
+                    st.peer_edges.capacity()
+                );
+                assert!(
+                    st.peak_local_edges <= 1_024
+                        && st.local_edges.capacity() <= 1_024
+                        && st.local_edges.capacity() > 10,
+                    "W2R4-P1: local_edges sparse shrink must fire despite tombstones (peak={}, cap={})",
+                    st.peak_local_edges,
+                    st.local_edges.capacity()
+                );
+                assert!(
+                    st.peak_hooks <= 1_024
+                        && st.hooks.capacity() <= 1_024
+                        && st.hooks.capacity() > 10,
+                    "W2R4-P1: hooks sparse shrink must fire despite tombstones (peak={}, cap={})",
+                    st.peak_hooks,
+                    st.hooks.capacity()
+                );
+
+                // (b) Single peer + single local actor with 1,792 remote actors
+                //     (fills `peer_edges[hot_peer]` AND `SmallEdgeSet::Many` to 7/8 of 2,048).
+                let hot_peer = NodeId::new(999_999);
+                let hot_local = ActorId::new(888_888);
+                for i in 0..1_792u64 {
+                    let key = LinkEdgeKey {
+                        peer_node: hot_peer,
+                        remote_actor: ActorId::new(50_000 + i),
+                        local_actor: hot_local,
+                    };
+                    insert_edge_locked(
+                        &mut st,
+                        key,
+                        LinkEdgeEntry {
+                            local_header: a0_hdr.clone(),
+                            inbound_export_gen: Some(ExportGeneration::INITIAL),
+                            inbound_nonce: None,
+                            proxy: None,
+                            outbound_export_gen: None,
+                            outbound_gen: 0,
+                        },
+                    );
+                }
+                for i in 10..1_792u64 {
+                    let key = LinkEdgeKey {
+                        peer_node: hot_peer,
+                        remote_actor: ActorId::new(50_000 + i),
+                        local_actor: hot_local,
+                    };
+                    let _ = remove_edge_locked(&mut st, &key);
+                }
+                let (pset, ppeak) = st.peer_edges.get(&hot_peer).unwrap();
+                assert_eq!(pset.len(), 10);
+                assert!(
+                    *ppeak <= 1_024 && pset.capacity() <= 1_024 && pset.capacity() > 10,
+                    "W2R4-P1: inner peer_edges[p] sparse shrink must fire despite tombstones (peak={}, cap={})",
+                    ppeak,
+                    pset.capacity()
+                );
+                match st.local_edges.get(&hot_local).unwrap() {
+                    SmallEdgeSet::Many(inner) => {
+                        assert_eq!(inner.0.len(), 10);
+                        assert!(
+                            inner.1 <= 1_024
+                                && inner.0.capacity() <= 1_024
+                                && inner.0.capacity() > 10,
+                            "W2R4-P1: SmallEdgeSet::Many sparse shrink must fire despite tombstones (peak={}, cap={})",
+                            inner.1,
+                            inner.0.capacity()
+                        );
+                    }
+                    _ => panic!("expected SmallEdgeSet::Many with 10 entries"),
+                }
+            }
+            sessions.clear_all();
+            sys.shutdown().await.unwrap();
+        }
     }
 }

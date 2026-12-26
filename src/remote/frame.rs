@@ -2092,18 +2092,22 @@ pub struct FrameDecoder {
     state: DecoderState,
     /// Tracks whether `buf`'s underlying backing allocation ever grew beyond
     /// `INITIAL_DECODER_CAP` since the last reset to a fresh `2 KiB` slab.
-    /// Packed into `DecoderState` alignment padding (zero struct size growth)
-    /// so `can_shrink_on_idle` and `shrink_if_idle()` reliably detach oversized
-    /// `KIND_ARC` slabs even when `split_to` exhausted tail capacity to
-    /// `<= INITIAL_DECODER_CAP` or `buf` is non-unique (`W1R4-B1`).
+    /// Packed alongside `active_read_cap: u32` so `FrameDecoder` remains
+    /// exactly 64 bytes (one cache line) on 64-bit targets while `can_shrink_on_idle`
+    /// and `shrink_if_idle()` reliably detach oversized `KIND_ARC` slabs even
+    /// when `split_to` exhausted tail capacity to `<= INITIAL_DECODER_CAP` or
+    /// `buf` is non-unique (`W1R4-B1`).
     backing_oversized: bool,
-    max_frame_size: usize,
-    shrink_threshold: usize,
     /// Adaptive read chunk size while `WaitingHeader` (`INITIAL_DECODER_CAP`..=`PROGRESSIVE_READ_CHUNK`):
     /// preserves 2 KiB idle RSS while doubling up to 64 KiB on back-to-back full
     /// reads to eliminate 32x syscall amplification on pipelined links (`G17-PERF-03`).
-    active_read_cap: usize,
+    active_read_cap: u32,
+    max_frame_size: usize,
+    shrink_threshold: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FrameDecoder>() == 64);
 
 impl FrameDecoder {
     /// Creates a new `FrameDecoder` with `max_frame_size` (clamped to
@@ -2121,9 +2125,9 @@ impl FrameDecoder {
             buf: BytesMut::with_capacity(INITIAL_DECODER_CAP),
             state: DecoderState::WaitingHeader,
             backing_oversized: false,
+            active_read_cap: INITIAL_DECODER_CAP as u32,
             max_frame_size: max_frame_size.clamp(FRAME_HEADER_LEN, HARD_MAX_FRAME_SIZE),
             shrink_threshold: shrink_threshold.max(INITIAL_DECODER_CAP),
-            active_read_cap: INITIAL_DECODER_CAP,
         }
     }
 
@@ -2238,9 +2242,10 @@ impl FrameDecoder {
             // full untrusted `payload_len` upfront, while scaling `active_read_cap`
             // from `INITIAL_DECODER_CAP` up to `PROGRESSIVE_READ_CHUNK` on
             // back-to-back full reads so pipelined streams drain in O(1) reads, `G17-PERF-03`).
+            let active_cap = self.active_read_cap as usize;
             let (desired_cap, min_needed, oversized_total) = match self.state {
                 DecoderState::WaitingHeader => (
-                    self.active_read_cap,
+                    active_cap,
                     FRAME_HEADER_LEN.saturating_sub(self.buf.len()).max(1),
                     None,
                 ),
@@ -2256,7 +2261,7 @@ impl FrameDecoder {
                         let cap = remaining.min(PROGRESSIVE_READ_CHUNK);
                         (cap, cap, Some(total_len))
                     } else {
-                        let cap = remaining.clamp(self.active_read_cap, PROGRESSIVE_READ_CHUNK);
+                        let cap = remaining.clamp(active_cap, PROGRESSIVE_READ_CHUNK);
                         (cap, remaining.min(PROGRESSIVE_READ_CHUNK), None)
                     }
                 }
@@ -2272,7 +2277,7 @@ impl FrameDecoder {
                 && matches!(self.state, DecoderState::WaitingHeader)
                 && (self.backing_oversized
                     || self.buf.capacity() > INITIAL_DECODER_CAP
-                    || self.active_read_cap > INITIAL_DECODER_CAP);
+                    || active_cap > INITIAL_DECODER_CAP);
 
             let (n, used_read_cap) = if can_shrink_on_idle {
                 // Only reserve up to `desired_cap` when existing remaining slab
@@ -2352,9 +2357,9 @@ impl FrameDecoder {
                 self.active_read_cap = self
                     .active_read_cap
                     .saturating_mul(2)
-                    .min(PROGRESSIVE_READ_CHUNK);
-            } else if n < used_read_cap / 2 && self.active_read_cap > INITIAL_DECODER_CAP {
-                self.active_read_cap = (self.active_read_cap / 2).max(INITIAL_DECODER_CAP);
+                    .min(PROGRESSIVE_READ_CHUNK as u32);
+            } else if n < used_read_cap / 2 && self.active_read_cap > INITIAL_DECODER_CAP as u32 {
+                self.active_read_cap = (self.active_read_cap / 2).max(INITIAL_DECODER_CAP as u32);
             }
             // Refresh progress once a valid frame header has been parsed and
             // bytes continue to stream in for its body.
@@ -2391,7 +2396,7 @@ impl FrameDecoder {
                     self.buf = BytesMut::with_capacity(INITIAL_DECODER_CAP);
                 }
             }
-            self.active_read_cap = INITIAL_DECODER_CAP;
+            self.active_read_cap = INITIAL_DECODER_CAP as u32;
         }
     }
 
@@ -2409,7 +2414,7 @@ impl FrameDecoder {
             fresh.extend_from_slice(&self.buf);
             self.buf = fresh;
             self.backing_oversized = self.buf.capacity() > INITIAL_DECODER_CAP;
-            self.active_read_cap = INITIAL_DECODER_CAP;
+            self.active_read_cap = INITIAL_DECODER_CAP as u32;
         }
     }
 }
@@ -2917,7 +2922,7 @@ mod tests {
             max_requested: 0,
         };
         let mut dec = FrameDecoder::new(128 * 1024);
-        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP);
+        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP as u32);
 
         let raw = dec.read_next_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(raw.body.len(), 64 * 1024);
@@ -2950,7 +2955,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP);
+        assert_eq!(dec.active_read_cap, INITIAL_DECODER_CAP as u32);
     }
 
     #[tokio::test]
@@ -3021,7 +3026,7 @@ mod tests {
         for _ in 0..2016 {
             assert!(dec.read_next_frame(&mut warm).await.unwrap().is_some());
         }
-        assert_eq!(dec.active_read_cap, PROGRESSIVE_READ_CHUNK);
+        assert_eq!(dec.active_read_cap, PROGRESSIVE_READ_CHUNK as u32);
 
         let mut reader = PatternReader {
             data: stream,
@@ -3076,7 +3081,7 @@ mod tests {
         //    waking up with a full 2 KiB chunk must immediately ramp `active_read_cap`
         //    to 4 KiB (not compare against stale pre-shrink 64 KiB!).
         let mut dec_wake = FrameDecoder::new(16 * 1024 * 1024);
-        dec_wake.active_read_cap = PROGRESSIVE_READ_CHUNK;
+        dec_wake.active_read_cap = PROGRESSIVE_READ_CHUNK as u32;
         dec_wake.buf = BytesMut::with_capacity(PROGRESSIVE_READ_CHUNK);
         let mut wake_reader = PatternReader {
             data: small.repeat(64), // 4 KiB ready after one Pending
@@ -3093,7 +3098,7 @@ mod tests {
         assert_eq!(first.body.len(), 56);
         assert_eq!(
             dec_wake.active_read_cap,
-            INITIAL_DECODER_CAP * 2,
+            (INITIAL_DECODER_CAP * 2) as u32,
             "REM-P1: full 2 KiB wakeup read after idle shrink must ramp active_read_cap to 4 KiB"
         );
     }
@@ -3368,7 +3373,7 @@ mod tests {
                 other => panic!("expected complete 133_668 B frame, got {other:?}"),
             }
         }
-        assert_eq!(dec_tls.active_read_cap, INITIAL_DECODER_CAP);
+        assert_eq!(dec_tls.active_read_cap, INITIAL_DECODER_CAP as u32);
         assert!(dec_tls.buffer_capacity() <= INITIAL_DECODER_CAP);
         // Poll next frame once -> hits `Poll::Pending` -> `can_shrink_on_idle` must shrink!
         {

@@ -1405,10 +1405,13 @@ impl SpawnServ {
                 Err(err) => Err(err),
             }
         } else {
-            // Preserve routed origin (`peer_nonce == None`) so `CancelSpawn`
-            // targets the exact matching `SpawnKey` even if a direct link comes
-            // up mid-spawn (`G17-BUG-09`).
-            mgr.send_routed_control_frame_only(sys, peer_node_id, &req_frame)
+            // `W2R3-B13`: Use `send_control_frame_or_routed` so if a direct
+            // connection came up after `resolve_direct_or_indirect_hop`, the
+            // request travels directly instead of being wrapped in
+            // `ReservedRouted` and dropped by the peer's `W2-B1` RPF guard
+            // (`R08` embeds `requester_nonce` in `req_payload`, keeping
+            // `SpawnKey` identical across direct and routed delivery).
+            mgr.send_control_frame_or_routed(sys, peer_node_id, None, &req_frame)
         };
         if let Err(err) = send_res {
             let code = if err == crate::error::SendError::NoRouteToReceivingNode {

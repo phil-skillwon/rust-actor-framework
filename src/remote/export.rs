@@ -395,6 +395,9 @@ impl WatcherIndex {
                     .get(&peer)
                     .is_some_and(|stored_nonce| match (peer_nonce, *stored_nonce) {
                         (Some(req_n), Some(cur_n)) => req_n == cur_n,
+                        // `W2R3-B2`: A delayed unbound/routed `ProxyUnwatch(None)`
+                        // must never strip a concrete-nonce direct watcher.
+                        (None, Some(_)) => false,
                         _ => true,
                     });
             if allowed
@@ -419,6 +422,7 @@ impl WatcherIndex {
     /// peer incarnation or route already died concurrently (`W2R2-B15`),
     /// removing `peer` strictly when both `export_gen` and `expected_nonce`
     /// still match.
+    #[cfg(test)]
     fn remove_if_nonce(
         &mut self,
         actor_id: ActorId,
@@ -1770,6 +1774,7 @@ impl ExportTable {
 
     /// Post-insert disconnect rollback for `ProxyWatch` (`W2R2-B15`), removing
     /// `peer` strictly when `(export_gen, expected_nonce)` still match.
+    #[cfg(test)]
     pub(crate) fn remove_proxy_watcher_if_nonce(
         &self,
         actor_id: ActorId,

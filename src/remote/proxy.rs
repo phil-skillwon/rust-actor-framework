@@ -185,11 +185,72 @@ struct ProxyState {
     conn: ProxyConnState,
     watch_sent: bool,
     unwatch_sent: bool,
+    /// `true` iff `conn` transitioned to `Closed` due to `terminate_unpublished()`
+    /// (export revocation rather than real actor death, `W2R3-B7`).
+    closed_is_unpublish: bool,
     monitors: HashMap<MonitorId, ProxyMonitorEntry>,
     /// Active local actors linked to this remote proxy mapped to their latest
     /// `LinkSessionTable` outbound generation (`BUG-02` ABA-safe ownership).
     links: HashMap<ActorAddr, u64>,
+    /// High-water peaks for tombstone-safe hysteresis shrinking (`W2R3-B10`).
+    peak_monitors: usize,
+    peak_links: usize,
     on_terminate: Vec<(AttachmentId, ProxyTerminateFn)>,
+}
+
+/// RAII wrapper for a deferred `ProxyWatch` / `ProxyUnwatch` whose counter
+/// (`pending_deferred_watches` / `pending_deferred_unwatches`) was incremented
+/// while holding `ProxyRegistry::proxies` or `pcb.state` (`W2R3-B9`).
+///
+/// Guarantees zero counter leaks even if a caller panics or unwinds before
+/// reaching [`ProxyControlBlock::dispatch_deferred_control`].
+struct DeferredControl<'a> {
+    counter: &'a AtomicUsize,
+    expected_nonce: Option<InstanceNonce>,
+    frame: WireFrame,
+}
+
+impl<'a> DeferredControl<'a> {
+    #[inline]
+    fn watch(
+        registry: &'a ProxyRegistry,
+        expected_nonce: Option<InstanceNonce>,
+        target: ActorId,
+        export_gen: ExportGeneration,
+    ) -> Self {
+        registry
+            .pending_deferred_watches
+            .fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter: &registry.pending_deferred_watches,
+            expected_nonce,
+            frame: WireFrame::ProxyWatch { target, export_gen },
+        }
+    }
+
+    #[inline]
+    fn unwatch(
+        registry: &'a ProxyRegistry,
+        expected_nonce: Option<InstanceNonce>,
+        target: ActorId,
+        export_gen: ExportGeneration,
+    ) -> Self {
+        registry
+            .pending_deferred_unwatches
+            .fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter: &registry.pending_deferred_unwatches,
+            expected_nonce,
+            frame: WireFrame::ProxyUnwatch { target, export_gen },
+        }
+    }
+}
+
+impl Drop for DeferredControl<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Tiny immutable identity + weak-token anchor allocated once per remote proxy
@@ -289,12 +350,18 @@ impl ProxyControlBlock {
 
     #[inline]
     pub(crate) fn closed_reason(&self) -> Option<ExitReason> {
+        self.closed_reason_and_unpublish().map(|(r, _)| r)
+    }
+
+    /// Returns `Some((reason, is_unpublish_only))` if this proxy is closed (`W2R3-B7`).
+    #[inline]
+    pub(crate) fn closed_reason_and_unpublish(&self) -> Option<(ExitReason, bool)> {
         if !self.closed_fast.load(Ordering::Acquire) {
             return None;
         }
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let ProxyConnState::Closed(ref r) = st.conn {
-            Some(r.clone())
+            Some((r.clone(), st.closed_is_unpublish))
         } else {
             None
         }
@@ -310,49 +377,51 @@ impl ProxyControlBlock {
     /// pre-connect frames) back to referenced/monitored/linked.
     ///
     /// If the cached `conn` is retired and requires fallback routing through
-    /// `RemoteManager::peers`, returns `Some(frame)` so the caller dispatches
-    /// it STRICTLY OUTSIDE `ProxyRegistry::proxies` and `pcb.state` (`V02-H08`),
-    /// eliminating AB-BA lock inversion with `RemoteManager::peers`.
+    /// `RemoteManager::peers`, returns `Some(DeferredControl)` so the caller
+    /// dispatches it STRICTLY OUTSIDE `ProxyRegistry::proxies` and `pcb.state`
+    /// (`V02-H08`, `W2R3-B9`), eliminating AB-BA lock inversion and panic leaks.
     #[inline]
     #[must_use]
-    fn ensure_watch_sent_locked(
+    fn ensure_watch_sent_locked<'a>(
         &self,
+        registry: &'a ProxyRegistry,
         st: &mut ProxyState,
-    ) -> Option<(Option<InstanceNonce>, WireFrame)> {
+    ) -> Option<DeferredControl<'a>> {
         if !st.watch_sent && !st.unwatch_sent {
-            let registry = self.system.remote_manager().proxy_registry();
             let has_pending_unwatch =
                 registry.pending_deferred_unwatches.load(Ordering::SeqCst) > 0;
             match st.conn {
                 ProxyConnState::Ready(ref conn) if !conn.is_closed() => {
                     st.watch_sent = true;
+                    if has_pending_unwatch {
+                        return Some(DeferredControl::watch(
+                            registry,
+                            Some(conn.peer_nonce()),
+                            self.addr.actor_id,
+                            self.export_gen,
+                        ));
+                    }
                     let frame = WireFrame::ProxyWatch {
                         target: self.addr.actor_id,
                         export_gen: self.export_gen,
                     };
-                    if has_pending_unwatch {
-                        registry
-                            .pending_deferred_watches
-                            .fetch_add(1, Ordering::SeqCst);
-                        return Some((Some(conn.peer_nonce()), frame));
-                    }
                     if conn.send_control_frame(&frame).is_err() && conn.is_writes_retired() {
-                        registry
-                            .pending_deferred_watches
-                            .fetch_add(1, Ordering::SeqCst);
-                        return Some((Some(conn.peer_nonce()), frame));
+                        return Some(DeferredControl::watch(
+                            registry,
+                            Some(conn.peer_nonce()),
+                            self.addr.actor_id,
+                            self.export_gen,
+                        ));
                     }
                 }
                 ProxyConnState::Routed => {
                     st.watch_sent = true;
-                    registry
-                        .pending_deferred_watches
-                        .fetch_add(1, Ordering::SeqCst);
-                    let frame = WireFrame::ProxyWatch {
-                        target: self.addr.actor_id,
-                        export_gen: self.export_gen,
-                    };
-                    return Some((None, frame));
+                    return Some(DeferredControl::watch(
+                        registry,
+                        None,
+                        self.addr.actor_id,
+                        self.export_gen,
+                    ));
                 }
                 _ => {}
             }
@@ -361,41 +430,20 @@ impl ProxyControlBlock {
     }
 
     /// Dispatches a deferred `ProxyWatch` / `ProxyUnwatch` strictly serialized
-    /// under `deferred_watch_order` (`GLM-BUG-19`, `W2R2-B7`).
+    /// under `deferred_watch_order` (`GLM-BUG-19`, `W2R2-B7`, `W2R3-B5`, `W2R3-B9`).
+    ///
+    /// `ctrl` is dropped AFTER `_order` releases (parameters drop after locals),
+    /// keeping the pending counter non-zero for the entire critical section.
     ///
     /// Returns `true` if the frame was enqueued on the wire OR legitimately
-    /// suppressed (stale watch on an already unwatched/closed proxy, or stale
-    /// unwatch superseded by a live replacement proxy), and `false` if sending
-    /// a live `ProxyWatch` failed (caller must not leave a `Routed` proxy
-    /// resident with `watch_sent == true` and no remote watcher).
+    /// suppressed, and `false` if sending a live `ProxyWatch` failed.
     #[inline]
-    fn dispatch_deferred_control(&self, frame: Option<(Option<InstanceNonce>, WireFrame)>) -> bool {
-        let Some((expected_nonce, frame)) = frame else {
+    fn dispatch_deferred_control(&self, ctrl: Option<DeferredControl<'_>>) -> bool {
+        let Some(ctrl) = ctrl else {
             return true;
         };
         let registry = self.system.remote_manager().proxy_registry();
-        let is_unwatch = matches!(frame, WireFrame::ProxyUnwatch { .. });
-        let is_watch = matches!(frame, WireFrame::ProxyWatch { .. });
-        struct PendingOpDecGuard<'a> {
-            counter: &'a AtomicUsize,
-            armed: bool,
-        }
-        impl Drop for PendingOpDecGuard<'_> {
-            #[inline]
-            fn drop(&mut self) {
-                if self.armed {
-                    self.counter.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-        }
-        let _dec_unwatch_guard = PendingOpDecGuard {
-            counter: &registry.pending_deferred_unwatches,
-            armed: is_unwatch,
-        };
-        let _dec_watch_guard = PendingOpDecGuard {
-            counter: &registry.pending_deferred_watches,
-            armed: is_watch,
-        };
+        let is_watch = matches!(ctrl.frame, WireFrame::ProxyWatch { .. });
         let _order = registry
             .deferred_watch_order
             .lock()
@@ -408,26 +456,18 @@ impl ProxyControlBlock {
             if st.unwatch_sent || matches!(st.conn, ProxyConnState::Closed(_)) {
                 return true;
             }
-        } else if let WireFrame::ProxyUnwatch { target, export_gen } = &frame {
-            // `GLM-BUG-19`: Suppress a deferred `ProxyUnwatch` if a newer active
-            // proxy for the same `(addr, export_gen)` was already registered in
-            // `ProxyRegistry` after `maybe_unwatch_and_gc` released `proxies`.
+        } else if let WireFrame::ProxyUnwatch { target, export_gen } = &ctrl.frame {
+            // `GLM-BUG-19` & `W2R3-B5`: Suppress a deferred `ProxyUnwatch` if a
+            // newer non-closed proxy for the same `(addr, export_gen)` already
+            // emitted `ProxyWatch` (`st.watch_sent == true`, including a
+            // mid-flush-retired `Connecting` proxy which will emit its own
+            // `ProxyUnwatch` if later GC'd).
             let map = registry.proxies.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(cur) = map.get(&self.addr) {
                 let st = cur.state.lock().unwrap_or_else(|p| p.into_inner());
-                // Only suppress deferred `ProxyUnwatch` if the replacement proxy
-                // already sent `ProxyWatch` (`watch_sent == true`) and is neither
-                // `Closed` nor still `Connecting` (a `Connecting` proxy whose dial
-                // later fails never sends `ProxyUnwatch`, which would leak the
-                // remote watcher entry).
-                let alive = !matches!(
-                    st.conn,
-                    ProxyConnState::Closed(_) | ProxyConnState::Connecting { .. }
-                ) && st.watch_sent
+                let alive = !matches!(st.conn, ProxyConnState::Closed(_))
+                    && st.watch_sent
                     && !st.unwatch_sent;
-                // Zero refs is transient until GC seals the entry under
-                // this same lock. A find or monitor may still retain it.
-                // If GC wins, it will send its own matching unwatch.
                 if alive && cur.addr.actor_id == *target && cur.export_gen == *export_gen {
                     return true;
                 }
@@ -435,7 +475,12 @@ impl ProxyControlBlock {
         }
         self.system
             .remote_manager()
-            .send_control_frame_or_routed(&self.system, self.addr.node_id, expected_nonce, &frame)
+            .send_control_frame_or_routed(
+                &self.system,
+                self.addr.node_id,
+                ctrl.expected_nonce,
+                &ctrl.frame,
+            )
             .is_ok()
     }
 
@@ -463,13 +508,17 @@ impl ProxyControlBlock {
     /// Records a local actor linked to this remote proxy at `outbound_gen` so
     /// `ProxyUnwatch` never fires while any link remains active. Uses monotonic
     /// generation update so a stale concurrent `establish_outbound` can never
-    /// downgrade a newer generation (`BUG-02`). Returns `Some(reason)` if the
-    /// proxy is already closed.
-    pub(crate) fn add_link(&self, local_addr: ActorAddr, outbound_gen: u64) -> Option<ExitReason> {
+    /// downgrade a newer generation (`BUG-02`). Returns `Some((reason, is_unpublish_only))`
+    /// if the proxy is already closed (`W2R3-B7`).
+    pub(crate) fn add_link(
+        &self,
+        local_addr: ActorAddr,
+        outbound_gen: u64,
+    ) -> Option<(ExitReason, bool)> {
         let (closed, deferred) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let ProxyConnState::Closed(ref r) = st.conn {
-                (Some(r.clone()), None)
+                (Some((r.clone(), st.closed_is_unpublish)), None)
             } else {
                 st.links
                     .entry(local_addr)
@@ -479,7 +528,17 @@ impl ProxyControlBlock {
                         }
                     })
                     .or_insert(outbound_gen);
-                (None, self.ensure_watch_sent_locked(&mut st))
+                let len = st.links.len();
+                if len > st.peak_links {
+                    st.peak_links = len;
+                }
+                (
+                    None,
+                    self.ensure_watch_sent_locked(
+                        self.system.remote_manager().proxy_registry(),
+                        &mut st,
+                    ),
+                )
             }
         };
         self.dispatch_deferred_control(deferred);
@@ -488,19 +547,21 @@ impl ProxyControlBlock {
 
     /// Removes `local_addr`'s link entry ONLY if its recorded generation matches
     /// `outbound_gen`, then runs `ProxyUnwatch` GC if `strong_refs + monitors +
-    /// links` reached `0` (`BUG-02`).
+    /// links` reached `0` (`BUG-02`, `W2R3-B10`).
     pub(crate) fn remove_link_if_gen(&self, local_addr: ActorAddr, outbound_gen: u64) {
         let removed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.links.get(&local_addr).copied() == Some(outbound_gen) {
                 st.links.remove(&local_addr);
-                if st.links.is_empty() && st.links.capacity() > 64 {
-                    st.links.shrink_to_fit();
-                } else if st.links.capacity() > 256
-                    && st.links.len().saturating_mul(4) < st.links.capacity()
-                {
+                if st.links.is_empty() {
+                    if st.peak_links > 64 {
+                        st.links.shrink_to_fit();
+                        st.peak_links = 0;
+                    }
+                } else if st.peak_links > 256 && st.links.len().saturating_mul(4) < st.peak_links {
                     let target = st.links.len().saturating_mul(2);
                     st.links.shrink_to(target);
+                    st.peak_links = target;
                 }
                 true
             } else {
@@ -550,6 +611,7 @@ impl ProxyControlBlock {
                         if let Some(ref cur) = *next_guard
                             && cur.attempt_id() != old_attempt
                             && cur.peer_nonce() == expected_nonce
+                            && !cur.is_writes_retired()
                         {
                             return cur
                                 .try_send_business_frame_or_return(returned, priority)
@@ -1572,6 +1634,7 @@ impl ProxyControlBlock {
                         if let Some(ref cur) = *next_guard
                             && cur.attempt_id() != old_attempt
                             && cur.peer_nonce() == expected_nonce
+                            && !cur.is_writes_retired()
                         {
                             return cur
                                 .try_send_business_frame_or_return(returned, priority)
@@ -1626,35 +1689,21 @@ impl ProxyControlBlock {
             if !self.system.config().allow_indirect_routing {
                 return Err(RemoteEncodeError::Send(SendError::NoRouteToReceivingNode));
             }
-            // Prefer a live direct connection if one came up before promotion.
-            if let Some(direct_conn) = self
+            // `W2R3-P1`: Resolve direct vs indirect hop under a SINGLE `peers.read()`
+            // lock instead of 2-3 separate lock acquisitions per routed subscriber.
+            let relay_conn = match self
                 .system
                 .remote_manager()
-                .get_connection(self.addr.node_id)
-                && !direct_conn.is_closed()
+                .resolve_direct_or_indirect_hop(&self.system, self.addr.node_id)
             {
-                let frame = build_direct_frame()?;
-                return send_on_conn(&direct_conn, frame);
-            }
-
-            // Strictly resolve an indirect next-hop (`next_hop != target_node`)
-            // so a concurrent direct-connect race can never wrap a frame in
-            // `ReservedRouted` over a direct link (`MC-B1`).
-            let Some(relay_conn) = self
-                .system
-                .remote_manager()
-                .get_indirect_next_hop_connection(&self.system, self.addr.node_id)
-            else {
-                if let Some(direct_conn) = self
-                    .system
-                    .remote_manager()
-                    .get_connection(self.addr.node_id)
-                    && !direct_conn.is_closed()
-                {
+                Some(crate::remote::manager::HopTarget::Direct(direct_conn)) => {
                     let frame = build_direct_frame()?;
                     return send_on_conn(&direct_conn, frame);
                 }
-                return Err(RemoteEncodeError::Send(SendError::NoRouteToReceivingNode));
+                Some(crate::remote::manager::HopTarget::Indirect(c)) => c,
+                None => {
+                    return Err(RemoteEncodeError::Send(SendError::NoRouteToReceivingNode));
+                }
             };
 
             let max_hops = self.system.config().max_route_hops;
@@ -1913,12 +1962,21 @@ impl ProxyControlBlock {
                         priority,
                     },
                 );
-                let deferred = self.ensure_watch_sent_locked(&mut st);
+                let len = st.monitors.len();
+                if len > st.peak_monitors {
+                    st.peak_monitors = len;
+                }
+                let deferred = self.ensure_watch_sent_locked(
+                    self.system.remote_manager().proxy_registry(),
+                    &mut st,
+                );
                 (None, deferred, replaced)
             }
         };
-        drop(replaced);
+        // `W2R3-B9`: Dispatch deferred `ProxyWatch` BEFORE dropping `replaced`
+        // so a panicking callback `Drop` never loses the watch.
         self.dispatch_deferred_control(deferred);
+        drop(replaced);
 
         if let Some(reason) = already_closed {
             if watcher.unregister_remote_monitor(monitor_id) {
@@ -1956,13 +2014,21 @@ impl ProxyControlBlock {
                 let replaced = st
                     .monitors
                     .insert(monitor_id, ProxyMonitorEntry::Callback { priority, cb });
-                let deferred = self.ensure_watch_sent_locked(&mut st);
+                let len = st.monitors.len();
+                if len > st.peak_monitors {
+                    st.peak_monitors = len;
+                }
+                let deferred = self.ensure_watch_sent_locked(
+                    self.system.remote_manager().proxy_registry(),
+                    &mut st,
+                );
                 (None, deferred, replaced)
             }
         };
-        // Drop any replaced callback strictly outside `self.state` (`V02-L20`).
-        drop(replaced);
+        // `W2R3-B9`: Dispatch deferred `ProxyWatch` BEFORE dropping `replaced`
+        // strictly outside `self.state` (`V02-L20`).
         self.dispatch_deferred_control(deferred);
+        drop(replaced);
 
         if let Some((reason, cb)) = already_closed {
             cb(
@@ -1981,19 +2047,23 @@ impl ProxyControlBlock {
     ///
     /// Returns `true` if `monitor_id` was removed prior to proxy termination
     /// (guaranteeing no `Down` will ever be delivered for it), or `false` if
-    /// termination already drained `st.monitors` (`R2-BUG-05`).
+    /// termination already drained `st.monitors` (`R2-BUG-05`, `W2R3-B10`).
     pub(crate) fn remove_monitor_entry(&self, monitor_id: MonitorId) -> bool {
         let removed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let r = st.monitors.remove(&monitor_id);
             if r.is_some() {
-                if st.monitors.is_empty() && st.monitors.capacity() > 64 {
-                    st.monitors.shrink_to_fit();
-                } else if st.monitors.capacity() > 256
-                    && st.monitors.len().saturating_mul(4) < st.monitors.capacity()
+                if st.monitors.is_empty() {
+                    if st.peak_monitors > 64 {
+                        st.monitors.shrink_to_fit();
+                        st.peak_monitors = 0;
+                    }
+                } else if st.peak_monitors > 256
+                    && st.monitors.len().saturating_mul(4) < st.peak_monitors
                 {
                     let target = st.monitors.len().saturating_mul(2);
                     st.monitors.shrink_to(target);
+                    st.peak_monitors = target;
                 }
             }
             r
@@ -2101,6 +2171,9 @@ impl ProxyControlBlock {
             self.closed_fast.store(true, Ordering::Release);
             self.is_routed_fast.store(false, Ordering::Release);
             self.set_ready_conn(None);
+            st.closed_is_unpublish = is_unpublish_only;
+            st.peak_monitors = 0;
+            st.peak_links = 0;
             let old = std::mem::replace(&mut st.conn, ProxyConnState::Closed(reason.clone()));
             let mut bounced = Vec::new();
             let mut wake_conn = None;
@@ -2260,7 +2333,7 @@ impl ProxyControlBlock {
             }
             let mut released: Option<(usize, usize)> = None;
             let mut cbs: Vec<(AttachmentId, ProxyTerminateFn)> = Vec::new();
-            let mut deferred_unwatch: Option<(Option<InstanceNonce>, WireFrame)> = None;
+            let mut deferred_unwatch: Option<DeferredControl<'_>> = None;
             match &st.conn {
                 ProxyConnState::Ready(conn) => {
                     let conn = Arc::clone(conn);
@@ -2278,7 +2351,12 @@ impl ProxyControlBlock {
                             || (conn.send_control_frame(&frame).is_err()
                                 && conn.is_writes_retired())
                         {
-                            deferred_unwatch = Some((Some(conn.peer_nonce()), frame));
+                            deferred_unwatch = Some(DeferredControl::unwatch(
+                                registry,
+                                Some(conn.peer_nonce()),
+                                self.addr.actor_id,
+                                self.export_gen,
+                            ));
                         }
                     } else {
                         st.unwatch_sent = true;
@@ -2289,18 +2367,18 @@ impl ProxyControlBlock {
                     self.closed_fast.store(true, Ordering::Release);
                     self.is_routed_fast.store(false, Ordering::Release);
                     self.set_ready_conn(None);
+                    st.closed_is_unpublish = false;
                     st.conn = ProxyConnState::Closed(ExitReason::Unreachable);
                     cbs = std::mem::take(&mut st.on_terminate);
                 }
                 ProxyConnState::Routed => {
                     if st.watch_sent && !st.unwatch_sent {
                         st.unwatch_sent = true;
-                        deferred_unwatch = Some((
+                        deferred_unwatch = Some(DeferredControl::unwatch(
+                            registry,
                             None,
-                            WireFrame::ProxyUnwatch {
-                                target: self.addr.actor_id,
-                                export_gen: self.export_gen,
-                            },
+                            self.addr.actor_id,
+                            self.export_gen,
                         ));
                     } else {
                         st.unwatch_sent = true;
@@ -2308,6 +2386,7 @@ impl ProxyControlBlock {
                     self.closed_fast.store(true, Ordering::Release);
                     self.is_routed_fast.store(false, Ordering::Release);
                     self.set_ready_conn(None);
+                    st.closed_is_unpublish = false;
                     st.conn = ProxyConnState::Closed(ExitReason::Unreachable);
                     cbs = std::mem::take(&mut st.on_terminate);
                 }
@@ -2322,11 +2401,24 @@ impl ProxyControlBlock {
                         // all accepted frames/controls, or fails and bounces them.
                         return;
                     }
+                    // `W2R3-B5`: A mid-flush-retired `Connecting` proxy may
+                    // already have emitted `ProxyWatch` (`st.watch_sent == true`);
+                    // emit matching `ProxyUnwatch` so the remote watcher never leaks!
+                    if st.watch_sent && !st.unwatch_sent {
+                        deferred_unwatch = Some(DeferredControl::unwatch(
+                            registry,
+                            self.bound_peer_nonce(),
+                            self.addr.actor_id,
+                            self.export_gen,
+                        ));
+                    }
                     // Seal empty evicted `Connecting` proxy so `WeakActorRef::upgrade()`
                     // can never resurrect a detached zombie proxy!
                     self.closed_fast.store(true, Ordering::Release);
+                    self.is_routed_fast.store(false, Ordering::Release);
                     self.set_ready_conn(None);
                     st.unwatch_sent = true;
+                    st.closed_is_unpublish = false;
                     let old = std::mem::replace(
                         &mut st.conn,
                         ProxyConnState::Closed(ExitReason::Unreachable),
@@ -2349,11 +2441,6 @@ impl ProxyControlBlock {
                 && current.proxy_gen() == self.proxy_gen
             {
                 map.remove(&self.addr);
-            }
-            if deferred_unwatch.is_some() {
-                registry
-                    .pending_deferred_unwatches
-                    .fetch_add(1, Ordering::SeqCst);
             }
             (released, cbs, deferred_unwatch)
         };
@@ -2937,7 +3024,13 @@ impl RemoteWeakErased {
             if matches!(st.conn, ProxyConnState::Closed(_)) || st.unwatch_sent {
                 (false, None)
             } else if pcb.try_inc_strong_ref() {
-                (true, pcb.ensure_watch_sent_locked(&mut st))
+                (
+                    true,
+                    pcb.ensure_watch_sent_locked(
+                        pcb.system.remote_manager().proxy_registry(),
+                        &mut st,
+                    ),
+                )
             } else {
                 (false, None)
             }
@@ -3168,7 +3261,13 @@ impl<P: Protocol> RemoteWeakProxyRef<P> {
             if matches!(st.conn, ProxyConnState::Closed(_)) || st.unwatch_sent {
                 (false, None)
             } else if pcb.try_inc_strong_ref() {
-                (true, pcb.ensure_watch_sent_locked(&mut st))
+                (
+                    true,
+                    pcb.ensure_watch_sent_locked(
+                        pcb.system.remote_manager().proxy_registry(),
+                        &mut st,
+                    ),
+                )
             } else {
                 (false, None)
             }
@@ -3228,14 +3327,17 @@ impl<P: Protocol> Clone for RemoteWeakProxyRef<P> {
 struct ConnectingNodeQuota {
     frames: usize,
     bytes: usize,
+    /// Explicit active [`ConnectingSpaceSlotGuard`] count (`W2R3-B14`),
+    /// eliminating `Arc::strong_count` TOCTOU races that could orphan empty entries.
+    waiters: usize,
     /// Shared per-target-node backpressure waiter slot so releasing pre-connect
     /// quota on Proxy A wakes senders waiting on Proxy B targeting the same node!
     space: Arc<SpaceWaiterSlot>,
 }
 
 /// RAII lease over a per-node connecting-quota [`SpaceWaiterSlot`] that prunes
-/// idle `(frames == 0, bytes == 0)` map entries once the last waiter exits
-/// (`R2-BUG-13`), eliminating permanent map growth from timed-out/cancelled sends.
+/// idle `(frames == 0, bytes == 0, waiters == 0)` map entries once the last
+/// waiter exits (`R2-BUG-13`, `W2R3-B14`).
 struct ConnectingSpaceSlotGuard<'a> {
     registry: &'a ProxyRegistry,
     peer: NodeId,
@@ -3258,19 +3360,19 @@ impl Drop for ConnectingSpaceSlotGuard<'_> {
             .connecting_quotas
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = quotas.map.get(&self.peer)
-            && entry.frames == 0
-            && entry.bytes == 0
+        if let Some(entry) = quotas.map.get_mut(&self.peer)
             && Arc::ptr_eq(&entry.space, &self.slot)
-            && Arc::strong_count(&entry.space) <= 2
         {
-            quotas.map.remove(&self.peer);
-            quotas.maybe_shrink();
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.frames == 0 && entry.bytes == 0 && entry.waiters == 0 {
+                quotas.map.remove(&self.peer);
+                quotas.maybe_shrink();
+            }
         }
     }
 }
 
-/// Hysteresis shrink thresholds for remote proxy and quota maps (`W2R2-P3`).
+/// Hysteresis shrink thresholds for remote proxy and quota maps (`W2R2-P3`, `W2R3-B10`).
 const EMPTY_PROXY_MAP_SHRINK_CAP: usize = 64;
 const SPARSE_PROXY_MAP_SHRINK_CAP: usize = 1024;
 
@@ -3296,22 +3398,24 @@ impl ConnectingQuotasTable {
                 self.map.shrink_to_fit();
                 self.peak = 0;
             }
-        } else if self.map.capacity() > SPARSE_PROXY_MAP_SHRINK_CAP
-            && self.map.len().saturating_mul(4) < self.map.capacity()
+        } else if self.peak > SPARSE_PROXY_MAP_SHRINK_CAP
+            && self.map.len().saturating_mul(4) < self.peak
         {
-            self.map.shrink_to(self.map.len().saturating_mul(2));
+            let target = self.map.len().saturating_mul(2);
+            self.map.shrink_to(target);
+            self.peak = target;
         }
     }
 }
 
 /// Dual-indexed remote proxy table maintaining `by_addr` + `by_peer` (`S3P-11`)
-/// with tombstone-safe high-water hysteresis shrinking (`W2R2-P3`) so peer
-/// disconnect, lazy-connect promotion, and route removal execute in O(K_peer)
-/// without pinning post-burst capacity.
+/// with tombstone-safe high-water hysteresis shrinking (`W2R2-P3`, `W2R3-B10`)
+/// so peer disconnect, lazy-connect promotion, and route removal execute in
+/// O(K_peer) without pinning post-burst capacity.
 #[derive(Default)]
 struct ProxyTable {
     by_addr: HashMap<ActorAddr, Arc<ProxyControlBlock>>,
-    by_peer: HashMap<NodeId, HashSet<ActorAddr>>,
+    by_peer: HashMap<NodeId, (HashSet<ActorAddr>, usize)>,
     peak_addrs: usize,
     peak_peers: usize,
 }
@@ -3334,20 +3438,24 @@ impl ProxyTable {
                 self.by_addr.shrink_to_fit();
                 self.peak_addrs = 0;
             }
-        } else if self.by_addr.capacity() > SPARSE_PROXY_MAP_SHRINK_CAP
-            && self.by_addr.len().saturating_mul(4) < self.by_addr.capacity()
+        } else if self.peak_addrs > SPARSE_PROXY_MAP_SHRINK_CAP
+            && self.by_addr.len().saturating_mul(4) < self.peak_addrs
         {
-            self.by_addr.shrink_to(self.by_addr.len().saturating_mul(2));
+            let target = self.by_addr.len().saturating_mul(2);
+            self.by_addr.shrink_to(target);
+            self.peak_addrs = target;
         }
         if self.by_peer.is_empty() {
             if self.peak_peers > EMPTY_PROXY_MAP_SHRINK_CAP {
                 self.by_peer.shrink_to_fit();
                 self.peak_peers = 0;
             }
-        } else if self.by_peer.capacity() > SPARSE_PROXY_MAP_SHRINK_CAP
-            && self.by_peer.len().saturating_mul(4) < self.by_peer.capacity()
+        } else if self.peak_peers > SPARSE_PROXY_MAP_SHRINK_CAP
+            && self.by_peer.len().saturating_mul(4) < self.peak_peers
         {
-            self.by_peer.shrink_to(self.by_peer.len().saturating_mul(2));
+            let target = self.by_peer.len().saturating_mul(2);
+            self.by_peer.shrink_to(target);
+            self.peak_peers = target;
         }
     }
 
@@ -3357,7 +3465,11 @@ impl ProxyTable {
         addr: ActorAddr,
         pcb: Arc<ProxyControlBlock>,
     ) -> Option<Arc<ProxyControlBlock>> {
-        self.by_peer.entry(addr.node_id).or_default().insert(addr);
+        let (set, peer_peak) = self.by_peer.entry(addr.node_id).or_default();
+        set.insert(addr);
+        if set.len() > *peer_peak {
+            *peer_peak = set.len();
+        }
         let prev = self.by_addr.insert(addr, pcb);
         if self.by_addr.len() > self.peak_addrs {
             self.peak_addrs = self.by_addr.len();
@@ -3371,14 +3483,16 @@ impl ProxyTable {
     #[inline]
     fn remove(&mut self, addr: &ActorAddr) -> Option<Arc<ProxyControlBlock>> {
         let removed = self.by_addr.remove(addr)?;
-        if let Some(set) = self.by_peer.get_mut(&addr.node_id) {
+        if let Some((set, peer_peak)) = self.by_peer.get_mut(&addr.node_id) {
             set.remove(addr);
             if set.is_empty() {
                 self.by_peer.remove(&addr.node_id);
-            } else if set.capacity() > SPARSE_PROXY_MAP_SHRINK_CAP
-                && set.len().saturating_mul(4) < set.capacity()
+            } else if *peer_peak > SPARSE_PROXY_MAP_SHRINK_CAP
+                && set.len().saturating_mul(4) < *peer_peak
             {
-                set.shrink_to(set.len().saturating_mul(2));
+                let target = set.len().saturating_mul(2);
+                set.shrink_to(target);
+                *peer_peak = target;
             }
         }
         self.maybe_shrink();
@@ -3386,7 +3500,7 @@ impl ProxyTable {
     }
 
     fn take_for_peer(&mut self, peer: NodeId) -> Vec<Arc<ProxyControlBlock>> {
-        let Some(addrs) = self.by_peer.remove(&peer) else {
+        let Some((addrs, _)) = self.by_peer.remove(&peer) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(addrs.len());
@@ -3400,7 +3514,7 @@ impl ProxyTable {
     }
 
     fn collect_for_peer(&self, peer: NodeId) -> Vec<Arc<ProxyControlBlock>> {
-        let Some(addrs) = self.by_peer.get(&peer) else {
+        let Some((addrs, _)) = self.by_peer.get(&peer) else {
             return Vec::new();
         };
         addrs
@@ -3469,8 +3583,10 @@ impl ProxyRegistry {
                     .or_insert_with(|| ConnectingNodeQuota {
                         frames: 0,
                         bytes: 0,
+                        waiters: 0,
                         space: Arc::new(SpaceWaiterSlot::new()),
                     });
+                entry.waiters += 1;
                 Arc::clone(&entry.space)
             };
             quotas.record_len();
@@ -3493,7 +3609,7 @@ impl ProxyRegistry {
             if let Some(entry) = quotas.map.get(&peer)
                 && entry.frames == 0
                 && entry.bytes == 0
-                && Arc::strong_count(&entry.space) <= 2
+                && entry.waiters == 0
             {
                 quotas.map.remove(&peer);
                 quotas.maybe_shrink();
@@ -3532,6 +3648,7 @@ impl ProxyRegistry {
             ConnectingNodeQuota {
                 frames: 1,
                 bytes: byte_len,
+                waiters: 0,
                 space: Arc::new(SpaceWaiterSlot::new()),
             },
         );
@@ -3552,7 +3669,7 @@ impl ProxyRegistry {
                 entry.frames = entry.frames.saturating_sub(frames);
                 entry.bytes = entry.bytes.saturating_sub(bytes);
                 let slot = Arc::clone(&entry.space);
-                if entry.frames == 0 && entry.bytes == 0 && Arc::strong_count(&entry.space) <= 2 {
+                if entry.frames == 0 && entry.bytes == 0 && entry.waiters == 0 {
                     quotas.map.remove(&peer);
                     quotas.maybe_shrink();
                 }
@@ -3643,7 +3760,7 @@ impl ProxyRegistry {
                                     ProxyConnState::Closed(_) => false,
                                 };
                                 existing.strong_refs.fetch_add(1, Ordering::Relaxed);
-                                let deferred = existing.ensure_watch_sent_locked(&mut st);
+                                let deferred = existing.ensure_watch_sent_locked(self, &mut st);
                                 (
                                     Arc::clone(existing),
                                     false,
@@ -3713,8 +3830,12 @@ impl ProxyRegistry {
                 if self.pending_deferred_unwatches.load(Ordering::SeqCst) > 0
                     || (conn.send_control_frame(&frame).is_err() && conn.is_writes_retired())
                 {
-                    self.pending_deferred_watches.fetch_add(1, Ordering::SeqCst);
-                    deferred_watch = Some((Some(conn.peer_nonce()), frame));
+                    deferred_watch = Some(DeferredControl::watch(
+                        self,
+                        Some(conn.peer_nonce()),
+                        wire_addr.actor_id,
+                        wire_export_gen,
+                    ));
                 }
             }
             (pcb, evicted, stale_closed, needs_promote, deferred_watch)
@@ -3803,7 +3924,7 @@ impl ProxyRegistry {
         }
         let wire_addr = wire.addr;
         let wire_export_gen = wire.export_gen;
-        let (pcb, send_watch, evicted, deferred_existing, needs_promote_routed, is_stale_closed) = {
+        let (pcb, deferred_new, evicted, deferred_existing, needs_promote_routed, is_stale_closed) = {
             let mut map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
             let (
                 pcb,
@@ -3829,7 +3950,7 @@ impl ProxyRegistry {
                         }
                         let is_connecting = matches!(st.conn, ProxyConnState::Connecting { .. });
                         existing.strong_refs.fetch_add(1, Ordering::Relaxed);
-                        let deferred = existing.ensure_watch_sent_locked(&mut st);
+                        let deferred = existing.ensure_watch_sent_locked(self, &mut st);
                         (
                             Arc::clone(existing),
                             false,
@@ -3864,14 +3985,14 @@ impl ProxyRegistry {
                 map.insert(wire_addr, Arc::clone(&fresh));
                 (fresh, true, None, None, false, false)
             };
-            // `W2R2-B7`: Arm `pending_deferred_watches` BEFORE releasing `self.proxies`
-            // so a racing `maybe_unwatch_and_gc` serializes `ProxyUnwatch` behind it.
-            if send_watch {
-                self.pending_deferred_watches.fetch_add(1, Ordering::SeqCst);
-            }
+            // `W2R2-B7` & `W2R3-B9`: Arm RAII `DeferredControl::watch` BEFORE
+            // releasing `self.proxies` so a racing `maybe_unwatch_and_gc`
+            // serializes `ProxyUnwatch` behind it and unwinding cannot leak.
+            let deferred_new = send_watch
+                .then(|| DeferredControl::watch(self, None, wire_addr.actor_id, wire_export_gen));
             (
                 pcb,
-                send_watch,
+                deferred_new,
                 evicted,
                 deferred_existing,
                 needs_promote_routed,
@@ -3880,17 +4001,7 @@ impl ProxyRegistry {
         };
 
         let existing_watch_ok = pcb.dispatch_deferred_control(deferred_existing);
-        let new_watch_ok = if send_watch {
-            pcb.dispatch_deferred_control(Some((
-                None,
-                WireFrame::ProxyWatch {
-                    target: wire_addr.actor_id,
-                    export_gen: wire_export_gen,
-                },
-            )))
-        } else {
-            true
-        };
+        let new_watch_ok = pcb.dispatch_deferred_control(deferred_new);
         if let Some(old) = evicted {
             old.terminate_unpublished();
         }
@@ -3979,8 +4090,11 @@ impl ProxyRegistry {
                     conn: ProxyConnState::Routed,
                     watch_sent: true,
                     unwatch_sent: false,
+                    closed_is_unpublish: false,
                     monitors: HashMap::new(),
                     links: HashMap::new(),
+                    peak_monitors: 0,
+                    peak_links: 0,
                     on_terminate: Vec::new(),
                 }),
             }
@@ -3991,29 +4105,12 @@ impl ProxyRegistry {
     /// active static indirect route becomes available (e.g., via `add_route` or
     /// `get_or_create_routed_proxy`), flushing all buffered controls and business
     /// frames strictly BEFORE exposing `ProxyConnState::Routed` or waking parked
-    /// `Connecting` senders (`W2-B16`, `W2R2-B2`, `W2R2-B9`).
+    /// `Connecting` senders (`W2-B16`, `W2R2-B2`, `W2R2-B9`, `W2R3-B11`).
     pub(crate) fn promote_connecting_to_routed_for_peer(&self, sys: &ActorSystem, peer: NodeId) {
         if !sys.config().allow_indirect_routing {
             return;
         }
         let mgr = sys.remote_manager();
-        let relay_conn = match mgr.resolve_direct_or_indirect_hop(sys, peer) {
-            Some(crate::remote::manager::HopTarget::Direct(direct_conn)) => {
-                // `W2R2-B9`: Direct connection is already live — promote directly
-                // into `Ready(direct_conn)` instead of stranding in `Routed`!
-                self.promote_connecting_for_peer(peer, direct_conn);
-                return;
-            }
-            Some(crate::remote::manager::HopTarget::Indirect(c)) => c,
-            None => return,
-        };
-        if relay_conn.is_writes_disabled() {
-            return;
-        }
-        let candidates: Vec<Arc<ProxyControlBlock>> = {
-            let map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
-            map.collect_for_peer(peer)
-        };
         let origin_node = sys.node_id();
         let hop_ttl = sys.config().max_route_hops;
         let max_frame_size = sys
@@ -4040,310 +4137,337 @@ impl ProxyRegistry {
             })
         };
 
-        let mut need_retry_hop = false;
-        for pcb in candidates {
-            let mut bounced_requests: Vec<(Option<ActorId>, MessageId, Priority, RequestError)> =
-                Vec::new();
-            let mut released_quota: Option<(usize, usize)> = None;
-            let mut wake_connecting = false;
-            let mut check_gc = false;
-            let mut touched = false;
-            let mut aborted_relay = false;
+        // `W2R3-B11`: Iterative retry loop (never recurses on the stack under
+        // pathological relay churn).
+        let mut last_attempt_id: Option<u64> = None;
+        loop {
+            let relay_conn = match mgr.resolve_direct_or_indirect_hop(sys, peer) {
+                Some(crate::remote::manager::HopTarget::Direct(direct_conn)) => {
+                    // `W2R2-B9`: Direct connection is already live — promote directly
+                    // into `Ready(direct_conn)` instead of stranding in `Routed`!
+                    self.promote_connecting_for_peer(peer, direct_conn);
+                    return;
+                }
+                Some(crate::remote::manager::HopTarget::Indirect(c)) => c,
+                None => return,
+            };
+            if relay_conn.is_writes_disabled() || last_attempt_id == Some(relay_conn.attempt_id()) {
+                return;
+            }
+            last_attempt_id = Some(relay_conn.attempt_id());
 
-            {
-                // `W2R2-B2`: Serialize routed `ProxyWatch` strictly after any
-                // concurrent deferred `ProxyUnwatch` (`deferred_watch_order -> pcb.state`).
-                let _watch_order = (self.pending_deferred_unwatches.load(Ordering::Acquire) > 0)
-                    .then(|| {
-                        self.deferred_watch_order
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                    });
-                let mut st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
-                if relay_conn.is_writes_disabled() {
-                    aborted_relay = true;
-                } else if matches!(st.conn, ProxyConnState::Connecting { .. }) {
-                    touched = true;
-                    let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
-                        || !st.monitors.is_empty()
-                        || !st.links.is_empty();
-                    let send_watch = is_referenced && !st.watch_sent && !st.unwatch_sent;
-                    let ProxyConnState::Connecting {
-                        ref mut queued,
-                        ref mut queued_bytes,
-                        ref mut pending_controls,
-                        ref mut pending_kill,
-                    } = st.conn
-                    else {
-                        unreachable!();
-                    };
+            let candidates: Vec<Arc<ProxyControlBlock>> = {
+                let map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+                map.collect_for_peer(peer)
+            };
 
-                    // Flush `ProxyWatch`, `pending_controls`, `pending_kill`, and
-                    // pre-connect `queued` frames strictly WHILE HOLDING `pcb.state`
-                    // onto lock-free `relay_conn` BEFORE transitioning to `Routed`
-                    // or waking parked `Connecting` senders (`W2R2-B2`)!
-                    let mut watch_flushed = !send_watch;
-                    let mut relay_retired_mid_flush = false;
+            let mut need_retry_hop = false;
+            for pcb in candidates {
+                let mut bounced_requests: Vec<(
+                    Option<ActorId>,
+                    MessageId,
+                    Priority,
+                    RequestError,
+                )> = Vec::new();
+                let mut released_quota: Option<(usize, usize)> = None;
+                let mut wake_connecting = false;
+                let mut check_gc = false;
+                let mut touched = false;
+                let mut aborted_relay = false;
 
-                    if send_watch {
-                        let watch_frame = WireFrame::ProxyWatch {
-                            target: pcb.addr().actor_id,
-                            export_gen: pcb.export_gen(),
+                {
+                    // `W2R2-B2`: Serialize routed `ProxyWatch` strictly after any
+                    // concurrent deferred `ProxyUnwatch` (`deferred_watch_order -> pcb.state`).
+                    let _watch_order =
+                        (self.pending_deferred_unwatches.load(Ordering::Acquire) > 0).then(|| {
+                            self.deferred_watch_order
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                        });
+                    let mut st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if relay_conn.is_writes_disabled() {
+                        aborted_relay = true;
+                    } else if matches!(st.conn, ProxyConnState::Connecting { .. }) {
+                        touched = true;
+                        let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
+                            || !st.monitors.is_empty()
+                            || !st.links.is_empty();
+                        let send_watch = is_referenced && !st.watch_sent && !st.unwatch_sent;
+                        let ProxyConnState::Connecting {
+                            ref mut queued,
+                            ref mut queued_bytes,
+                            ref mut pending_controls,
+                            ref mut pending_kill,
+                        } = st.conn
+                        else {
+                            unreachable!();
                         };
-                        match wrap_control_for_routed(&watch_frame) {
-                            Ok(outbound) => {
-                                if relay_conn.send_control_outbound_or_return(outbound).is_ok() {
-                                    watch_flushed = true;
-                                } else {
-                                    relay_retired_mid_flush = true;
+
+                        // Flush `ProxyWatch`, `pending_controls`, `pending_kill`, and
+                        // pre-connect `queued` frames strictly WHILE HOLDING `pcb.state`
+                        // onto lock-free `relay_conn` BEFORE transitioning to `Routed`
+                        // or waking parked `Connecting` senders (`W2R2-B2`, `W2R3-B11`)!
+                        let mut watch_flushed = !send_watch;
+                        let mut relay_disabled_mid_flush = false;
+
+                        if send_watch {
+                            let watch_frame = WireFrame::ProxyWatch {
+                                target: pcb.addr().actor_id,
+                                export_gen: pcb.export_gen(),
+                            };
+                            match wrap_control_for_routed(&watch_frame) {
+                                Ok(outbound) => {
+                                    if relay_conn.send_control_outbound_or_return(outbound).is_ok()
+                                    {
+                                        watch_flushed = true;
+                                    } else {
+                                        relay_disabled_mid_flush = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    relay_disabled_mid_flush = true;
                                 }
                             }
-                            Err(_) => {
-                                relay_retired_mid_flush = true;
+                        }
+
+                        if !relay_disabled_mid_flush {
+                            let controls = std::mem::take(pending_controls);
+                            let mut iter = controls.into_iter();
+                            while let Some(ctrl) = iter.next() {
+                                if let Ok(outbound) = wrap_control_for_routed(&ctrl)
+                                    && relay_conn
+                                        .send_control_outbound_or_return(outbound)
+                                        .is_err()
+                                    && relay_conn.is_writes_disabled()
+                                {
+                                    pending_controls.push(ctrl);
+                                    pending_controls.extend(iter);
+                                    relay_disabled_mid_flush = true;
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    if !relay_retired_mid_flush {
-                        let controls = std::mem::take(pending_controls);
-                        let mut iter = controls.into_iter();
-                        while let Some(ctrl) = iter.next() {
-                            if let Ok(outbound) = wrap_control_for_routed(&ctrl)
-                                && relay_conn
-                                    .send_control_outbound_or_return(outbound)
-                                    .is_err()
-                                && relay_conn.is_writes_retired()
-                            {
-                                pending_controls.push(ctrl);
-                                pending_controls.extend(iter);
-                                relay_retired_mid_flush = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if !relay_retired_mid_flush && *pending_kill {
-                        let kill_frame = WireFrame::KillActor {
-                            target_exported: pcb.addr().actor_id,
-                            export_gen: pcb.export_gen(),
-                        };
-                        if let Ok(outbound) = wrap_control_for_routed(&kill_frame) {
-                            if relay_conn.send_control_outbound_or_return(outbound).is_ok() {
-                                *pending_kill = false;
-                            } else if relay_conn.is_writes_retired() {
-                                relay_retired_mid_flush = true;
+                        if !relay_disabled_mid_flush && *pending_kill {
+                            let kill_frame = WireFrame::KillActor {
+                                target_exported: pcb.addr().actor_id,
+                                export_gen: pcb.export_gen(),
+                            };
+                            if let Ok(outbound) = wrap_control_for_routed(&kill_frame) {
+                                if relay_conn.send_control_outbound_or_return(outbound).is_ok() {
+                                    *pending_kill = false;
+                                } else if relay_conn.is_writes_disabled() {
+                                    relay_disabled_mid_flush = true;
+                                } else {
+                                    *pending_kill = false;
+                                }
                             } else {
                                 *pending_kill = false;
                             }
-                        } else {
-                            *pending_kill = false;
                         }
-                    }
 
-                    let mut flushed_frames = 0usize;
-                    let mut flushed_bytes = 0usize;
-                    if !relay_retired_mid_flush {
-                        while let Some(item) = queued.pop_front() {
-                            let item_len = item.frame.len();
-                            let wrapped_res = match item.frame {
-                                OutboundFrame::Contiguous(bytes) => {
-                                    let saved_bytes = bytes.clone();
-                                    match WireFrame::split_encoded_for_routed(
-                                        origin_node,
-                                        peer,
-                                        hop_ttl,
-                                        bytes,
-                                        max_frame_size,
-                                    ) {
-                                        Ok((_kind, _prio, outer_hdr, body_slice)) => Ok((
-                                            OutboundFrame::Routed {
-                                                header: outer_hdr,
-                                                payload: body_slice,
-                                            },
-                                            Some(OutboundFrame::Contiguous(saved_bytes)),
-                                        )),
-                                        Err((e, _)) => Err(RemoteEncodeError::Codec(e)),
-                                    }
-                                }
-                                OutboundFrame::Segmented { header, payload } => {
-                                    let saved_hdr = header.clone();
-                                    match WireFrame::split_segmented_for_routed(
-                                        origin_node,
-                                        peer,
-                                        hop_ttl,
-                                        header,
-                                        payload,
-                                        max_frame_size,
-                                    ) {
-                                        Ok((_kind, _prio, routed_hdr, tail)) => Ok((
-                                            OutboundFrame::Segmented {
-                                                header: routed_hdr,
-                                                payload: tail,
-                                            },
-                                            Some(OutboundFrame::Contiguous(saved_hdr)),
-                                        )),
-                                        Err((e, _h, _t)) => Err(RemoteEncodeError::Codec(e)),
-                                    }
-                                }
-                                OutboundFrame::Routed { header, payload } => Ok((
-                                    OutboundFrame::Routed {
-                                        header,
-                                        payload: payload.clone(),
-                                    },
-                                    Some(OutboundFrame::Routed { header, payload }),
-                                )),
-                            };
-
-                            match wrapped_res {
-                                Ok((routed_outbound, saved_orig)) => {
-                                    match relay_conn.try_send_business_frame_or_return(
-                                        routed_outbound,
-                                        item.priority,
-                                    ) {
-                                        Ok(()) => {
-                                            flushed_frames += 1;
-                                            flushed_bytes += item_len;
-                                        }
-                                        Err((SendError::ProxyUnreachable, returned_routed))
-                                            if relay_conn.is_writes_retired() =>
-                                        {
-                                            // Restore the original unwrapped frame at the front of
-                                            // `queued` so FIFO order is 100% preserved across retry!
-                                            let restored = match (returned_routed, saved_orig) {
-                                                (
-                                                    OutboundFrame::Segmented { payload, .. },
-                                                    Some(OutboundFrame::Contiguous(orig_hdr)),
-                                                ) => OutboundFrame::Segmented {
-                                                    header: orig_hdr,
-                                                    payload,
+                        let mut flushed_frames = 0usize;
+                        let mut flushed_bytes = 0usize;
+                        if !relay_disabled_mid_flush {
+                            while let Some(item) = queued.pop_front() {
+                                let item_len = item.frame.len();
+                                let wrapped_res = match item.frame {
+                                    OutboundFrame::Contiguous(bytes) => {
+                                        let saved_bytes = bytes.clone();
+                                        match WireFrame::split_encoded_for_routed(
+                                            origin_node,
+                                            peer,
+                                            hop_ttl,
+                                            bytes,
+                                            max_frame_size,
+                                        ) {
+                                            Ok((_kind, _prio, outer_hdr, body_slice)) => Ok((
+                                                OutboundFrame::Routed {
+                                                    header: outer_hdr,
+                                                    payload: body_slice,
                                                 },
-                                                (_, Some(orig)) => orig,
-                                                (fallback, None) => fallback,
-                                            };
-                                            queued.push_front(QueuedPreConnectFrame {
-                                                priority: item.priority,
-                                                frame: restored,
-                                                request_meta: item.request_meta,
-                                            });
-                                            relay_retired_mid_flush = true;
-                                            break;
+                                                Some(OutboundFrame::Contiguous(saved_bytes)),
+                                            )),
+                                            Err((e, _)) => Err(RemoteEncodeError::Codec(e)),
                                         }
-                                        Err((err, _)) => {
-                                            flushed_frames += 1;
-                                            flushed_bytes += item_len;
-                                            if let Some((src_actor, msg_id)) = item.request_meta {
-                                                bounced_requests.push((
-                                                    src_actor,
-                                                    msg_id,
-                                                    item.priority,
-                                                    err.into_request_error(),
-                                                ));
+                                    }
+                                    OutboundFrame::Segmented { header, payload } => {
+                                        let saved_hdr = header.clone();
+                                        match WireFrame::split_segmented_for_routed(
+                                            origin_node,
+                                            peer,
+                                            hop_ttl,
+                                            header,
+                                            payload,
+                                            max_frame_size,
+                                        ) {
+                                            Ok((_kind, _prio, routed_hdr, tail)) => Ok((
+                                                OutboundFrame::Segmented {
+                                                    header: routed_hdr,
+                                                    payload: tail,
+                                                },
+                                                Some(OutboundFrame::Contiguous(saved_hdr)),
+                                            )),
+                                            Err((e, _h, _t)) => Err(RemoteEncodeError::Codec(e)),
+                                        }
+                                    }
+                                    OutboundFrame::Routed { header, payload } => Ok((
+                                        OutboundFrame::Routed {
+                                            header,
+                                            payload: payload.clone(),
+                                        },
+                                        Some(OutboundFrame::Routed { header, payload }),
+                                    )),
+                                };
+
+                                match wrapped_res {
+                                    Ok((routed_outbound, saved_orig)) => {
+                                        match relay_conn.try_send_business_frame_or_return(
+                                            routed_outbound,
+                                            item.priority,
+                                        ) {
+                                            Ok(()) => {
+                                                flushed_frames += 1;
+                                                flushed_bytes += item_len;
+                                            }
+                                            Err((SendError::ProxyUnreachable, returned_routed))
+                                                if relay_conn.is_writes_disabled() =>
+                                            {
+                                                // Restore the original unwrapped frame at the front of
+                                                // `queued` so FIFO order is 100% preserved across retry!
+                                                let restored = match (returned_routed, saved_orig) {
+                                                    (
+                                                        OutboundFrame::Segmented {
+                                                            payload, ..
+                                                        },
+                                                        Some(OutboundFrame::Contiguous(orig_hdr)),
+                                                    ) => OutboundFrame::Segmented {
+                                                        header: orig_hdr,
+                                                        payload,
+                                                    },
+                                                    (_, Some(orig)) => orig,
+                                                    (fallback, None) => fallback,
+                                                };
+                                                queued.push_front(QueuedPreConnectFrame {
+                                                    priority: item.priority,
+                                                    frame: restored,
+                                                    request_meta: item.request_meta,
+                                                });
+                                                relay_disabled_mid_flush = true;
+                                                break;
+                                            }
+                                            Err((err, _)) => {
+                                                flushed_frames += 1;
+                                                flushed_bytes += item_len;
+                                                if let Some((src_actor, msg_id)) = item.request_meta
+                                                {
+                                                    bounced_requests.push((
+                                                        src_actor,
+                                                        msg_id,
+                                                        item.priority,
+                                                        err.into_request_error(),
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Err(enc_err) => {
-                                    flushed_frames += 1;
-                                    flushed_bytes += item_len;
-                                    if let Some((src_actor, msg_id)) = item.request_meta {
-                                        bounced_requests.push((
-                                            src_actor,
-                                            msg_id,
-                                            item.priority,
-                                            enc_err.into_request_error(),
-                                        ));
+                                    Err(enc_err) => {
+                                        flushed_frames += 1;
+                                        flushed_bytes += item_len;
+                                        if let Some((src_actor, msg_id)) = item.request_meta {
+                                            bounced_requests.push((
+                                                src_actor,
+                                                msg_id,
+                                                item.priority,
+                                                enc_err.into_request_error(),
+                                            ));
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if relay_retired_mid_flush {
-                        *queued_bytes = queued_bytes.saturating_sub(flushed_bytes);
-                        if watch_flushed && send_watch {
-                            st.watch_sent = true;
+                        if relay_disabled_mid_flush {
+                            *queued_bytes = queued_bytes.saturating_sub(flushed_bytes);
+                            if watch_flushed && send_watch {
+                                st.watch_sent = true;
+                            }
+                            if flushed_frames > 0 || flushed_bytes > 0 {
+                                released_quota = Some((flushed_frames, flushed_bytes));
+                            }
+                            aborted_relay = true;
+                        } else {
+                            let total_bytes = *queued_bytes;
+                            if send_watch {
+                                st.watch_sent = true;
+                            }
+                            st.conn = ProxyConnState::Routed;
+                            pcb.is_routed_fast.store(true, Ordering::Release);
+                            released_quota = Some((flushed_frames, total_bytes));
+                            wake_connecting = true;
+                            check_gc = !is_referenced;
                         }
-                        if flushed_frames > 0 || flushed_bytes > 0 {
-                            released_quota = Some((flushed_frames, flushed_bytes));
+                    }
+                }
+
+                if let Some((frames, bytes)) = released_quota {
+                    self.release_connecting_quota(peer, frames, bytes);
+                }
+                if wake_connecting {
+                    self.notify_connecting_space(peer);
+                }
+
+                for (src_actor, msg_id, prio, req_err) in bounced_requests {
+                    if let Some(dest) = src_actor {
+                        if dest == mgr.delegate_relay_id() {
+                            mgr.fail_delegate_relay_one(msg_id, req_err);
+                        } else {
+                            let _ = sys.endpoint_dir().deliver_response(
+                                dest,
+                                crate::mailbox::ResponseEnvelope::new(
+                                    msg_id,
+                                    None,
+                                    prio,
+                                    Err(req_err),
+                                ),
+                            );
                         }
-                        aborted_relay = true;
-                    } else {
-                        let total_bytes = *queued_bytes;
-                        if send_watch {
-                            st.watch_sent = true;
+                    }
+                }
+
+                if aborted_relay {
+                    need_retry_hop = true;
+                    break;
+                }
+                if !touched {
+                    continue;
+                }
+
+                if check_gc {
+                    pcb.maybe_unwatch_and_gc();
+                } else {
+                    let still_routed = matches!(
+                        pcb.state.lock().unwrap_or_else(|p| p.into_inner()).conn,
+                        ProxyConnState::Routed
+                    );
+                    if still_routed {
+                        match mgr.resolve_direct_or_indirect_hop(sys, peer) {
+                            Some(crate::remote::manager::HopTarget::Direct(direct_conn)) => {
+                                self.promote_connecting_for_peer(peer, direct_conn);
+                            }
+                            Some(crate::remote::manager::HopTarget::Indirect(_)) => {}
+                            None => {
+                                pcb.terminate(ExitReason::Failed(ActorError::new(
+                                    ErrorCode::NoRouteToReceivingNode,
+                                )));
+                            }
                         }
-                        st.conn = ProxyConnState::Routed;
-                        pcb.is_routed_fast.store(true, Ordering::Release);
-                        released_quota = Some((flushed_frames, total_bytes));
-                        wake_connecting = true;
-                        check_gc = !is_referenced;
                     }
                 }
             }
 
-            if let Some((frames, bytes)) = released_quota {
-                self.release_connecting_quota(peer, frames, bytes);
-            }
-            if wake_connecting {
-                self.notify_connecting_space(peer);
-            }
-
-            for (src_actor, msg_id, prio, req_err) in bounced_requests {
-                if let Some(dest) = src_actor {
-                    if dest == mgr.delegate_relay_id() {
-                        mgr.fail_delegate_relay_one(msg_id, req_err);
-                    } else {
-                        let _ = sys.endpoint_dir().deliver_response(
-                            dest,
-                            crate::mailbox::ResponseEnvelope::new(msg_id, None, prio, Err(req_err)),
-                        );
-                    }
-                }
-            }
-
-            if aborted_relay {
-                need_retry_hop = true;
+            if !need_retry_hop {
                 break;
-            }
-            if !touched {
-                continue;
-            }
-
-            if check_gc {
-                pcb.maybe_unwatch_and_gc();
-            } else {
-                let still_routed = matches!(
-                    pcb.state.lock().unwrap_or_else(|p| p.into_inner()).conn,
-                    ProxyConnState::Routed
-                );
-                if still_routed {
-                    match mgr.resolve_direct_or_indirect_hop(sys, peer) {
-                        Some(crate::remote::manager::HopTarget::Direct(direct_conn)) => {
-                            self.promote_connecting_for_peer(peer, direct_conn);
-                        }
-                        Some(crate::remote::manager::HopTarget::Indirect(_)) => {}
-                        None => {
-                            pcb.terminate(ExitReason::Failed(ActorError::new(
-                                ErrorCode::NoRouteToReceivingNode,
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-
-        if need_retry_hop {
-            match mgr.resolve_direct_or_indirect_hop(sys, peer) {
-                Some(crate::remote::manager::HopTarget::Direct(direct_conn)) => {
-                    self.promote_connecting_for_peer(peer, direct_conn);
-                }
-                Some(crate::remote::manager::HopTarget::Indirect(next_relay))
-                    if next_relay.attempt_id() != relay_conn.attempt_id()
-                        && !next_relay.is_writes_disabled() =>
-                {
-                    self.promote_connecting_to_routed_for_peer(sys, peer);
-                }
-                _ => {}
             }
         }
     }
@@ -4395,7 +4519,7 @@ impl ProxyRegistry {
                         }
                         let connecting = matches!(st.conn, ProxyConnState::Connecting { .. });
                         existing.strong_refs.fetch_add(1, Ordering::Relaxed);
-                        let deferred = existing.ensure_watch_sent_locked(&mut st);
+                        let deferred = existing.ensure_watch_sent_locked(self, &mut st);
                         (Arc::clone(existing), connecting, None, deferred)
                     } else if gen_delta < 0 {
                         drop(st);
@@ -4474,8 +4598,11 @@ impl ProxyRegistry {
                     },
                     watch_sent: false,
                     unwatch_sent: false,
+                    closed_is_unpublish: false,
                     monitors: HashMap::new(),
                     links: HashMap::new(),
+                    peak_monitors: 0,
+                    peak_links: 0,
                     on_terminate: Vec::new(),
                 }),
             }
@@ -4483,347 +4610,380 @@ impl ProxyRegistry {
     }
 
     /// Promotes ALL `Connecting` proxies targeting `peer` to `Ready(conn)` once
-    /// a verified connection matching `peer`'s `NodeId` is installed:
+    /// a verified connection matching `peer`'s `NodeId` is installed (`W2R2-B3`,
+    /// `W2R3-B4`, `W2R3-B11`):
     /// 1. Sends `ProxyWatch` once (when still referenced or watched/linked).
     /// 2. Flushes pending control frames (`LinkEstablish`, `KillActor`, etc.).
     /// 3. Flushes queued pre-connect business frames in strict FIFO order.
     /// 4. If an unreferenced proxy was kept resident solely to flush pre-connect
     ///    frames, runs `maybe_unwatch_and_gc()` right after flushing.
-    /// 5. Re-checks `conn.is_closed()` after transition so a racing disconnect
-    ///    cannot strand a permanent zombie `Ready(closed_conn)` proxy.
-    pub(crate) fn promote_connecting_for_peer(&self, peer: NodeId, conn: Arc<ConnectionHandle>) {
-        // Stale or already-dead connection MUST NEVER overwrite a newer `Ready`
-        // connection or kill unrelated fresh Dial #2 `Connecting` proxies!
-        if conn.is_writes_retired() || conn.is_closed() {
-            return;
-        }
-        let candidates: Vec<Arc<ProxyControlBlock>> = {
-            let map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
-            map.collect_for_peer(peer)
-        };
+    /// 5. Iteratively switches onto a same-nonce surviving winner on mid-flush
+    ///    write disablement (never recursing on stack).
+    pub(crate) fn promote_connecting_for_peer(
+        &self,
+        peer: NodeId,
+        mut conn: Arc<ConnectionHandle>,
+    ) {
+        loop {
+            // Stale or already-dead connection MUST NEVER overwrite a newer `Ready`
+            // connection or kill unrelated fresh Dial #2 `Connecting` proxies!
+            if conn.is_writes_disabled() {
+                return;
+            }
+            let candidates: Vec<Arc<ProxyControlBlock>> = {
+                let map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+                map.collect_for_peer(peer)
+            };
 
-        let new_seq = conn.install_seq();
-        let mut need_winner_promotion: Option<Arc<ConnectionHandle>> = None;
-        for pcb in candidates {
-            let mut bounced_requests: Vec<(Option<ActorId>, MessageId, Priority, RequestError)> =
-                Vec::new();
-            let mut reroute_watch: Option<WireFrame> = None;
-            let mut released_quota: Option<(usize, usize)> = None;
-            let mut wake_connecting = false;
-            let mut check_gc_after_flush = false;
-            let mut touched = false;
-            let mut aborted_retired = false;
-            let mut retired_mid_flush_connecting = false;
+            let new_seq = conn.install_seq();
+            let mut need_winner_promotion: Option<Arc<ConnectionHandle>> = None;
+            for pcb in candidates {
+                let mut bounced_requests: Vec<(
+                    Option<ActorId>,
+                    MessageId,
+                    Priority,
+                    RequestError,
+                )> = Vec::new();
+                let mut reroute_watch: Option<DeferredControl<'_>> = None;
+                let mut released_quota: Option<(usize, usize)> = None;
+                let mut wake_connecting = false;
+                let mut check_gc_after_flush = false;
+                let mut touched = false;
+                let mut aborted_retired = false;
+                let mut disabled_mid_flush_connecting = false;
 
-            {
-                // `GLM-BUG-19`: Serialize `ProxyWatch` transmission in `promote_connecting_for_peer`
-                // strictly after any concurrent deferred `ProxyUnwatch` in flight, preserving
-                // lock order `deferred_watch_order -> pcb.state` (matching `dispatch_deferred_control`).
-                let _watch_order = (self.pending_deferred_unwatches.load(Ordering::Acquire) > 0)
-                    .then(|| {
-                        self.deferred_watch_order
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                    });
-                let mut st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
-                // `W2-B14`: Re-verify under `pcb.state` that `conn` did not become
-                // retired or closed since the outer check; if so, stop promoting
-                // remaining proxies onto a dead/superseded socket.
-                if conn.is_writes_disabled() {
-                    aborted_retired = true;
-                } else {
-                    match st.conn {
-                        ProxyConnState::Connecting { .. } => {
-                            // `W2R2-B3`: Never adopt a partially-flushed `Connecting`
-                            // proxy that was already pinned to a different peer incarnation!
-                            if pcb
-                                .bound_peer_nonce()
-                                .is_some_and(|bound| bound != conn.peer_nonce())
-                            {
-                                continue;
-                            }
-                            touched = true;
-                            let _ = pcb.bound_nonce.set(conn.peer_nonce());
-                            let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
-                                || !st.monitors.is_empty()
-                                || !st.links.is_empty();
-                            let send_watch = is_referenced && !st.watch_sent && !st.unwatch_sent;
-                            let ProxyConnState::Connecting {
-                                ref mut queued,
-                                ref mut queued_bytes,
-                                ref mut pending_controls,
-                                ref mut pending_kill,
-                            } = st.conn
-                            else {
-                                unreachable!();
-                            };
-
-                            // `W2R2-B3`: Flush `ProxyWatch`, `pending_controls`,
-                            // `pending_kill`, and `queued` onto `conn` BEFORE
-                            // switching `st.conn` to `Ready(conn)` or publishing
-                            // `pcb.ready_conn`. If `conn` becomes `is_writes_retired()`
-                            // mid-flush, leave ONLY the un-flushed items inside
-                            // `ProxyConnState::Connecting` (never exposing
-                            // `ready_conn = Some(conn)`) so the subsequent
-                            // `promote_connecting_for_peer(peer, winner)` drains
-                            // them in 100% strict FIFO ahead of any new sends!
-                            let mut watch_flushed = !send_watch;
-                            let mut retired_now = false;
-
-                            if send_watch {
-                                let frame = WireFrame::ProxyWatch {
-                                    target: pcb.addr().actor_id,
-                                    export_gen: pcb.export_gen(),
-                                };
-                                if conn.send_control_frame(&frame).is_ok() {
-                                    watch_flushed = true;
-                                } else if conn.is_writes_retired() {
-                                    retired_now = true;
+                {
+                    // `GLM-BUG-19`: Serialize `ProxyWatch` transmission in `promote_connecting_for_peer`
+                    // strictly after any concurrent deferred `ProxyUnwatch` in flight, preserving
+                    // lock order `deferred_watch_order -> pcb.state` (matching `dispatch_deferred_control`).
+                    let _watch_order =
+                        (self.pending_deferred_unwatches.load(Ordering::Acquire) > 0).then(|| {
+                            self.deferred_watch_order
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                        });
+                    let mut st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
+                    // `W2-B14`: Re-verify under `pcb.state` that `conn` did not become
+                    // retired or closed since the outer check; if so, stop promoting
+                    // remaining proxies onto a dead/superseded socket.
+                    if conn.is_writes_disabled() {
+                        aborted_retired = true;
+                    } else {
+                        match st.conn {
+                            ProxyConnState::Connecting { .. } => {
+                                // `W2R2-B3`: Never adopt a partially-flushed `Connecting`
+                                // proxy that was already pinned to a different peer incarnation!
+                                if pcb
+                                    .bound_peer_nonce()
+                                    .is_some_and(|bound| bound != conn.peer_nonce())
+                                {
+                                    continue;
                                 }
-                            }
+                                touched = true;
+                                let _ = pcb.bound_nonce.set(conn.peer_nonce());
+                                let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
+                                    || !st.monitors.is_empty()
+                                    || !st.links.is_empty();
+                                let send_watch =
+                                    is_referenced && !st.watch_sent && !st.unwatch_sent;
+                                let ProxyConnState::Connecting {
+                                    ref mut queued,
+                                    ref mut queued_bytes,
+                                    ref mut pending_controls,
+                                    ref mut pending_kill,
+                                } = st.conn
+                                else {
+                                    unreachable!();
+                                };
 
-                            if !retired_now {
-                                let controls = std::mem::take(pending_controls);
-                                let mut iter = controls.into_iter();
-                                while let Some(ctrl) = iter.next() {
-                                    if conn.send_control_frame(&ctrl).is_err()
-                                        && conn.is_writes_retired()
-                                    {
-                                        pending_controls.push(ctrl);
-                                        pending_controls.extend(iter);
-                                        retired_now = true;
-                                        break;
+                                // `W2R2-B3` & `W2R3-B11`: Flush `ProxyWatch`,
+                                // `pending_controls`, `pending_kill`, and `queued`
+                                // onto `conn` BEFORE switching `st.conn` to
+                                // `Ready(conn)` or publishing `pcb.ready_conn`. If
+                                // `conn` becomes `is_writes_disabled()` mid-flush,
+                                // leave ONLY un-flushed items inside `Connecting`!
+                                let mut watch_flushed = !send_watch;
+                                let mut disabled_now = false;
+
+                                if send_watch {
+                                    let frame = WireFrame::ProxyWatch {
+                                        target: pcb.addr().actor_id,
+                                        export_gen: pcb.export_gen(),
+                                    };
+                                    if conn.send_control_frame(&frame).is_ok() {
+                                        watch_flushed = true;
+                                    } else if conn.is_writes_disabled() {
+                                        disabled_now = true;
                                     }
                                 }
-                            }
 
-                            if !retired_now && *pending_kill {
-                                let frame = WireFrame::KillActor {
-                                    target_exported: pcb.addr().actor_id,
-                                    export_gen: pcb.export_gen(),
-                                };
-                                if conn.send_control_frame(&frame).is_ok() {
-                                    *pending_kill = false;
-                                } else if conn.is_writes_retired() {
-                                    retired_now = true;
-                                } else {
-                                    *pending_kill = false;
-                                }
-                            }
-
-                            let mut flushed_frames = 0usize;
-                            let mut flushed_bytes = 0usize;
-                            if !retired_now {
-                                while let Some(item) = queued.pop_front() {
-                                    let item_len = item.frame.len();
-                                    match conn.try_send_business_frame_or_return(
-                                        item.frame,
-                                        item.priority,
-                                    ) {
-                                        Ok(()) => {
-                                            flushed_frames += 1;
-                                            flushed_bytes += item_len;
-                                        }
-                                        Err((SendError::ProxyUnreachable, returned))
-                                            if conn.is_writes_retired() =>
+                                if !disabled_now {
+                                    let controls = std::mem::take(pending_controls);
+                                    let mut iter = controls.into_iter();
+                                    while let Some(ctrl) = iter.next() {
+                                        if conn.send_control_frame(&ctrl).is_err()
+                                            && conn.is_writes_disabled()
                                         {
-                                            queued.push_front(QueuedPreConnectFrame {
-                                                priority: item.priority,
-                                                frame: returned,
-                                                request_meta: item.request_meta,
-                                            });
-                                            retired_now = true;
+                                            pending_controls.push(ctrl);
+                                            pending_controls.extend(iter);
+                                            disabled_now = true;
                                             break;
                                         }
-                                        Err((err, _)) => {
-                                            flushed_frames += 1;
-                                            flushed_bytes += item_len;
-                                            log::trace!(
-                                                "pre-connect queued frame to {} dropped during promote: {err}",
-                                                pcb.addr()
-                                            );
-                                            if let Some((src_actor, msg_id)) = item.request_meta {
-                                                bounced_requests.push((
-                                                    src_actor,
-                                                    msg_id,
-                                                    item.priority,
-                                                    err.into_request_error(),
-                                                ));
+                                    }
+                                }
+
+                                if !disabled_now && *pending_kill {
+                                    let frame = WireFrame::KillActor {
+                                        target_exported: pcb.addr().actor_id,
+                                        export_gen: pcb.export_gen(),
+                                    };
+                                    if conn.send_control_frame(&frame).is_ok() {
+                                        *pending_kill = false;
+                                    } else if conn.is_writes_disabled() {
+                                        disabled_now = true;
+                                    } else {
+                                        *pending_kill = false;
+                                    }
+                                }
+
+                                let mut flushed_frames = 0usize;
+                                let mut flushed_bytes = 0usize;
+                                if !disabled_now {
+                                    while let Some(item) = queued.pop_front() {
+                                        let item_len = item.frame.len();
+                                        match conn.try_send_business_frame_or_return(
+                                            item.frame,
+                                            item.priority,
+                                        ) {
+                                            Ok(()) => {
+                                                flushed_frames += 1;
+                                                flushed_bytes += item_len;
+                                            }
+                                            Err((SendError::ProxyUnreachable, returned))
+                                                if conn.is_writes_disabled() =>
+                                            {
+                                                queued.push_front(QueuedPreConnectFrame {
+                                                    priority: item.priority,
+                                                    frame: returned,
+                                                    request_meta: item.request_meta,
+                                                });
+                                                disabled_now = true;
+                                                break;
+                                            }
+                                            Err((err, _)) => {
+                                                flushed_frames += 1;
+                                                flushed_bytes += item_len;
+                                                log::trace!(
+                                                    "pre-connect queued frame to {} dropped during promote: {err}",
+                                                    pcb.addr()
+                                                );
+                                                if let Some((src_actor, msg_id)) = item.request_meta
+                                                {
+                                                    bounced_requests.push((
+                                                        src_actor,
+                                                        msg_id,
+                                                        item.priority,
+                                                        err.into_request_error(),
+                                                    ));
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            if retired_now {
-                                *queued_bytes = queued_bytes.saturating_sub(flushed_bytes);
-                                if send_watch && watch_flushed {
-                                    st.watch_sent = true;
+                                if disabled_now {
+                                    *queued_bytes = queued_bytes.saturating_sub(flushed_bytes);
+                                    if send_watch && watch_flushed {
+                                        st.watch_sent = true;
+                                    }
+                                    if flushed_frames > 0 || flushed_bytes > 0 {
+                                        released_quota = Some((flushed_frames, flushed_bytes));
+                                    }
+                                    disabled_mid_flush_connecting = true;
+                                } else {
+                                    let total_bytes = *queued_bytes;
+                                    if send_watch {
+                                        st.watch_sent = true;
+                                    }
+                                    if !is_referenced {
+                                        check_gc_after_flush = true;
+                                    }
+                                    st.conn = ProxyConnState::Ready(Arc::clone(&conn));
+                                    pcb.is_routed_fast.store(false, Ordering::Release);
+                                    // Publish `ready_conn` strictly AFTER all pre-connect frames
+                                    // have been queued on `conn`!
+                                    pcb.set_ready_conn(Some(Arc::clone(&conn)));
+                                    released_quota = Some((flushed_frames, total_bytes));
+                                    wake_connecting = true;
                                 }
-                                if flushed_frames > 0 || flushed_bytes > 0 {
-                                    released_quota = Some((flushed_frames, flushed_bytes));
+                            }
+                            ProxyConnState::Ready(ref old_conn) => {
+                                // Never regress an existing `Ready` proxy back to an older
+                                // connection OR migrate across peer incarnations (`R2-BUG-02`)!
+                                if old_conn.peer_nonce() != conn.peer_nonce()
+                                    || new_seq <= old_conn.install_seq()
+                                    || old_conn.attempt_id() == conn.attempt_id()
+                                {
+                                    continue;
                                 }
-                                retired_mid_flush_connecting = true;
-                            } else {
-                                let total_bytes = *queued_bytes;
-                                if send_watch {
-                                    st.watch_sent = true;
-                                }
-                                if !is_referenced {
-                                    check_gc_after_flush = true;
-                                }
+                                touched = true;
                                 st.conn = ProxyConnState::Ready(Arc::clone(&conn));
                                 pcb.is_routed_fast.store(false, Ordering::Release);
-                                // Publish `ready_conn` strictly AFTER all pre-connect frames
-                                // have been queued on `conn`!
                                 pcb.set_ready_conn(Some(Arc::clone(&conn)));
-                                released_quota = Some((flushed_frames, total_bytes));
-                                wake_connecting = true;
-                            }
-                        }
-                        ProxyConnState::Ready(ref old_conn) => {
-                            // Never regress an existing `Ready` proxy back to an older
-                            // connection OR migrate across peer incarnations (`R2-BUG-02`)!
-                            if old_conn.peer_nonce() != conn.peer_nonce()
-                                || new_seq <= old_conn.install_seq()
-                                || old_conn.attempt_id() == conn.attempt_id()
-                            {
-                                continue;
-                            }
-                            touched = true;
-                            st.conn = ProxyConnState::Ready(Arc::clone(&conn));
-                            pcb.is_routed_fast.store(false, Ordering::Release);
-                            pcb.set_ready_conn(Some(Arc::clone(&conn)));
-                            let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
-                                || !st.monitors.is_empty()
-                                || !st.links.is_empty();
-                            if is_referenced && !st.unwatch_sent && !conn.is_closed() {
-                                st.watch_sent = true;
-                                let frame = WireFrame::ProxyWatch {
-                                    target: pcb.addr().actor_id,
-                                    export_gen: pcb.export_gen(),
-                                };
-                                if conn.send_control_frame(&frame).is_err()
-                                    && conn.is_writes_retired()
-                                {
-                                    reroute_watch = Some(frame);
+                                let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
+                                    || !st.monitors.is_empty()
+                                    || !st.links.is_empty();
+                                if is_referenced && !st.unwatch_sent && !conn.is_closed() {
+                                    st.watch_sent = true;
+                                    let frame = WireFrame::ProxyWatch {
+                                        target: pcb.addr().actor_id,
+                                        export_gen: pcb.export_gen(),
+                                    };
+                                    // `W2R3-B4`: Serialize rerouted `ProxyWatch` via
+                                    // `DeferredControl::watch` so it can NEVER overtake
+                                    // a concurrent `maybe_unwatch_and_gc` `ProxyUnwatch`.
+                                    if conn.send_control_frame(&frame).is_err()
+                                        && conn.is_writes_retired()
+                                    {
+                                        reroute_watch = Some(DeferredControl::watch(
+                                            self,
+                                            Some(conn.peer_nonce()),
+                                            pcb.addr().actor_id,
+                                            pcb.export_gen(),
+                                        ));
+                                    }
+                                } else if !is_referenced {
+                                    // `W2R2-B17`: Keep GC invariant consistent with `Routed -> Ready`.
+                                    check_gc_after_flush = true;
                                 }
-                            } else if !is_referenced {
-                                // `W2R2-B17`: Keep GC invariant consistent with `Routed -> Ready`.
-                                check_gc_after_flush = true;
                             }
-                        }
-                        ProxyConnState::Routed => {
-                            touched = true;
-                            let _ = pcb.bound_nonce.set(conn.peer_nonce());
-                            st.conn = ProxyConnState::Ready(Arc::clone(&conn));
-                            pcb.is_routed_fast.store(false, Ordering::Release);
-                            pcb.set_ready_conn(Some(Arc::clone(&conn)));
-                            let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
-                                || !st.monitors.is_empty()
-                                || !st.links.is_empty();
-                            if is_referenced && !st.unwatch_sent && !conn.is_closed() {
-                                st.watch_sent = true;
-                                let frame = WireFrame::ProxyWatch {
-                                    target: pcb.addr().actor_id,
-                                    export_gen: pcb.export_gen(),
-                                };
-                                if conn.send_control_frame(&frame).is_err()
-                                    && conn.is_writes_retired()
-                                {
-                                    reroute_watch = Some(frame);
+                            ProxyConnState::Routed => {
+                                touched = true;
+                                let _ = pcb.bound_nonce.set(conn.peer_nonce());
+                                st.conn = ProxyConnState::Ready(Arc::clone(&conn));
+                                pcb.is_routed_fast.store(false, Ordering::Release);
+                                pcb.set_ready_conn(Some(Arc::clone(&conn)));
+                                let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
+                                    || !st.monitors.is_empty()
+                                    || !st.links.is_empty();
+                                if is_referenced && !st.unwatch_sent && !conn.is_closed() {
+                                    st.watch_sent = true;
+                                    let frame = WireFrame::ProxyWatch {
+                                        target: pcb.addr().actor_id,
+                                        export_gen: pcb.export_gen(),
+                                    };
+                                    if conn.send_control_frame(&frame).is_err()
+                                        && conn.is_writes_retired()
+                                    {
+                                        reroute_watch = Some(DeferredControl::watch(
+                                            self,
+                                            Some(conn.peer_nonce()),
+                                            pcb.addr().actor_id,
+                                            pcb.export_gen(),
+                                        ));
+                                    }
+                                } else if !is_referenced {
+                                    check_gc_after_flush = true;
                                 }
-                            } else if !is_referenced {
-                                check_gc_after_flush = true;
                             }
+                            ProxyConnState::Closed(_) => {}
                         }
-                        ProxyConnState::Closed(_) => {}
                     }
                 }
-            }
 
-            if aborted_retired {
-                break;
-            }
-            if !touched {
-                continue;
-            }
-
-            if let Some((frames, bytes)) = released_quota {
-                self.release_connecting_quota(peer, frames, bytes);
-            }
-            if wake_connecting {
-                self.notify_connecting_space(peer);
-            }
-
-            // Bounce any failed pre-connect `Request` frames strictly outside `pcb.state`!
-            for (src_actor, msg_id, prio, req_err) in bounced_requests {
-                if let Some(dest) = src_actor {
-                    if dest == pcb.system().remote_manager().delegate_relay_id() {
-                        pcb.system()
-                            .remote_manager()
-                            .fail_delegate_relay_one(msg_id, req_err);
-                    } else {
-                        let _ = pcb.system().endpoint_dir().deliver_response(
-                            dest,
-                            crate::mailbox::ResponseEnvelope::new(msg_id, None, prio, Err(req_err)),
-                        );
-                    }
+                if aborted_retired {
+                    break;
                 }
-            }
-
-            // `W2R2-B3`: If `conn` retired mid-flush while draining `Connecting`,
-            // find the live same-nonce winner to continue flushing strictly in FIFO,
-            // or terminate `pcb` immediately if no live winner survived!
-            if retired_mid_flush_connecting || reroute_watch.is_some() {
-                let winner = pcb
-                    .system()
-                    .remote_manager()
-                    .get_connection_for_nonce(peer, conn.peer_nonce())
-                    .filter(|w| w.attempt_id() != conn.attempt_id() && !w.is_writes_disabled());
-                if let Some(w) = winner {
-                    if let Some(watch_frame) = reroute_watch {
-                        let _ = w.send_control_frame(&watch_frame);
-                    }
-                    need_winner_promotion = Some(w);
-                } else if retired_mid_flush_connecting {
-                    pcb.terminate(ExitReason::RemoteLinkUnreachable);
+                if !touched {
                     continue;
                 }
-            }
 
-            let mut terminated = false;
-            // `W2R2-B3`: Check `is_writes_disabled()` (not just `is_closed()`)
-            // so a retired draining socket whose replacement already crashed
-            // never strands a permanent zombie `Ready(retired_conn)` proxy!
-            if conn.is_writes_disabled() && need_winner_promotion.is_none() {
-                let still_same = {
-                    let st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
-                    matches!(&st.conn, ProxyConnState::Ready(cur) if cur.attempt_id() == conn.attempt_id())
-                };
-                if still_same {
-                    if let Some(w) = pcb
+                if let Some((frames, bytes)) = released_quota {
+                    self.release_connecting_quota(peer, frames, bytes);
+                }
+                if wake_connecting {
+                    self.notify_connecting_space(peer);
+                }
+
+                // Bounce any failed pre-connect `Request` frames strictly outside `pcb.state`!
+                for (src_actor, msg_id, prio, req_err) in bounced_requests {
+                    if let Some(dest) = src_actor {
+                        if dest == pcb.system().remote_manager().delegate_relay_id() {
+                            pcb.system()
+                                .remote_manager()
+                                .fail_delegate_relay_one(msg_id, req_err);
+                        } else {
+                            let _ = pcb.system().endpoint_dir().deliver_response(
+                                dest,
+                                crate::mailbox::ResponseEnvelope::new(
+                                    msg_id,
+                                    None,
+                                    prio,
+                                    Err(req_err),
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                let had_reroute_watch = reroute_watch.is_some();
+                let _ = pcb.dispatch_deferred_control(reroute_watch);
+
+                // `W2R2-B3` & `W2R3-B4`: If `conn` became write-disabled mid-flush
+                // while draining `Connecting` (or needed watch reroute), find the
+                // live same-nonce winner to continue flushing strictly in FIFO, or
+                // terminate `pcb` immediately if no live winner survived!
+                if disabled_mid_flush_connecting || had_reroute_watch {
+                    let winner = pcb
                         .system()
                         .remote_manager()
                         .get_connection_for_nonce(peer, conn.peer_nonce())
-                        .filter(|w| w.attempt_id() != conn.attempt_id() && !w.is_writes_disabled())
-                    {
+                        .filter(|w| w.attempt_id() != conn.attempt_id() && !w.is_writes_disabled());
+                    if let Some(w) = winner {
                         need_winner_promotion = Some(w);
-                    } else {
+                    } else if disabled_mid_flush_connecting {
                         pcb.terminate(ExitReason::RemoteLinkUnreachable);
-                        terminated = true;
+                        continue;
                     }
                 }
-            }
-            // `W2R2-B17`: Always run GC check if `!terminated && check_gc_after_flush`,
-            // even when `conn` closed after `pcb` had already upgraded to `conn2`.
-            if !terminated && check_gc_after_flush {
-                pcb.maybe_unwatch_and_gc();
-            }
-        }
 
-        if let Some(winner) = need_winner_promotion {
-            self.promote_connecting_for_peer(peer, winner);
+                let mut terminated = false;
+                // `W2R2-B3`: Check `is_writes_disabled()` (not just `is_closed()`)
+                // so a retired draining socket whose replacement already crashed
+                // never strands a permanent zombie `Ready(retired_conn)` proxy!
+                if conn.is_writes_disabled() && need_winner_promotion.is_none() {
+                    let still_same = {
+                        let st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
+                        matches!(&st.conn, ProxyConnState::Ready(cur) if cur.attempt_id() == conn.attempt_id())
+                    };
+                    if still_same {
+                        if let Some(w) = pcb
+                            .system()
+                            .remote_manager()
+                            .get_connection_for_nonce(peer, conn.peer_nonce())
+                            .filter(|w| {
+                                w.attempt_id() != conn.attempt_id() && !w.is_writes_disabled()
+                            })
+                        {
+                            need_winner_promotion = Some(w);
+                        } else {
+                            pcb.terminate(ExitReason::RemoteLinkUnreachable);
+                            terminated = true;
+                        }
+                    }
+                }
+                // `W2R2-B17`: Always run GC check if `!terminated && check_gc_after_flush`,
+                // even when `conn` closed after `pcb` had already upgraded to `conn2`.
+                if !terminated && check_gc_after_flush {
+                    pcb.maybe_unwatch_and_gc();
+                }
+            }
+
+            if let Some(winner) = need_winner_promotion {
+                conn = winner;
+            } else {
+                break;
+            }
         }
     }
 
@@ -4886,8 +5046,11 @@ impl ProxyRegistry {
                     conn: ProxyConnState::Ready(conn),
                     watch_sent: true,
                     unwatch_sent: false,
+                    closed_is_unpublish: false,
                     monitors: HashMap::new(),
                     links: HashMap::new(),
+                    peak_monitors: 0,
+                    peak_links: 0,
                     on_terminate: Vec::new(),
                 }),
             }
@@ -4900,6 +5063,10 @@ impl ProxyRegistry {
         wire: WireActorRef,
         reason: ExitReason,
     ) -> Arc<ProxyControlBlock> {
+        let is_unpublish = matches!(
+            &reason,
+            ExitReason::Failed(err) if err.code == ErrorCode::ActorUnpublished
+        );
         let proxy_gen = self.next_proxy_gen.fetch_add(1, Ordering::Relaxed);
         Arc::new_cyclic(|self_weak| {
             let weak_token: Weak<dyn ProxyToken> = self_weak.clone();
@@ -4927,8 +5094,11 @@ impl ProxyRegistry {
                     conn: ProxyConnState::Closed(reason),
                     watch_sent: false,
                     unwatch_sent: true,
+                    closed_is_unpublish: is_unpublish,
                     monitors: HashMap::new(),
                     links: HashMap::new(),
+                    peak_monitors: 0,
+                    peak_links: 0,
                     on_terminate: Vec::new(),
                 }),
             }
@@ -4990,7 +5160,7 @@ impl ProxyRegistry {
                 return None;
             }
             pcb.strong_refs.fetch_add(1, Ordering::Relaxed);
-            let deferred = pcb.ensure_watch_sent_locked(&mut st);
+            let deferred = pcb.ensure_watch_sent_locked(self, &mut st);
             (Arc::clone(pcb), deferred)
         };
         pcb.dispatch_deferred_control(deferred);
@@ -5561,16 +5731,12 @@ mod tests {
         // Model the exact gap between the last proxy's fetch_sub and
         // maybe_unwatch_and_gc acquiring the registry. An old unwatch is
         // already in flight for the same address and export generation.
-        registry
-            .pending_deferred_unwatches
-            .fetch_add(1, Ordering::SeqCst);
         assert_eq!(pcb.strong_refs.fetch_sub(1, Ordering::AcqRel), 1);
-        pcb.dispatch_deferred_control(Some((
+        pcb.dispatch_deferred_control(Some(super::DeferredControl::unwatch(
+            registry,
             Some(conn.peer_nonce()),
-            WireFrame::ProxyUnwatch {
-                target: addr.actor_id,
-                export_gen: pcb.export_gen,
-            },
+            addr.actor_id,
+            pcb.export_gen,
         )));
         pcb.strong_refs.fetch_add(1, Ordering::Relaxed);
         // Ping on the same control FIFO is a fence for the server's watcher set.
@@ -7067,7 +7233,6 @@ mod tests {
     #[tokio::test]
     async fn w2r2_b2_b3_b4_b7_b17_p3_proxy_regressions() {
         use std::sync::Mutex;
-        use std::sync::atomic::Ordering;
 
         use crate::AdvertisedEndpoint;
         use crate::codec::WireActorRef;
@@ -7207,18 +7372,14 @@ mod tests {
                 Some((ExportGeneration::INITIAL, false))
             );
             // Simulate a delayed deferred ProxyWatch arriving after GC!
-            sys_a
-                .remote_manager()
-                .proxy_registry()
-                .pending_deferred_watches
-                .fetch_add(1, Ordering::SeqCst);
-            assert!(pcb_b.dispatch_deferred_control(Some((
-                Some(conn_ab.peer_nonce()),
-                WireFrame::ProxyWatch {
-                    target: b_addr.actor_id,
-                    export_gen: ExportGeneration::INITIAL,
-                },
-            ))));
+            assert!(
+                pcb_b.dispatch_deferred_control(Some(super::DeferredControl::watch(
+                    sys_a.remote_manager().proxy_registry(),
+                    Some(conn_ab.peer_nonce()),
+                    b_addr.actor_id,
+                    ExportGeneration::INITIAL,
+                )))
+            );
             conn_ab
                 .measure_ping_rtt(Duration::from_secs(2))
                 .await
@@ -7511,6 +7672,297 @@ mod tests {
                     "W2R2-P3: empty ConnectingQuotasTable must shrink after >64 peak"
                 );
             }
+            sys.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn w2r3_b4_b5_b9_b10_b11_b14_proxy_regressions() {
+        use std::sync::atomic::Ordering;
+
+        use crate::AdvertisedEndpoint;
+        use crate::codec::WireActorRef;
+        use crate::config::{ActorSystemConfig, ConnectConfig, ListenConfig};
+        use crate::id::{ActorAddr, ActorId, ExportGeneration, MonitorId, NodeId};
+
+        // ── 1. `W2R3-B5`: Mid-flush-retired `Connecting` proxy with `st.watch_sent == true`
+        //    (A) suppresses a stale deferred `ProxyUnwatch` from an older generation, AND
+        //    (B) emits its own `ProxyUnwatch` when GC'd so server watcher never leaks!
+        {
+            let sys_a = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let sys_b = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let ep_b = sys_b
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            struct WatcherEchoActor;
+            impl Actor for WatcherEchoActor {
+                type Protocol = EchoProto;
+            }
+            impl HandlerDispatch for WatcherEchoActor {
+                const IS_SYNC: bool = true;
+                fn dispatch_sync(
+                    &mut self,
+                    _ctx: &mut Context<Self>,
+                    _payload: Payload<EchoProto>,
+                    _reply_route: Option<RawReplyRoute>,
+                ) {
+                }
+                async fn dispatch_async(
+                    &mut self,
+                    _ctx: &mut Context<Self>,
+                    _payload: Payload<EchoProto>,
+                    _reply_route: Option<RawReplyRoute>,
+                ) {
+                }
+            }
+            let b_actor = sys_b.spawn_ready(WatcherEchoActor).await.unwrap();
+            let b_addr = b_actor.addr();
+            sys_b.publish(b_actor, ep_b).await.unwrap();
+            let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+            let conn_ab = sys_a
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+
+            // Register server watcher as if mid-flush `ProxyWatch` already arrived on B
+            // (keyed by A's actual `instance_nonce` as observed on B's connection!).
+            assert!(
+                sys_b
+                    .remote_manager()
+                    .export_table()
+                    .add_proxy_watcher(
+                        b_addr.actor_id,
+                        ExportGeneration::INITIAL,
+                        sys_a.node_id(),
+                        Some(sys_a.instance_nonce()),
+                    )
+                    .unwrap()
+            );
+
+            let wire_b = WireActorRef {
+                addr: b_addr,
+                protocol_id: EchoProto::PROTOCOL_ID,
+                export_gen: ExportGeneration::INITIAL,
+                endpoint: ep_b,
+                advertised_host: None,
+            };
+            let (proxy_b, _) = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_or_create_connecting_proxy::<EchoProto>(
+                    &sys_a,
+                    wire_b,
+                    EchoProto::encode_variant,
+                )
+                .unwrap();
+            let pcb_b = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_existing(b_addr)
+                .unwrap();
+            // Simulate mid-flush retirement: `st.watch_sent = true` + `bound_nonce` set
+            // while `st.conn` remains `ProxyConnState::Connecting`!
+            let _ = pcb_b.bound_nonce.set(conn_ab.peer_nonce());
+            pcb_b.state.lock().unwrap().watch_sent = true;
+
+            // (A) Stale deferred `ProxyUnwatch` from an earlier proxy MUST be suppressed!
+            let reg_a = sys_a.remote_manager().proxy_registry();
+            assert!(
+                pcb_b.dispatch_deferred_control(Some(super::DeferredControl::unwatch(
+                    reg_a,
+                    Some(conn_ab.peer_nonce()),
+                    b_addr.actor_id,
+                    ExportGeneration::INITIAL,
+                )))
+            );
+            conn_ab
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(
+                sys_b
+                    .remote_manager()
+                    .export_table()
+                    .export_gen_and_has_watcher_for_test(b_addr.actor_id, sys_a.node_id()),
+                Some((ExportGeneration::INITIAL, true)),
+                "W2R3-B5: Connecting proxy with watch_sent==true must suppress stale deferred ProxyUnwatch"
+            );
+
+            // (B) Dropping last `ActorRef` MUST emit `ProxyUnwatch` and clean server watcher!
+            drop(proxy_b);
+            conn_ab
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(
+                sys_b
+                    .remote_manager()
+                    .export_table()
+                    .export_gen_and_has_watcher_for_test(b_addr.actor_id, sys_a.node_id()),
+                Some((ExportGeneration::INITIAL, false)),
+                "W2R3-B5: GC of Connecting proxy with watch_sent==true must emit ProxyUnwatch"
+            );
+            assert_eq!(reg_a.pending_deferred_unwatches.load(Ordering::SeqCst), 0);
+            drop(pcb_b);
+            sys_a.shutdown().await.unwrap();
+            sys_b.shutdown().await.unwrap();
+        }
+
+        // ── 2. `W2R3-B9`: Replacing a monitor callback whose `Drop` panics MUST
+        //    dispatch deferred `ProxyWatch` first AND leave `pending_deferred_watches == 0`!
+        {
+            struct PanicOnDrop;
+            impl Drop for PanicOnDrop {
+                fn drop(&mut self) {
+                    panic!("injected monitor callback drop panic for W2R3-B9");
+                }
+            }
+            let cfg_a = ActorSystemConfig {
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            let sys_a = ActorSystem::new(cfg_a).unwrap();
+            let reg = sys_a.remote_manager().proxy_registry();
+            let wire = WireActorRef {
+                addr: ActorAddr::new(NodeId::new(999_111), ActorId::new(88)),
+                protocol_id: EchoProto::PROTOCOL_ID,
+                export_gen: ExportGeneration::INITIAL,
+                endpoint: AdvertisedEndpoint::tcp("127.0.0.1:9".parse().unwrap()),
+                advertised_host: None,
+            };
+            let pcb = reg.allocate_routed_pcb::<EchoProto>(&sys_a, wire);
+            // Put `watch_sent = false` so `ensure_watch_sent_locked` returns `DeferredControl::watch`.
+            pcb.state.lock().unwrap().watch_sent = false;
+            let guard = PanicOnDrop;
+            let mon_id = MonitorId::new(1);
+            pcb.state.lock().unwrap().monitors.insert(
+                mon_id,
+                super::ProxyMonitorEntry::Callback {
+                    priority: Priority::Normal,
+                    cb: Box::new(move |_, _| {
+                        let _ = &guard;
+                    }),
+                },
+            );
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pcb.install_monitor_callback(mon_id, Priority::Normal, Box::new(|_, _| {}));
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(
+                reg.pending_deferred_watches.load(Ordering::SeqCst),
+                0,
+                "W2R3-B9: panicking replaced callback Drop must NEVER leak pending_deferred_watches"
+            );
+            assert!(
+                pcb.state.lock().unwrap().watch_sent,
+                "W2R3-B9: ProxyWatch must have been dispatched before dropping replaced callback"
+            );
+            // Clean up without panicking.
+            pcb.remove_monitor_entry(mon_id);
+            sys_a.shutdown().await.unwrap();
+        }
+
+        // ── 3. `W2R3-B10` & `W2R3-B14`: Tombstone-safe shrink on `ProxyState::{monitors, links}`
+        //    and `ConnectingQuotasTable` sparse shrink + explicit `waiters` cleanup!
+        {
+            let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let reg = sys.remote_manager().proxy_registry();
+
+            // `W2R3-B10`: Burst `ProxyState::monitors` and `ProxyState::links` to exact
+            // `hashbrown` full-bucket fill (`112` entries -> `128` buckets, `growth_left == 0`),
+            // then remove all -> MUST shrink to `capacity() == 0`!
+            let wire = WireActorRef {
+                addr: ActorAddr::new(NodeId::new(888_222), ActorId::new(77)),
+                protocol_id: EchoProto::PROTOCOL_ID,
+                export_gen: ExportGeneration::INITIAL,
+                endpoint: AdvertisedEndpoint::tcp("127.0.0.1:9".parse().unwrap()),
+                advertised_host: None,
+            };
+            let (_aref, _) = reg
+                .get_or_create_connecting_proxy::<EchoProto>(&sys, wire, EchoProto::encode_variant)
+                .unwrap();
+            let pcb = reg
+                .get_existing(ActorAddr::new(NodeId::new(888_222), ActorId::new(77)))
+                .unwrap();
+            for i in 1..=112u64 {
+                pcb.install_monitor_callback(
+                    MonitorId::new(i),
+                    Priority::Normal,
+                    Box::new(|_, _| {}),
+                );
+                assert!(
+                    pcb.add_link(ActorAddr::new(sys.node_id(), ActorId::new(1000 + i)), 1)
+                        .is_none()
+                );
+            }
+            for i in 1..=112u64 {
+                assert!(pcb.remove_monitor_entry(MonitorId::new(i)));
+                pcb.remove_link_if_gen(ActorAddr::new(sys.node_id(), ActorId::new(1000 + i)), 1);
+            }
+            {
+                let st = pcb.state.lock().unwrap();
+                assert_eq!(
+                    st.monitors.capacity(),
+                    0,
+                    "W2R3-B10: ProxyState::monitors must shrink after tombstone-heavy full-bucket drain"
+                );
+                assert_eq!(
+                    st.links.capacity(),
+                    0,
+                    "W2R3-B10: ProxyState::links must shrink after tombstone-heavy full-bucket drain"
+                );
+            }
+
+            // `W2R3-B10`: Sparse shrink on `ConnectingQuotasTable` after exact full-bucket
+            // fill (`1_792` entries -> `2_048` buckets, `growth_left == 0`) down to 10 entries!
+            for i in 0..1_792u64 {
+                let peer = NodeId::new(50_000 + i);
+                assert!(reg.try_reserve_connecting_quota(peer, 16, 4, 1024));
+            }
+            for i in 10..1_792u64 {
+                let peer = NodeId::new(50_000 + i);
+                reg.release_connecting_quota(peer, 1, 16);
+            }
+            {
+                let q = reg.connecting_quotas.lock().unwrap();
+                assert_eq!(q.map.len(), 10);
+                // Before `W2R3-B10`, `hashbrown` tombstones left `q.peak == 1_792`
+                // and `q.map.capacity() == 10` (choked 2,048-bucket table). After
+                // `W2R3-B10`, `shrink_to` rehashes to a clean `<= 1_024` bucket table!
+                assert!(
+                    q.peak <= 1_024 && q.map.capacity() <= 1_024 && q.map.capacity() > 10,
+                    "W2R3-B10: ConnectingQuotasTable sparse shrink must fire despite tombstones (peak={}, cap={})",
+                    q.peak,
+                    q.map.capacity()
+                );
+            }
+            for i in 0..10u64 {
+                reg.release_connecting_quota(NodeId::new(50_000 + i), 1, 16);
+            }
+
+            // `W2R3-B14`: Explicit `waiters` count prevents orphaned zero-quota entries
+            // when `notify_connecting_space` runs concurrently with `ConnectingSpaceSlotGuard::drop`!
+            let waiter_peer = NodeId::new(777_999);
+            let guard = reg.connecting_space_slot(waiter_peer);
+            reg.notify_connecting_space(waiter_peer);
+            assert!(
+                reg.connecting_quotas
+                    .lock()
+                    .unwrap()
+                    .map
+                    .contains_key(&waiter_peer)
+            );
+            drop(guard);
+            assert!(
+                !reg.connecting_quotas
+                    .lock()
+                    .unwrap()
+                    .map
+                    .contains_key(&waiter_peer),
+                "W2R3-B14: dropping last ConnectingSpaceSlotGuard must remove idle zero-quota entry"
+            );
+
             sys.shutdown().await.unwrap();
         }
     }

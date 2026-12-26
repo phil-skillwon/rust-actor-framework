@@ -1592,9 +1592,12 @@ async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: Transpor
     let write_timeout = handle.sys.config().connection_timeout;
 
     // Hoist `close_wake` registration outside the hot loop (zero per-batch Notify lock).
+    // `W2R3-B13`: Pair `SeqCst` Dekker fence with `ConnectionHandle::close()` so
+    // weak-memory CPUs (ARM64) cannot reorder `enable()` after `handle.is_closed()`.
     let close_notified = handle.close_wake.notified();
     tokio::pin!(close_notified);
     close_notified.as_mut().enable();
+    std::sync::atomic::fence(Ordering::SeqCst);
 
     loop {
         if handle.is_closed() {
@@ -2409,9 +2412,12 @@ async fn run_reader_loop(
     let mut next_ping_seq: u64 = 1;
 
     // Hoist `close_wake` registration outside the reader loop (zero per-frame Notify lock).
+    // `W2R3-B13`: Pair `SeqCst` Dekker fence with `ConnectionHandle::close()` so
+    // weak-memory CPUs (ARM64) cannot reorder `enable()` after `handle.is_closed()`.
     let close_notified = handle.close_wake.notified();
     tokio::pin!(close_notified);
     close_notified.as_mut().enable();
+    std::sync::atomic::fence(Ordering::SeqCst);
 
     let (close_reason, close_writes_before_drain, revoke_offloads_immediately): (
         ActorError,

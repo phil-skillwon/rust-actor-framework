@@ -227,11 +227,11 @@ impl ResponseEndpoint for ScopedEndpointTarget {
     fn fail_requests_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: crate::request::pending::PeerRequestFailScope,
         error: RequestError,
     ) {
         if let (Some(inbox), Some(req)) = (self.inbox.upgrade(), self.requester.upgrade()) {
-            for id in req.pending_ids_for_peer_incarnation(peer, old_nonce) {
+            for id in req.pending_ids_for_peer_incarnation(peer, scope) {
                 inbox.push_response(ResponseEnvelope::new(
                     id,
                     None,

@@ -60,6 +60,10 @@ pub mod frame_flags {
     /// outbound half (`R3-BUG-05`), distinguishing symmetric `unlink` from
     /// 1-direction `cancel_my_outbound` cleanup.
     pub const LINK_REVOKE_BOTH: u8 = 1 << 4;
+    /// `LinkExited` carries an optional trailing `export_gen: u32` (set on
+    /// `ActorUnpublished` revocations so clients discard stale unpublish
+    /// notifications for a superseded `ExportGeneration`, `W2-B9`).
+    pub const LINK_HAS_EXPORT_GEN: u8 = 1 << 5;
 }
 
 /// Wire protocol frame opcodes (17 active kinds + `0xFF ReservedRouted`, SPEC §12.2 / Q76).
@@ -441,6 +445,9 @@ pub enum WireFrame {
         source_actor: ActorId,
         target_actor: ActorId,
         reason: ExitReason,
+        /// Optional `ExportGeneration` carried on `ActorUnpublished` revocations
+        /// (encoded iff `frame_flags::LINK_HAS_EXPORT_GEN` is set, `W2-B9`).
+        export_gen: Option<ExportGeneration>,
     },
     KillActor {
         target_exported: ActorId,
@@ -1132,6 +1139,13 @@ impl WireFrame {
                     0
                 }
             }
+            Self::LinkExited { export_gen, .. } => {
+                if export_gen.is_some() {
+                    frame_flags::LINK_HAS_EXPORT_GEN
+                } else {
+                    0
+                }
+            }
             Self::Routed(r) => r.inner_flags,
             _ => 0,
         }
@@ -1252,12 +1266,17 @@ impl WireFrame {
                 source_actor,
                 target_actor,
                 reason,
+                export_gen,
             } => {
                 wire_buf::write_fixed_with(dst, 16, |w| {
                     w.put_u64_le(source_actor.as_u64());
                     w.put_u64_le(target_actor.as_u64());
                 });
                 reason.wire_encode(dst, ctx)?;
+                if let Some(eg) = export_gen {
+                    ctx.check_additional_budget(dst, 4)?;
+                    wire_buf::put_u32_le(dst, eg.as_u32());
+                }
             }
             Self::KillActor {
                 target_exported,
@@ -1432,6 +1451,103 @@ impl WireFrame {
         };
         let body_slice = encoded_inner.slice(FRAME_HEADER_LEN..);
         Ok((inner_hdr.kind, inner_hdr.priority(), outer_hdr, body_slice))
+    }
+
+    /// Wraps an already-encoded segmented inner wire frame
+    /// (`header = [8B FrameHeader][inner_body_prefix]`, `tail = detached Bytes`)
+    /// into a zero-copy `ReservedRouted (0xFF)` segmented pair
+    /// `(routed_header, tail)` without copying `tail` (`W2-P4`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn split_segmented_for_routed(
+        origin_node: NodeId,
+        final_node: NodeId,
+        hop_ttl: u8,
+        header: Bytes,
+        tail: Bytes,
+        max_frame_size: usize,
+    ) -> Result<(FrameKind, Priority, Bytes, Bytes), (ActorError, Bytes, Bytes)> {
+        if header.len() < FRAME_HEADER_LEN {
+            return Err((
+                ActorError::new(ErrorCode::SerializationFailed),
+                header,
+                tail,
+            ));
+        }
+        let mut hdr_arr = [0u8; FRAME_HEADER_LEN];
+        hdr_arr.copy_from_slice(&header[..FRAME_HEADER_LEN]);
+        let inner_hdr = match FrameHeader::decode_and_validate(&hdr_arr, max_frame_size) {
+            Ok(h) => h,
+            Err(e) => return Err((e, header, tail)),
+        };
+        let prefix_len = header.len() - FRAME_HEADER_LEN;
+        let Some(body_len) = prefix_len.checked_add(tail.len()) else {
+            return Err((ActorError::new(ErrorCode::FrameTooLarge), header, tail));
+        };
+        if body_len != inner_hdr.payload_len as usize {
+            return Err((
+                ActorError::with_message(
+                    ErrorCode::SerializationFailed,
+                    format!(
+                        "split_segmented_for_routed inner payload length mismatch: header={}, actual={body_len}",
+                        inner_hdr.payload_len,
+                    ),
+                ),
+                header,
+                tail,
+            ));
+        }
+        let outer_hdr = match Self::encode_routed_outer_header(
+            origin_node,
+            final_node,
+            hop_ttl,
+            inner_hdr.kind,
+            inner_hdr.flags,
+            body_len,
+            max_frame_size,
+        ) {
+            Ok(h) => h,
+            Err(e) => return Err((e, header, tail)),
+        };
+        let mut routed_hdr = BytesMut::with_capacity(Self::ROUTED_OUTER_HEADER_LEN + prefix_len);
+        routed_hdr.extend_from_slice(&outer_hdr);
+        routed_hdr.extend_from_slice(&header[FRAME_HEADER_LEN..]);
+        Ok((
+            inner_hdr.kind,
+            inner_hdr.priority(),
+            routed_hdr.freeze(),
+            tail,
+        ))
+    }
+
+    /// Returns `true` if `routed` carries a control/response frame OR a
+    /// `Request`/`OneWay` targeting reserved local system services
+    /// (`REGISTRY_SERV` / `SPAWN_SERV`), so intermediate relays forward it on
+    /// the unbounded control lane (`W2-B13`).
+    #[inline]
+    pub(crate) fn peek_routed_is_control(routed: &RoutedFrame) -> bool {
+        if routed.inner_kind.is_control_or_response() {
+            return true;
+        }
+        let b = routed.inner_payload.as_ref();
+        let dest_off = match routed.inner_kind {
+            FrameKind::Request => 8,
+            FrameKind::OneWay => {
+                if (routed.inner_flags & frame_flags::HAS_SOURCE_NODE) != 0 {
+                    16
+                } else {
+                    8
+                }
+            }
+            _ => return false,
+        };
+        if b.len() < dest_off + 8 {
+            return false;
+        }
+        let Ok(raw) = b[dest_off..dest_off + 8].try_into() else {
+            return false;
+        };
+        let dest_actor = ActorId::new(u64::from_le_bytes(raw));
+        dest_actor == ActorId::REGISTRY_SERV || dest_actor == ActorId::SPAWN_SERV
     }
 
     /// Peeks `(source_actor, dest_actor, business_payload_len)` from a final-hop
@@ -1843,11 +1959,17 @@ impl WireFrame {
                 let source_actor = ActorId::new(r.get_u64_le());
                 let target_actor = ActorId::new(r.get_u64_le());
                 let reason = ExitReason::wire_decode(&mut src, ctx)?;
+                let export_gen = if (header.flags & frame_flags::LINK_HAS_EXPORT_GEN) != 0 {
+                    Some(ExportGeneration::new(wire_buf::get_u32_le(&mut src)?))
+                } else {
+                    None
+                };
                 ensure_no_trailing_bytes(src, header.kind)?;
                 Self::LinkExited {
                     source_actor,
                     target_actor,
                     reason,
+                    export_gen,
                 }
             }
             FrameKind::KillActor => {
@@ -2676,6 +2798,13 @@ mod tests {
                 source_actor: ActorId::new(30),
                 target_actor: ActorId::new(40),
                 reason: ExitReason::RemoteLinkUnreachable,
+                export_gen: None,
+            },
+            WireFrame::LinkExited {
+                source_actor: ActorId::new(30),
+                target_actor: ActorId::new(40),
+                reason: ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
+                export_gen: Some(ExportGeneration::new(7)),
             },
             WireFrame::KillActor {
                 target_exported: ActorId::new(30),
@@ -2683,7 +2812,7 @@ mod tests {
             },
             WireFrame::CancelSpawn { spawn_id: 987_654 },
         ];
-        assert_eq!(frames.len(), 18);
+        assert_eq!(frames.len(), 19);
 
         // Encode all 17 frames back-to-back into a single wire byte stream
         let mut wire = BytesMut::new();

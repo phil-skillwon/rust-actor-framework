@@ -1403,6 +1403,47 @@ impl ControlBlockHeader {
         }
     }
 
+    /// Combined `detach_on_terminate` + `suppress_queued_linked_exit` under a
+    /// single `lifecycle_mu` acquisition (`W2-P6`), dropping any detached
+    /// termination callback strictly outside `lifecycle_mu`.
+    #[cfg(feature = "remote")]
+    pub(crate) fn detach_on_terminate_and_suppress_linked_exit(
+        &self,
+        id: AttachmentId,
+        source: ActorAddr,
+    ) -> bool {
+        if self.phase() == ActorPhase::Terminated {
+            return false;
+        }
+        let removed = {
+            let mut guard = self
+                .lifecycle_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut detached = None;
+            if guard.terminated_reason.is_none()
+                && let Some(att) = guard.attachments.as_mut()
+            {
+                if !id.is_none() {
+                    detached = att.on_terminate.remove(id);
+                }
+                if let Some(rare) = att.rare.as_mut()
+                    && let Some(pending_count) = rare.pending_linked_exits.remove(&source)
+                    && pending_count > 0
+                {
+                    *rare.suppressed_linked_exits.entry(source).or_insert(0) += pending_count;
+                }
+            }
+            detached
+        };
+        if let Some(cb) = removed {
+            drop(cb);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Records a newly queued `ControlSignal::LinkedExit` from `source` so a
     /// subsequent `unlink` before the actor pops it can suppress it cleanly.
     #[cfg(feature = "remote")]
@@ -1598,6 +1639,19 @@ impl LocalWeakHeader {
 
     #[cfg(feature = "remote")]
     #[inline]
+    pub(crate) fn record_queued_linked_exit(&self, source: ActorAddr) {
+        self.header().record_queued_linked_exit(source);
+    }
+
+    #[cfg(feature = "remote")]
+    #[inline]
+    pub(crate) fn push_linked_exit_pre_recorded(&self, exit: Exit) {
+        self.push_control(ControlSignal::LinkedExit(exit));
+    }
+
+    #[cfg(feature = "remote")]
+    #[inline]
+    #[allow(dead_code)]
     pub(crate) fn push_linked_exit(&self, exit: Exit) {
         self.header().record_queued_linked_exit(exit.source);
         self.push_control(ControlSignal::LinkedExit(exit));
@@ -1607,6 +1661,17 @@ impl LocalWeakHeader {
     #[inline]
     pub(crate) fn suppress_queued_linked_exit(&self, source: ActorAddr) {
         self.header().suppress_queued_linked_exit(source);
+    }
+
+    #[cfg(feature = "remote")]
+    #[inline]
+    pub(crate) fn detach_on_terminate_and_suppress_linked_exit(
+        &self,
+        id: AttachmentId,
+        source: ActorAddr,
+    ) -> bool {
+        self.header()
+            .detach_on_terminate_and_suppress_linked_exit(id, source)
     }
 
     /// Attaches a one-shot termination callback via a weak header (fires

@@ -371,7 +371,7 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
         #[cfg(feature = "remote")]
         let mid_res = {
             let expected_nonce = target
-                .try_remote_pcb()
+                .as_remote_pcb()
                 .and_then(|pcb| pcb.bound_peer_nonce());
             requester.allocate_with_nonce(
                 QuotaClass::User,
@@ -502,7 +502,7 @@ impl<'c, M> BlockingMailBuilder<'c, M> {
             #[cfg(feature = "remote")]
             let alloc_res = {
                 let expected_nonce = target
-                    .try_remote_pcb()
+                    .as_remote_pcb()
                     .and_then(|pcb| pcb.bound_peer_nonce());
                 requester.allocate_with_nonce(
                     QuotaClass::User,
@@ -783,7 +783,7 @@ impl<'c, M> BlockingDelayedMailBuilder<'c, M> {
         #[cfg(feature = "remote")]
         let mid_res = {
             let expected_nonce = target
-                .try_remote_pcb()
+                .as_remote_pcb()
                 .and_then(|pcb| pcb.bound_peer_nonce());
             requester.allocate_with_nonce(
                 QuotaClass::Scheduled,

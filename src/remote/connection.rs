@@ -613,28 +613,36 @@ impl ConnectionHandle {
 
     /// Enqueues a relayed control/response [`OutboundFrame`] onto the control
     /// lane WITHOUT closing this egress connection if saturated, enforcing the
-    /// 50% relay soft cap atomically inside the CAS reservation (`REM-B15`).
-    pub(crate) fn try_send_relayed_control_outbound(
+    /// 50% relay soft cap atomically inside the CAS reservation (`REM-B15`) and
+    /// returning `frame` on error for zero-clone retry on write retirement (`W2-P5`).
+    pub(crate) fn try_send_relayed_control_outbound_or_return(
         &self,
         frame: OutboundFrame,
-    ) -> Result<(), SendError> {
+    ) -> Result<(), (SendError, OutboundFrame)> {
         let Some(_enq) = EnqueueGuard::try_enter(self) else {
-            return Err(SendError::ProxyUnreachable);
+            return Err((SendError::ProxyUnreachable, frame));
         };
         let len = frame.len();
         let soft_max_frames = (self.max_control_frames / 2).max(1);
         let soft_max_bytes = (self.max_control_bytes / 2).max(1);
         if !self.try_reserve_control_budget_capped(len, soft_max_frames, soft_max_bytes) {
-            return Err(SendError::WriteQueueFull);
+            return Err((SendError::WriteQueueFull, frame));
         }
         if let Err(err) = self.control_queue.push(frame) {
             self.release_control_budget(1, len);
-            let _ = err.into_inner();
-            return Err(SendError::ProxyUnreachable);
+            return Err((SendError::ProxyUnreachable, err.into_inner()));
         }
         crate::telemetry::record_remote_frame("tx", "control", len);
         self.wake_writer_if_sleeping();
         Ok(())
+    }
+
+    pub(crate) fn try_send_relayed_control_outbound(
+        &self,
+        frame: OutboundFrame,
+    ) -> Result<(), SendError> {
+        self.try_send_relayed_control_outbound_or_return(frame)
+            .map_err(|(e, _)| e)
     }
 
     #[allow(dead_code)]
@@ -982,6 +990,7 @@ impl ConnectionHandle {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn try_send_business_bytes_or_return(
         &self,
         bytes: Bytes,
@@ -996,6 +1005,7 @@ impl ConnectionHandle {
     ///
     /// Immediately returns `Err(SendError::WriteQueueFull)` if either limit
     /// would be exceeded — never blocks or awaits!
+    #[cfg(test)]
     pub(crate) fn try_send_business_bytes(
         &self,
         bytes: Bytes,
@@ -1025,16 +1035,19 @@ impl ConnectionHandle {
 
     /// Retires outbound writes (half-close FIN after flushing queued frames),
     /// waits up to `grace` for `run_reader_loop` to observe peer EOF and close
-    /// naturally, then forces full local close if still open.
+    /// naturally (or for `RemoteManager::shutdown()` / full system shutdown to
+    /// close this handle immediately, `W2-B11`), then forces full local close.
     pub(crate) async fn retire_writes_and_drain(&self, grace: Duration) {
         self.retire_writes();
-        if self.is_closed() {
+        if self.is_closed() || self.sys.is_fully_shutdown() {
+            self.close();
             return;
         }
         let notified = self.close_wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if self.is_closed() {
+        if self.is_closed() || self.sys.is_fully_shutdown() {
+            self.close();
             return;
         }
         let _ = tokio::time::timeout(grace, notified).await;

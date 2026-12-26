@@ -492,7 +492,7 @@ impl<P: Protocol> ActorRef<P> {
             #[cfg(feature = "remote")]
             ActorRefRepr::Remote(remote) => {
                 remote
-                    .pcb()
+                    .as_pcb()
                     .install_monitor_from_actor(watcher, monitor_id, priority);
             }
         }
@@ -505,9 +505,7 @@ impl<P: Protocol> ActorRef<P> {
         match &self.repr {
             ActorRefRepr::Local(local) => MonitorTarget::Local(local.weak_header()),
             #[cfg(feature = "remote")]
-            ActorRefRepr::Remote(remote) => {
-                MonitorTarget::Remote(std::sync::Arc::downgrade(&remote.pcb()))
-            }
+            ActorRefRepr::Remote(remote) => MonitorTarget::Remote(remote.downgrade_pcb()),
         }
     }
 
@@ -528,7 +526,7 @@ impl<P: Protocol> ActorRef<P> {
             #[cfg(feature = "remote")]
             ActorRefRepr::Remote(remote) => {
                 remote
-                    .pcb()
+                    .as_pcb()
                     .install_monitor_callback(monitor_id, priority, callback);
             }
         }
@@ -547,13 +545,24 @@ impl<P: Protocol> ActorRef<P> {
         }
     }
 
-    /// Returns `Some(WireActorRef)` if this handle is a remote proxy.
+    /// Returns `Some(WireActorRef)` if this handle is a remote proxy (zero atomic
+    /// refcount churn via `as_pcb`, `W2-P1`).
     #[cfg(feature = "remote")]
     #[inline]
     pub(crate) fn remote_wire_actor_ref(&self) -> Option<crate::codec::WireActorRef> {
         match &self.repr {
             ActorRefRepr::Local(_) => None,
-            ActorRefRepr::Remote(remote) => Some(remote.pcb().wire_actor_ref()),
+            ActorRefRepr::Remote(remote) => Some(remote.as_pcb().wire_actor_ref()),
+        }
+    }
+
+    /// Borrows `&ProxyControlBlock` with zero atomic refcount churn (`W2-P1`).
+    #[cfg(feature = "remote")]
+    #[inline]
+    pub(crate) fn as_remote_pcb(&self) -> Option<&ProxyControlBlock> {
+        match &self.repr {
+            ActorRefRepr::Local(_) => None,
+            ActorRefRepr::Remote(remote) => Some(remote.as_pcb()),
         }
     }
 

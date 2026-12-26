@@ -163,11 +163,11 @@ impl ResponseEndpoint for ClientEndpointTarget {
     fn fail_requests_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: crate::request::pending::PeerRequestFailScope,
         error: RequestError,
     ) {
         if let Some(client) = self.0.upgrade() {
-            client.fail_requests_for_peer_incarnation(peer, old_nonce, error);
+            client.fail_requests_for_peer_incarnation(peer, scope, error);
         }
     }
 
@@ -455,7 +455,7 @@ impl AsyncClientInner {
     fn fail_requests_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: crate::request::pending::PeerRequestFailScope,
         error: RequestError,
     ) {
         let mut wakers = Vec::new();
@@ -465,7 +465,7 @@ impl AsyncClientInner {
             for slot in shard.values_mut() {
                 if slot.expected_peer != Some(peer)
                     || slot.outcome.is_some()
-                    || matches!((old_nonce, slot.expected_peer_nonce), (Some(old), Some(exp)) if exp != old)
+                    || !scope.matches(slot.expected_peer_nonce)
                 {
                     continue;
                 }
@@ -1519,7 +1519,7 @@ impl<'a, M> ClientMailBuilder<'a, M> {
             Some(target_addr.node_id),
             #[cfg(feature = "remote")]
             target
-                .try_remote_pcb()
+                .as_remote_pcb()
                 .and_then(|pcb| pcb.bound_peer_nonce()),
         ) {
             Ok(id) => id,
@@ -1643,7 +1643,7 @@ impl<'a, M> ClientMailBuilder<'a, M> {
                 Some(target_addr.node_id),
                 #[cfg(feature = "remote")]
                 target
-                    .try_remote_pcb()
+                    .as_remote_pcb()
                     .and_then(|pcb| pcb.bound_peer_nonce()),
             ) {
                 Ok(mid) => allocated.ids.push_back(mid),
@@ -1905,7 +1905,7 @@ impl<'a, M> ClientDelayedMailBuilder<'a, M> {
             Some(target_addr.node_id),
             #[cfg(feature = "remote")]
             target
-                .try_remote_pcb()
+                .as_remote_pcb()
                 .and_then(|pcb| pcb.bound_peer_nonce()),
         ) {
             Ok(id) => id,

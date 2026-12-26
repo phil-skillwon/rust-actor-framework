@@ -296,8 +296,8 @@ async fn run_probe_task<P: Protocol>(
                 ControlSignal::Unreachable => unreachable_shutdown = true,
                 ControlSignal::Quit(r) => break 'run r,
                 ControlSignal::UserShutdown => draining = true,
-                ControlSignal::LinkedExit(exit) => {
-                    let _ = anchor.header().accept_linked_exit(exit.source);
+                ControlSignal::LinkedExit(seq, exit) => {
+                    let _ = anchor.header().accept_linked_exit(exit.source, seq);
                 }
                 ControlSignal::NodeDown(_, _) => {}
             }
@@ -371,8 +371,8 @@ async fn run_probe_task<P: Protocol>(
                         ControlSignal::Unreachable => {}
                         ControlSignal::Quit(r) => break 'run r,
                         ControlSignal::UserShutdown => draining = true,
-                        ControlSignal::LinkedExit(exit) => {
-                            let _ = anchor.header().accept_linked_exit(exit.source);
+                        ControlSignal::LinkedExit(seq, exit) => {
+                            let _ = anchor.header().accept_linked_exit(exit.source, seq);
                         }
                         ControlSignal::NodeDown(_, _) => {}
                     }

@@ -1310,20 +1310,21 @@ impl SpawnServ {
         }
 
         let mgr = sys.remote_manager();
-        let direct_conn = mgr.get_connection(peer_node_id);
-        let peer_nonce = if let Some(ref conn) = direct_conn {
-            Some(conn.peer_nonce())
-        } else if sys.config().allow_indirect_routing
-            && mgr
-                .get_routed_next_hop_connection(sys, peer_node_id)
-                .is_some()
+        // `W2R2-B9`: Single atomic direct-vs-indirect resolution eliminates
+        // spurious `NoRouteToReceivingNode` on live direct peers.
+        let (direct_conn, peer_nonce) = match mgr.resolve_direct_or_indirect_hop(sys, peer_node_id)
         {
-            None
-        } else {
-            return Err(ActorError::with_message(
-                ErrorCode::NoRouteToReceivingNode,
-                format!("no active connection or static route to node {peer_node_id}"),
-            ));
+            Some(crate::remote::manager::HopTarget::Direct(conn)) => {
+                let nonce = conn.peer_nonce();
+                (Some(conn), Some(nonce))
+            }
+            Some(crate::remote::manager::HopTarget::Indirect(_)) => (None, None),
+            None => {
+                return Err(ActorError::with_message(
+                    ErrorCode::NoRouteToReceivingNode,
+                    format!("no active connection or static route to node {peer_node_id}"),
+                ));
+            }
         };
 
         let remaining = match deadline {
@@ -1897,50 +1898,57 @@ async fn run_spawn_coordinator(
 
     let write_timeout = sys.config().remote_spawn_response_write_timeout;
     let write_deadline = tokio::time::Instant::now().checked_add(write_timeout);
-    let direct_reply_conn = match key.peer_nonce {
-        Some(nonce) => sys
-            .remote_manager()
-            .get_connection_for_nonce(key.peer, nonce),
-        None => sys
-            .remote_manager()
-            .get_connection(key.peer)
-            .filter(|c| !c.is_closed()),
-    };
-    let write_outcome = if let Some(conn) = direct_reply_conn {
-        let first = conn
-            .send_control_frame_confirmed_until(&resp_frame, write_timeout, &mut cancel_rx)
-            .await;
-        // Only retry on a superseding connection when the retired socket failed
-        // with `RemoteLinkUnreachable` (never after `RequestTimeout` / cancel),
-        // bounded strictly by the remaining total deadline (`W1R2-B2`).
-        if matches!(&first, Err(e) if e.code == ErrorCode::RemoteLinkUnreachable)
-            && conn.is_writes_retired()
-            && cancel_rx.borrow().is_none()
-        {
-            let rem_timeout = match write_deadline {
-                Some(d) => d.saturating_duration_since(tokio::time::Instant::now()),
-                None => write_timeout,
-            };
-            if !rem_timeout.is_zero()
-                && let Some(next_conn) = sys
-                    .remote_manager()
-                    .get_connection_for_nonce(key.peer, conn.peer_nonce())
-                && next_conn.attempt_id() != conn.attempt_id()
+    // `W2R2-B8`: Atomically resolve direct vs indirect hop under a single
+    // `peers.read()` lock so we NEVER wrap `WireFrame::Routed` onto a direct
+    // link (which `W2-B1` RPF drops) and NEVER fall back to an indirect route
+    // when a different live direct incarnation (`peer_nonce` mismatch) exists.
+    let write_outcome = match sys
+        .remote_manager()
+        .resolve_direct_or_indirect_hop(&sys, key.peer)
+    {
+        Some(crate::remote::manager::HopTarget::Direct(conn)) => {
+            if key
+                .peer_nonce
+                .is_some_and(|expected| conn.peer_nonce() != expected)
             {
-                next_conn
-                    .send_control_frame_confirmed_until(&resp_frame, rem_timeout, &mut cancel_rx)
-                    .await
+                Err(ActorError::new(ErrorCode::RemoteLinkUnreachable))
             } else {
-                first
+                let first = conn
+                    .send_control_frame_confirmed_until(&resp_frame, write_timeout, &mut cancel_rx)
+                    .await;
+                // Only retry on a superseding connection when the retired socket failed
+                // with `RemoteLinkUnreachable` (never after `RequestTimeout` / cancel),
+                // bounded strictly by the remaining total deadline (`W1R2-B2`).
+                if matches!(&first, Err(e) if e.code == ErrorCode::RemoteLinkUnreachable)
+                    && conn.is_writes_retired()
+                    && cancel_rx.borrow().is_none()
+                {
+                    let rem_timeout = match write_deadline {
+                        Some(d) => d.saturating_duration_since(tokio::time::Instant::now()),
+                        None => write_timeout,
+                    };
+                    if !rem_timeout.is_zero()
+                        && let Some(next_conn) = sys
+                            .remote_manager()
+                            .get_connection_for_nonce(key.peer, conn.peer_nonce())
+                        && next_conn.attempt_id() != conn.attempt_id()
+                    {
+                        next_conn
+                            .send_control_frame_confirmed_until(
+                                &resp_frame,
+                                rem_timeout,
+                                &mut cancel_rx,
+                            )
+                            .await
+                    } else {
+                        first
+                    }
+                } else {
+                    first
+                }
             }
-        } else {
-            first
         }
-    } else if allow_routed_reply {
-        if let Some(relay_conn) = sys
-            .remote_manager()
-            .get_routed_next_hop_connection(&sys, key.peer)
-        {
+        Some(crate::remote::manager::HopTarget::Indirect(relay_conn)) if allow_routed_reply => {
             let routed_resp = WireFrame::Routed(crate::remote::frame::RoutedFrame {
                 origin_node: sys.node_id(),
                 final_node: key.peer,
@@ -1995,11 +2003,14 @@ async fn run_spawn_coordinator(
             } else {
                 first
             }
-        } else {
-            Err(ActorError::new(ErrorCode::NoRouteToReceivingNode))
         }
-    } else {
-        Err(ActorError::new(ErrorCode::RemoteLinkUnreachable))
+        Some(crate::remote::manager::HopTarget::Indirect(_)) | None => {
+            Err(ActorError::new(if allow_routed_reply {
+                ErrorCode::NoRouteToReceivingNode
+            } else {
+                ErrorCode::RemoteLinkUnreachable
+            }))
+        }
     };
 
     // Always remove requester ownership monitor now!

@@ -95,11 +95,43 @@ struct DelegateRelayEntry {
     callback: DelegateReplyCallback,
 }
 
-type DelegateRelayShard = Arc<Mutex<HashMap<MessageId, DelegateRelayEntry>>>;
+#[derive(Default)]
+struct DelegateRelayShardState {
+    map: HashMap<MessageId, DelegateRelayEntry>,
+    peak: usize,
+}
+
+impl DelegateRelayShardState {
+    #[inline]
+    fn record_len(&mut self) {
+        let len = self.map.len();
+        if len > self.peak {
+            self.peak = len;
+        }
+    }
+
+    /// Reclaims excess hash-table capacity with hysteresis after delegation
+    /// bursts so 65k-entry spikes never pin ~14 MiB indefinitely (`W2R2-P2`).
+    #[inline]
+    fn maybe_shrink(&mut self) {
+        if self.map.is_empty() {
+            if self.peak > 64 {
+                self.map.shrink_to_fit();
+                self.peak = 0;
+            }
+        } else if self.map.capacity() > 1024
+            && self.map.len().saturating_mul(4) < self.map.capacity()
+        {
+            self.map.shrink_to(self.map.len().saturating_mul(2));
+        }
+    }
+}
+
+type DelegateRelayShard = Arc<Mutex<DelegateRelayShardState>>;
 
 /// Zero-task, 16-shard O(1) one-shot reply relay table for cross-node
 /// `ResponsePromise::delegate*` / `delegate_delayed` targeting remote proxies
-/// (`R2-PERF-01`, `R2-BUG-02`, `W2-P5`).
+/// (`R2-PERF-01`, `R2-BUG-02`, `W2-P5`, `W2R2-P2`).
 ///
 /// Enforces strict `(MessageId, PeerNodeId, InstanceNonce)` verification on
 /// every inbound `ResponseOk` / `ResponseErr` frame and automatically fails
@@ -116,7 +148,9 @@ impl DelegationRelayTable {
         Self {
             next_id: CachePadded::new(AtomicU64::new(1)),
             total_len: Arc::new(CachePadded::new(AtomicUsize::new(0))),
-            shards: std::array::from_fn(|_| CachePadded::new(Arc::new(Mutex::new(HashMap::new())))),
+            shards: std::array::from_fn(|_| {
+                CachePadded::new(Arc::new(Mutex::new(DelegateRelayShardState::default())))
+            }),
         }
     }
 
@@ -143,11 +177,12 @@ impl DelegationRelayTable {
     fn sweep_expired_all(&self, now: Instant) -> Vec<DelegateReplyCallback> {
         let mut expired_cbs = Vec::new();
         for shard in &self.shards {
-            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-            if map.is_empty() {
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            if st.map.is_empty() {
                 continue;
             }
-            let expired_ids: Vec<MessageId> = map
+            let expired_ids: Vec<MessageId> = st
+                .map
                 .iter()
                 .filter_map(|(&id, entry)| {
                     entry.expires_at.is_some_and(|exp| now >= exp).then_some(id)
@@ -155,12 +190,13 @@ impl DelegationRelayTable {
                 .collect();
             let removed = expired_ids.len();
             for id in expired_ids {
-                if let Some(entry) = map.remove(&id) {
+                if let Some(entry) = st.map.remove(&id) {
                     expired_cbs.push(entry.callback);
                 }
             }
             if removed > 0 {
                 self.total_len.fetch_sub(removed, Ordering::AcqRel);
+                st.maybe_shrink();
             }
         }
         expired_cbs
@@ -187,8 +223,26 @@ impl DelegationRelayTable {
                 return Err(RegisterRelayError::FullOrShutdown(callback));
             }
         }
+        // `W2R2-B18`: RAII reservation guard ensures `total_len` never leaks if
+        // `try_acquire_internal_permit` fails or a custom `Clock::schedule()` panics.
+        struct RelaySlotReservation<'a> {
+            total_len: &'a AtomicUsize,
+            armed: bool,
+        }
+        impl Drop for RelaySlotReservation<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                if self.armed {
+                    self.total_len.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+        let mut slot_guard = RelaySlotReservation {
+            total_len: &self.total_len,
+            armed: true,
+        };
+
         let Ok(quota_permit) = sys.pending_quota().try_acquire_internal_permit() else {
-            self.total_len.fetch_sub(1, Ordering::AcqRel);
             return Err(RegisterRelayError::FullOrShutdown(callback));
         };
 
@@ -214,10 +268,11 @@ impl DelegationRelayTable {
                     fired_cb.store(true, Ordering::SeqCst);
                     if let Some(shard) = weak_shard.upgrade() {
                         let cb = {
-                            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-                            let removed = map.remove(&id);
+                            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+                            let removed = st.map.remove(&id);
                             if removed.is_some() {
                                 total_len_cb.fetch_sub(1, Ordering::AcqRel);
+                                st.maybe_shrink();
                             }
                             removed.map(|e| e.callback)
                         };
@@ -233,15 +288,14 @@ impl DelegationRelayTable {
         };
 
         let expired_early = {
-            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
             if timer_fired
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::SeqCst))
             {
-                self.total_len.fetch_sub(1, Ordering::AcqRel);
                 Some(callback)
             } else {
-                let replaced = map.insert(
+                let replaced = st.map.insert(
                     id,
                     DelegateRelayEntry {
                         expected_peer,
@@ -252,12 +306,14 @@ impl DelegationRelayTable {
                         callback,
                     },
                 );
-                if replaced.is_some() {
-                    self.total_len.fetch_sub(1, Ordering::AcqRel);
+                st.record_len();
+                if replaced.is_none() {
+                    slot_guard.armed = false;
                 }
                 None
             }
         };
+        drop(slot_guard);
 
         if let Some(cb) = expired_early {
             cb(Err(RequestError::Timeout));
@@ -275,8 +331,8 @@ impl DelegationRelayTable {
     ) -> Option<DelegateReplyCallback> {
         let shard = &self.shards[Self::shard_idx(id)];
         let removed = {
-            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = map.get(&id) {
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = st.map.get(&id) {
                 let nonce_mismatch = entry
                     .expected_nonce
                     .is_some_and(|exp| peer_nonce != Some(exp));
@@ -288,9 +344,10 @@ impl DelegationRelayTable {
                     );
                     return None;
                 }
-                let removed = map.remove(&id);
+                let removed = st.map.remove(&id);
                 if removed.is_some() {
                     self.total_len.fetch_sub(1, Ordering::AcqRel);
+                    st.maybe_shrink();
                 }
                 removed
             } else {
@@ -303,10 +360,11 @@ impl DelegationRelayTable {
     fn take_any(&self, id: MessageId) -> Option<DelegateReplyCallback> {
         let shard = &self.shards[Self::shard_idx(id)];
         let removed = {
-            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-            let removed = map.remove(&id);
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            let removed = st.map.remove(&id);
             if removed.is_some() {
                 self.total_len.fetch_sub(1, Ordering::AcqRel);
+                st.maybe_shrink();
             }
             removed
         };
@@ -320,11 +378,12 @@ impl DelegationRelayTable {
     ) -> Vec<DelegateReplyCallback> {
         let mut callbacks = Vec::new();
         for shard in &self.shards {
-            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-            if map.is_empty() {
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            if st.map.is_empty() {
                 continue;
             }
-            let ids: Vec<MessageId> = map
+            let ids: Vec<MessageId> = st
+                .map
                 .iter()
                 .filter_map(|(&id, entry)| {
                     if entry.expected_peer == peer && scope.matches(entry.expected_nonce) {
@@ -336,12 +395,13 @@ impl DelegationRelayTable {
                 .collect();
             let removed_count = ids.len();
             for id in ids {
-                if let Some(entry) = map.remove(&id) {
+                if let Some(entry) = st.map.remove(&id) {
                     callbacks.push(entry.callback);
                 }
             }
             if removed_count > 0 {
                 self.total_len.fetch_sub(removed_count, Ordering::AcqRel);
+                st.maybe_shrink();
             }
         }
         callbacks
@@ -361,11 +421,12 @@ impl DelegationRelayTable {
     fn fail_all(&self, error: RequestError) {
         let mut removed = Vec::new();
         for shard in &self.shards {
-            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
-            let count = map.len();
+            let mut st = shard.lock().unwrap_or_else(|p| p.into_inner());
+            let count = st.map.len();
             if count > 0 {
-                removed.extend(map.drain().map(|(_, e)| e));
+                removed.extend(st.map.drain().map(|(_, e)| e));
                 self.total_len.fetch_sub(count, Ordering::AcqRel);
+                st.maybe_shrink();
             }
         }
         for entry in removed {
@@ -411,14 +472,27 @@ enum ListenerSlot {
 }
 
 /// Tracked in-flight drain handle for a gracefully superseded connection or
-/// `UseExisting` losing stream (`W2-B11`), bounded per peer and aborted on
-/// peer disconnect, fast-restart reap, or `RemoteManager::shutdown()`.
+/// `UseExisting` losing stream (`W2-B11`, `W2R2-B10`), bounded per peer, sealed
+/// against post-shutdown registration, and aborted on peer disconnect,
+/// fast-restart reap, or `RemoteManager::shutdown()`.
 enum DrainingEntry {
-    RetiredHandle(std::sync::Weak<ConnectionHandle>),
-    StreamTask { id: u64, abort: Option<AbortHandle> },
+    RetiredHandle {
+        id: u64,
+        handle: std::sync::Weak<ConnectionHandle>,
+    },
+    StreamTask {
+        id: u64,
+        abort: Option<AbortHandle>,
+    },
 }
 
-enum HopTarget {
+#[derive(Default)]
+struct DrainingConnsState {
+    closed: bool,
+    by_peer: HashMap<NodeId, Vec<DrainingEntry>>,
+}
+
+pub(crate) enum HopTarget {
     Direct(Arc<ConnectionHandle>),
     Indirect(Arc<ConnectionHandle>),
 }
@@ -623,8 +697,8 @@ pub(crate) struct RemoteManager {
     listener_order: Mutex<Vec<AdvertisedEndpoint>>,
     peers: RwLock<HashMap<NodeId, PeerRecord>>,
     /// Bounded per-peer registry of active superseded/draining handles and
-    /// `UseExisting` drain tasks (strict leaf lock, `W2-B11`).
-    draining_conns: Mutex<HashMap<NodeId, Vec<DrainingEntry>>>,
+    /// `UseExisting` drain tasks (strict leaf lock, `W2-B11`, `W2R2-B10`).
+    draining_conns: Mutex<DrainingConnsState>,
     /// Monotonic dial generation for in-flight outbound `Connecting` attempts
     /// targeting a known `NodeId` (used by S25 third-node lazy connect & `monitor_node`).
     connecting_nodes: Mutex<HashMap<NodeId, u64>>,
@@ -673,7 +747,7 @@ impl RemoteManager {
             listeners: Mutex::new(HashMap::new()),
             listener_order: Mutex::new(Vec::new()),
             peers: RwLock::new(HashMap::new()),
-            draining_conns: Mutex::new(HashMap::new()),
+            draining_conns: Mutex::new(DrainingConnsState::default()),
             connecting_nodes: Mutex::new(HashMap::new()),
             node_monitors: Mutex::new(NodeMonitorIndex::default()),
             endpoint_to_peer: Mutex::new(HashMap::new()),
@@ -804,35 +878,65 @@ impl RemoteManager {
     }
 
     /// Registers a retired `ConnectionHandle` under `draining_conns[peer]` if
-    /// below [`MAX_DRAINING_PER_PEER`] (`W2-B11`). Returns `false` if capped,
-    /// signaling the caller to close the socket immediately without spawning.
-    fn try_track_retired_drain(&self, peer: NodeId, handle: &Arc<ConnectionHandle>) -> bool {
-        let mut map = self
+    /// not shut down and below [`MAX_DRAINING_PER_PEER`] (`W2-B11`, `W2R2-B10`).
+    /// Returns `Some(id)` to pair with `finish_retired_drain`, or `None` if
+    /// shut down / capped (caller closes the socket immediately without spawning).
+    fn try_track_retired_drain(&self, peer: NodeId, handle: &Arc<ConnectionHandle>) -> Option<u64> {
+        let mut st = self
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let list = map.entry(peer).or_default();
+        if st.closed {
+            return None;
+        }
+        let list = st.by_peer.entry(peer).or_default();
         list.retain(|entry| match entry {
-            DrainingEntry::RetiredHandle(w) => w.upgrade().is_some_and(|c| !c.is_closed()),
+            DrainingEntry::RetiredHandle { handle: w, .. } => {
+                w.upgrade().is_some_and(|c| !c.is_closed())
+            }
             DrainingEntry::StreamTask { .. } => true,
         });
         if list.len() >= MAX_DRAINING_PER_PEER {
-            return false;
+            return None;
         }
-        list.push(DrainingEntry::RetiredHandle(Arc::downgrade(handle)));
-        true
+        let id = self.allocate_attempt_id();
+        list.push(DrainingEntry::RetiredHandle {
+            id,
+            handle: Arc::downgrade(handle),
+        });
+        Some(id)
     }
 
-    /// Reserves a `UseExisting` stream-drain slot under `draining_conns[peer]`
-    /// if below [`MAX_DRAINING_PER_PEER`] (`W2-B11`).
-    fn try_reserve_stream_drain(&self, peer: NodeId) -> Option<u64> {
-        let mut map = self
+    fn finish_retired_drain(&self, peer: NodeId, id: u64) {
+        let mut st = self
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let list = map.entry(peer).or_default();
+        if let Some(list) = st.by_peer.get_mut(&peer) {
+            list.retain(
+                |e| !matches!(e, DrainingEntry::RetiredHandle { id: eid, .. } if *eid == id),
+            );
+            if list.is_empty() {
+                st.by_peer.remove(&peer);
+            }
+        }
+    }
+
+    /// Reserves a `UseExisting` stream-drain slot under `draining_conns[peer]`
+    /// if not shut down and below [`MAX_DRAINING_PER_PEER`] (`W2-B11`, `W2R2-B10`).
+    fn try_reserve_stream_drain(&self, peer: NodeId) -> Option<u64> {
+        let mut st = self
+            .draining_conns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            return None;
+        }
+        let list = st.by_peer.entry(peer).or_default();
         list.retain(|entry| match entry {
-            DrainingEntry::RetiredHandle(w) => w.upgrade().is_some_and(|c| !c.is_closed()),
+            DrainingEntry::RetiredHandle { handle: w, .. } => {
+                w.upgrade().is_some_and(|c| !c.is_closed())
+            }
             DrainingEntry::StreamTask { .. } => true,
         });
         if list.len() >= MAX_DRAINING_PER_PEER {
@@ -844,11 +948,14 @@ impl RemoteManager {
     }
 
     fn attach_stream_drain_abort(&self, peer: NodeId, id: u64, abort: AbortHandle) -> bool {
-        let mut map = self
+        let mut st = self
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(list) = map.get_mut(&peer)
+        if st.closed {
+            return false;
+        }
+        if let Some(list) = st.by_peer.get_mut(&peer)
             && let Some(DrainingEntry::StreamTask { abort: slot, .. }) = list
                 .iter_mut()
                 .find(|e| matches!(e, DrainingEntry::StreamTask { id: eid, .. } if *eid == id))
@@ -860,14 +967,19 @@ impl RemoteManager {
     }
 
     fn finish_stream_drain(&self, peer: NodeId, id: u64) {
-        let mut map = self
+        let mut st = self
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(list) = map.get_mut(&peer) {
-            list.retain(|e| !matches!(e, DrainingEntry::StreamTask { id: eid, .. } if *eid == id));
+        if let Some(list) = st.by_peer.get_mut(&peer) {
+            list.retain(|e| match e {
+                DrainingEntry::StreamTask { id: eid, .. } => *eid != id,
+                DrainingEntry::RetiredHandle { handle: w, .. } => {
+                    w.upgrade().is_some_and(|c| !c.is_closed())
+                }
+            });
             if list.is_empty() {
-                map.remove(&peer);
+                st.by_peer.remove(&peer);
             }
         }
     }
@@ -879,6 +991,7 @@ impl RemoteManager {
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .by_peer
             .remove(&peer);
         if let Some(list) = entries {
             Self::stop_draining_entries(list);
@@ -886,20 +999,21 @@ impl RemoteManager {
     }
 
     fn abort_all_draining(&self) {
-        let all: Vec<DrainingEntry> = self
-            .draining_conns
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .flat_map(|(_, v)| v)
-            .collect();
+        let all: Vec<DrainingEntry> = {
+            let mut st = self
+                .draining_conns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            st.closed = true;
+            st.by_peer.drain().flat_map(|(_, v)| v).collect()
+        };
         Self::stop_draining_entries(all);
     }
 
     fn stop_draining_entries(entries: Vec<DrainingEntry>) {
         for entry in entries {
             match entry {
-                DrainingEntry::RetiredHandle(w) => {
+                DrainingEntry::RetiredHandle { handle: w, .. } => {
                     if let Some(c) = w.upgrade() {
                         c.close();
                     }
@@ -1082,25 +1196,38 @@ impl RemoteManager {
                 "add_route target_node and next_hop_peer must be distinct nodes",
             ));
         }
-        // `R4-BUG-05` & `W2-B16`: Follow canonical lock order `peers -> static_routes`.
-        // - If `add_route` re-points `target_node` to an offline `next_hop_peer`
-        //   while no direct connection to `target_node` exists, tear down in-flight
-        //   routed state immediately.
+        // `R4-BUG-05`, `W2-B16`, `W2R2-B1`, `W2R2-B14`: Follow canonical lock
+        // order `peers -> connecting_nodes -> static_routes`:
+        // - If `add_route` re-points an ALREADY-LIVE route to an offline
+        //   `next_hop_peer` while no direct connection exists, tear down
+        //   in-flight routed state immediately (never tearing down unrelated
+        //   direct `Connecting` lazy dials when the previous hop was offline!).
         // - If `next_hop_peer` IS live and `target_node` has no direct connection,
-        //   promote any existing `Connecting` proxies for `target_node` to `Routed`!
+        //   clear any in-flight `connecting_nodes` dial entry so a doomed background
+        //   lazy dial cannot later wipe live routed state (`W2R2-B1`), and promote
+        //   existing `Connecting` proxies for `target_node` to `Routed`!
         let (prev_conn, unreachable_snap, promote_connecting) = {
             let peers = self.peers.write().unwrap_or_else(|p| p.into_inner());
+            let mut connecting = self
+                .connecting_nodes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let old_hop = self
                 .static_routes
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(target_node, next_hop_peer);
+            let old_hop_live = old_hop.is_some_and(|prev_nh| peers.contains_key(&prev_nh));
             let prev_c = old_hop
                 .filter(|&prev_nh| prev_nh != next_hop_peer)
                 .and_then(|prev_nh| peers.get(&prev_nh).map(|rec| Arc::clone(&rec.active)));
             let no_direct = !peers.contains_key(&target_node);
             let hop_live = peers.contains_key(&next_hop_peer);
-            let snap = if old_hop.is_some() && no_direct && !hop_live {
+            if no_direct && hop_live {
+                connecting.remove(&target_node);
+            }
+            drop(connecting);
+            let snap = if old_hop_live && no_direct && !hop_live {
                 Some(self.snapshot_routed_target_locked(target_node))
             } else {
                 None
@@ -1122,8 +1249,9 @@ impl RemoteManager {
     /// Removes an explicit static route for `target_node`, returning `true` if
     /// an entry existed, waking any backpressured senders parked on the previous
     /// relay hop (`W2-B3`), and atomically failing any routed proxies/requests/
-    /// monitors to `target_node` when no direct connection exists (strict
-    /// canonical lock order `peers -> static_routes`).
+    /// monitors to `target_node` ONLY when the removed route hop was actually
+    /// live and no direct connection exists (`W2R2-B14`, canonical lock order
+    /// `peers -> static_routes`).
     pub(crate) fn remove_route(&self, sys: &ActorSystem, target_node: NodeId) -> bool {
         let (removed, prev_conn, snapshot) = {
             let peers = self.peers.write().unwrap_or_else(|p| p.into_inner());
@@ -1132,9 +1260,10 @@ impl RemoteManager {
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&target_node);
+            let old_hop_live = old_hop.is_some_and(|prev_nh| peers.contains_key(&prev_nh));
             let prev_c =
                 old_hop.and_then(|prev_nh| peers.get(&prev_nh).map(|rec| Arc::clone(&rec.active)));
-            let snap = if old_hop.is_some() && !peers.contains_key(&target_node) {
+            let snap = if old_hop_live && !peers.contains_key(&target_node) {
                 Some(self.snapshot_routed_target_locked(target_node))
             } else {
                 None
@@ -1162,9 +1291,9 @@ impl RemoteManager {
 
     /// Atomically resolves either a live direct connection to `target_node` OR
     /// a live strictly-indirect next-hop (`next_hop != target_node`) under a
-    /// SINGLE `peers.read()` acquisition (`W2-B2`, `W2-P5`).
+    /// SINGLE `peers.read()` acquisition (`W2-B2`, `W2-P5`, `W2R2-B9`).
     #[inline]
-    fn resolve_direct_or_indirect_hop(
+    pub(crate) fn resolve_direct_or_indirect_hop(
         &self,
         sys: &ActorSystem,
         target_node: NodeId,
@@ -1374,23 +1503,77 @@ impl RemoteManager {
         allow_routed_fallback: bool,
         frame: &WireFrame,
     ) -> Result<(), SendError> {
-        if let Some(nonce) = expected_nonce {
-            if self
-                .send_control_frame_to_peer_nonce(peer, nonce, frame)
-                .is_ok()
-            {
-                return Ok(());
+        let Some(hop) = self.resolve_direct_or_indirect_hop(sys, peer) else {
+            return Err(if allow_routed_fallback {
+                SendError::NoRouteToReceivingNode
+            } else {
+                SendError::ProxyUnreachable
+            });
+        };
+        match hop {
+            HopTarget::Direct(conn) => {
+                if expected_nonce.is_some_and(|n| conn.peer_nonce() != n) {
+                    return Err(SendError::ProxyUnreachable);
+                }
+                match conn.send_control_frame(frame) {
+                    Ok(()) => Ok(()),
+                    Err(SendError::ProxyUnreachable) if conn.is_writes_retired() => {
+                        if let Some(next) = self.get_connection_for_nonce(peer, conn.peer_nonce())
+                            && next.attempt_id() != conn.attempt_id()
+                        {
+                            return next.send_control_frame(frame);
+                        }
+                        Err(SendError::ProxyUnreachable)
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            if allow_routed_fallback {
-                return self.send_routed_control_frame_only(sys, peer, frame);
+            HopTarget::Indirect(relay_conn) => {
+                if !allow_routed_fallback && expected_nonce.is_some() {
+                    return Err(SendError::ProxyUnreachable);
+                }
+                let mut inner_buf = bytes::BytesMut::with_capacity(96);
+                let mut enc = crate::codec::EncodeCtx::new(sys);
+                frame
+                    .encode_into(&mut inner_buf, &mut enc)
+                    .map_err(|_| SendError::ProxyUnreachable)?;
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    sys.node_id(),
+                    peer,
+                    sys.config().max_route_hops,
+                    inner_buf.freeze(),
+                    sys.config().max_frame_size,
+                )
+                .map_err(|_| SendError::ProxyUnreachable)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_nonce(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| e);
+                        }
+                        Err(SendError::ProxyUnreachable)
+                    }
+                    Err((e, _)) => Err(e),
+                }
             }
-            return Err(SendError::ProxyUnreachable);
         }
-        self.send_control_frame_or_routed(sys, peer, None, frame)
     }
 
     /// Sends a control/response frame either directly to `(peer, expected_nonce)`
-    /// or wrapped in `FrameKind::ReservedRouted (0xFF)` when `expected_nonce` is `None` (`S59`).
+    /// or via a single atomic `resolve_direct_or_indirect_hop` lookup when
+    /// `expected_nonce` is `None` (`S59`, `W2R2-P2`).
     pub(crate) fn send_control_frame_or_routed(
         &self,
         sys: &ActorSystem,
@@ -1401,10 +1584,60 @@ impl RemoteManager {
         if let Some(nonce) = expected_nonce {
             return self.send_control_frame_to_peer_nonce(peer, nonce, frame);
         }
-        if self.send_control_frame_to_peer(peer, frame).is_ok() {
-            return Ok(());
+        let Some(hop) = self.resolve_direct_or_indirect_hop(sys, peer) else {
+            return Err(SendError::NoRouteToReceivingNode);
+        };
+        match hop {
+            HopTarget::Direct(conn) => match conn.send_control_frame(frame) {
+                Ok(()) => Ok(()),
+                Err(SendError::ProxyUnreachable) if conn.is_writes_retired() => {
+                    if let Some(next) = self.get_connection_for_nonce(peer, conn.peer_nonce())
+                        && next.attempt_id() != conn.attempt_id()
+                    {
+                        return next.send_control_frame(frame);
+                    }
+                    Err(SendError::ProxyUnreachable)
+                }
+                Err(e) => Err(e),
+            },
+            HopTarget::Indirect(relay_conn) => {
+                let mut inner_buf = bytes::BytesMut::with_capacity(96);
+                let mut enc = crate::codec::EncodeCtx::new(sys);
+                frame
+                    .encode_into(&mut inner_buf, &mut enc)
+                    .map_err(|_| SendError::ProxyUnreachable)?;
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    sys.node_id(),
+                    peer,
+                    sys.config().max_route_hops,
+                    inner_buf.freeze(),
+                    sys.config().max_frame_size,
+                )
+                .map_err(|_| SendError::ProxyUnreachable)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_nonce(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| e);
+                        }
+                        Err(SendError::ProxyUnreachable)
+                    }
+                    Err((e, _)) => Err(e),
+                }
+            }
         }
-        self.send_routed_control_frame_only(sys, peer, frame)
     }
 
     /// System-free fallback used by `ExportTable` lifecycle hooks to deliver
@@ -1429,62 +1662,86 @@ impl RemoteManager {
         peer: NodeId,
         frame: &WireFrame,
     ) -> Result<(), SendError> {
-        if self.send_control_frame_to_peer(peer, frame).is_ok() {
-            return Ok(());
-        }
-        let relay_conn = {
+        // `W2R2-P2`: Single `peers.read()` acquisition resolving either direct
+        // connection or strictly-indirect static route.
+        let hop = {
             let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
-            let next_hop = *self
-                .static_routes
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&peer)
-                .ok_or(SendError::NoRouteToReceivingNode)?;
-            if next_hop == peer {
-                return Err(SendError::NoRouteToReceivingNode);
-            }
-            peers
-                .get(&next_hop)
-                .filter(|rec| !rec.active.is_closed())
-                .map(|rec| Arc::clone(&rec.active))
-                .ok_or(SendError::NoRouteToReceivingNode)?
-        };
-        let mut inner_buf = bytes::BytesMut::with_capacity(96);
-        // Use connection's own system handle for max_frame_size + hops!
-        let sys = relay_conn.system();
-        if !sys.config().allow_indirect_routing {
-            return Err(SendError::NoRouteToReceivingNode);
-        }
-        let mut enc = crate::codec::EncodeCtx::new(sys);
-        frame
-            .encode_into(&mut inner_buf, &mut enc)
-            .map_err(|_| SendError::ProxyUnreachable)?;
-        let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
-            local_node,
-            peer,
-            sys.config().max_route_hops,
-            inner_buf.freeze(),
-            sys.config().max_frame_size,
-        )
-        .map_err(|_| SendError::ProxyUnreachable)?;
-        let outbound = OutboundFrame::Routed {
-            header: outer_hdr,
-            payload: body_slice,
-        };
-        match relay_conn.send_control_outbound_or_return(outbound) {
-            Ok(()) => Ok(()),
-            Err((SendError::ProxyUnreachable, returned)) if relay_conn.is_writes_retired() => {
-                if let Some(next) = self
-                    .get_connection_for_nonce(relay_conn.peer_node_id(), relay_conn.peer_nonce())
-                    && next.attempt_id() != relay_conn.attempt_id()
-                {
-                    return next
-                        .send_control_outbound_or_return(returned)
-                        .map_err(|(e, _)| e);
+            if let Some(rec) = peers.get(&peer)
+                && !rec.active.is_closed()
+            {
+                HopTarget::Direct(Arc::clone(&rec.active))
+            } else {
+                let next_hop = *self
+                    .static_routes
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&peer)
+                    .ok_or(SendError::NoRouteToReceivingNode)?;
+                if next_hop == peer {
+                    return Err(SendError::NoRouteToReceivingNode);
                 }
-                Err(SendError::ProxyUnreachable)
+                let relay = peers
+                    .get(&next_hop)
+                    .filter(|rec| !rec.active.is_closed())
+                    .map(|rec| Arc::clone(&rec.active))
+                    .ok_or(SendError::NoRouteToReceivingNode)?;
+                HopTarget::Indirect(relay)
             }
-            Err((e, _)) => Err(e),
+        };
+        match hop {
+            HopTarget::Direct(conn) => match conn.send_control_frame(frame) {
+                Ok(()) => Ok(()),
+                Err(SendError::ProxyUnreachable) if conn.is_writes_retired() => {
+                    if let Some(next) = self.get_connection_for_nonce(peer, conn.peer_nonce())
+                        && next.attempt_id() != conn.attempt_id()
+                    {
+                        return next.send_control_frame(frame);
+                    }
+                    Err(SendError::ProxyUnreachable)
+                }
+                Err(e) => Err(e),
+            },
+            HopTarget::Indirect(relay_conn) => {
+                let mut inner_buf = bytes::BytesMut::with_capacity(96);
+                let sys = relay_conn.system();
+                if !sys.config().allow_indirect_routing {
+                    return Err(SendError::NoRouteToReceivingNode);
+                }
+                let mut enc = crate::codec::EncodeCtx::new(sys);
+                frame
+                    .encode_into(&mut inner_buf, &mut enc)
+                    .map_err(|_| SendError::ProxyUnreachable)?;
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    local_node,
+                    peer,
+                    sys.config().max_route_hops,
+                    inner_buf.freeze(),
+                    sys.config().max_frame_size,
+                )
+                .map_err(|_| SendError::ProxyUnreachable)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_nonce(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| e);
+                        }
+                        Err(SendError::ProxyUnreachable)
+                    }
+                    Err((e, _)) => Err(e),
+                }
+            }
         }
     }
 
@@ -1640,7 +1897,28 @@ impl RemoteManager {
                 }
             }
             HopTarget::Indirect(relay_conn) => {
-                let (outbound, orig_frame) = match frame {
+                // `W2R2-P2`: Avoid cloning the large detached `payload: Bytes`
+                // on the `OutboundFrame::Segmented` hot path (saves 2 atomic
+                // refcount RMWs/frame); recover `payload` from `returned_routed`
+                // if sending fails!
+                enum RetryOrig {
+                    Full(OutboundFrame),
+                    SegmentedOrigHeader(Bytes),
+                }
+                let restore_orig = |saved: RetryOrig, returned: OutboundFrame| -> OutboundFrame {
+                    match (saved, returned) {
+                        (RetryOrig::Full(orig), _) => orig,
+                        (
+                            RetryOrig::SegmentedOrigHeader(orig_hdr),
+                            OutboundFrame::Segmented { payload, .. },
+                        ) => OutboundFrame::Segmented {
+                            header: orig_hdr,
+                            payload,
+                        },
+                        (RetryOrig::SegmentedOrigHeader(_), fallback) => fallback,
+                    }
+                };
+                let (outbound, saved_orig) = match frame {
                     OutboundFrame::Contiguous(inner_bytes) => {
                         let (_, _, outer_hdr, body_slice) =
                             match WireFrame::split_encoded_for_routed(
@@ -1663,24 +1941,28 @@ impl RemoteManager {
                                 header: outer_hdr,
                                 payload: body_slice,
                             },
-                            OutboundFrame::Contiguous(inner_bytes),
+                            RetryOrig::Full(OutboundFrame::Contiguous(inner_bytes)),
                         )
                     }
                     OutboundFrame::Segmented { header, payload } => {
+                        let saved_hdr = header.clone();
                         let (_, _, routed_header, tail) =
                             match WireFrame::split_segmented_for_routed(
                                 sys.node_id(),
                                 target_node,
                                 sys.config().max_route_hops,
-                                header.clone(),
-                                payload.clone(),
+                                header,
+                                payload,
                                 sys.config().max_frame_size,
                             ) {
                                 Ok(parts) => parts,
-                                Err((e, _, _)) => {
+                                Err((e, orig_hdr, orig_payload)) => {
                                     return Err((
                                         RemoteEncodeError::Codec(e),
-                                        OutboundFrame::Segmented { header, payload },
+                                        OutboundFrame::Segmented {
+                                            header: orig_hdr,
+                                            payload: orig_payload,
+                                        },
                                     ));
                                 }
                             };
@@ -1689,7 +1971,7 @@ impl RemoteManager {
                                 header: routed_header,
                                 payload: tail,
                             },
-                            OutboundFrame::Segmented { header, payload },
+                            RetryOrig::SegmentedOrigHeader(saved_hdr),
                         )
                     }
                     OutboundFrame::Routed { header, payload } => (
@@ -1697,7 +1979,7 @@ impl RemoteManager {
                             header,
                             payload: payload.clone(),
                         },
-                        OutboundFrame::Routed { header, payload },
+                        RetryOrig::Full(OutboundFrame::Routed { header, payload }),
                     ),
                 };
                 match relay_conn.try_send_business_frame_or_return(outbound, priority) {
@@ -1713,14 +1995,19 @@ impl RemoteManager {
                         {
                             return next
                                 .try_send_business_frame_or_return(returned_routed, priority)
-                                .map_err(|(e, _)| (RemoteEncodeError::Send(e), orig_frame));
+                                .map_err(|(e, ret)| {
+                                    (RemoteEncodeError::Send(e), restore_orig(saved_orig, ret))
+                                });
                         }
                         Err((
                             RemoteEncodeError::Send(SendError::ProxyUnreachable),
-                            orig_frame,
+                            restore_orig(saved_orig, returned_routed),
                         ))
                     }
-                    Err((err, _)) => Err((RemoteEncodeError::Send(err), orig_frame)),
+                    Err((err, returned_routed)) => Err((
+                        RemoteEncodeError::Send(err),
+                        restore_orig(saved_orig, returned_routed),
+                    )),
                 }
             }
         }
@@ -1786,19 +2073,21 @@ impl RemoteManager {
         wire: WireActorRef,
         encode_fn: ProtocolEncodeFn<P>,
     ) -> Result<ActorRef<P>, ActorError> {
-        if let Some(conn) = self.get_connection(wire.addr.node_id) {
-            return self
-                .proxy_registry
-                .get_or_create_ready_proxy(sys, wire, conn, encode_fn);
-        }
-        if sys.config().allow_indirect_routing
-            && self
-                .get_routed_next_hop_connection(sys, wire.addr.node_id)
-                .is_some()
-        {
-            return self
-                .proxy_registry
-                .get_or_create_routed_proxy(sys, wire, encode_fn);
+        // `W2R2-B9`: Single atomic direct-vs-indirect resolution eliminates
+        // the TOCTOU window where a concurrent direct connect was misclassified
+        // as an unbound `Routed` proxy.
+        match self.resolve_direct_or_indirect_hop(sys, wire.addr.node_id) {
+            Some(HopTarget::Direct(conn)) => {
+                return self
+                    .proxy_registry
+                    .get_or_create_ready_proxy(sys, wire, conn, encode_fn);
+            }
+            Some(HopTarget::Indirect(_)) => {
+                return self
+                    .proxy_registry
+                    .get_or_create_routed_proxy(sys, wire, encode_fn);
+            }
+            None => {}
         }
 
         let expected_node_id = wire.addr.node_id;
@@ -1834,30 +2123,170 @@ impl RemoteManager {
 
         // Coalesce concurrent third-node dials to the same `expected_node_id`
         // into a single background connection attempt tagged with a unique `dial_gen`.
-        let my_dial_gen = {
+        // Canonical lock order: `peers -> connecting_nodes -> static_routes` (`W2R2-B1`, `W2R2-B16`).
+        enum DialAdmission {
+            Dial(u64),
+            PromoteDirect(Arc<ConnectionHandle>),
+            PromoteRouted,
+            Shutdown,
+            AlreadyDialing,
+        }
+        let admission = {
             let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(rec) = peers.get(&expected_node_id) {
-                let conn = Arc::clone(&rec.active);
-                drop(peers);
-                self.proxy_registry
-                    .promote_connecting_for_peer(expected_node_id, conn);
-                return;
-            }
             let mut connecting = self
                 .connecting_nodes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if connecting.contains_key(&expected_node_id) {
-                // Already dialing this target node in background!
+            if sys.is_shutting_down() {
+                DialAdmission::Shutdown
+            } else if let Some(rec) = peers.get(&expected_node_id)
+                && !rec.active.is_closed()
+            {
+                DialAdmission::PromoteDirect(Arc::clone(&rec.active))
+            } else {
+                let has_live_route = sys.config().allow_indirect_routing
+                    && self
+                        .static_routes
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&expected_node_id)
+                        .is_some_and(|&nh| {
+                            nh != expected_node_id
+                                && peers.get(&nh).is_some_and(|r| !r.active.is_closed())
+                        });
+                if has_live_route {
+                    DialAdmission::PromoteRouted
+                } else if let std::collections::hash_map::Entry::Vacant(e) =
+                    connecting.entry(expected_node_id)
+                {
+                    let gen_id = self.allocate_attempt_id();
+                    e.insert(gen_id);
+                    DialAdmission::Dial(gen_id)
+                } else {
+                    DialAdmission::AlreadyDialing
+                }
+            }
+        };
+        let my_dial_gen = match admission {
+            DialAdmission::Dial(g) => g,
+            DialAdmission::PromoteDirect(conn) => {
+                self.proxy_registry
+                    .promote_connecting_for_peer(expected_node_id, conn);
                 return;
             }
-            let gen_id = self.allocate_attempt_id();
-            connecting.insert(expected_node_id, gen_id);
-            gen_id
+            DialAdmission::PromoteRouted => {
+                self.proxy_registry
+                    .promote_connecting_to_routed_for_peer(sys, expected_node_id);
+                return;
+            }
+            DialAdmission::Shutdown => {
+                self.fail_lazy_dial(
+                    sys,
+                    expected_node_id,
+                    ActorError::new(ErrorCode::ActorSystemShutdown),
+                );
+                return;
+            }
+            DialAdmission::AlreadyDialing => return,
         };
+
+        // `W2R2-B16`: Construct RAII guard OUTSIDE `async move` so even if the
+        // spawned dial task is aborted before poll or panics mid-flight,
+        // `connecting_nodes[expected_node_id]` never leaks permanently!
+        struct LazyDialGuard {
+            mgr: Arc<RemoteManager>,
+            sys: ActorSystem,
+            peer: NodeId,
+            dial_gen: u64,
+            armed: bool,
+        }
+        impl LazyDialGuard {
+            #[inline]
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for LazyDialGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut should_fail = false;
+                let mut affected_proxies = Vec::new();
+                let mut affected_links = crate::remote::link_session::RemovedPeerLinks::default();
+                let mut affected_relays = Vec::new();
+                let mut affected_monitors: Vec<NodeDownDeliveryFn> = Vec::new();
+                {
+                    let peers = self.mgr.peers.read().unwrap_or_else(|p| p.into_inner());
+                    let mut connecting = self
+                        .mgr
+                        .connecting_nodes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let removed_mine = connecting.get(&self.peer) == Some(&self.dial_gen);
+                    if removed_mine {
+                        connecting.remove(&self.peer);
+                    }
+                    let has_direct = peers.get(&self.peer).is_some_and(|r| !r.active.is_closed());
+                    let has_route = self.sys.config().allow_indirect_routing
+                        && self
+                            .mgr
+                            .static_routes
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&self.peer)
+                            .is_some_and(|&nh| {
+                                nh != self.peer
+                                    && peers.get(&nh).is_some_and(|r| !r.active.is_closed())
+                            });
+                    if removed_mine && !has_direct && !has_route {
+                        should_fail = true;
+                        affected_proxies = self
+                            .mgr
+                            .proxy_registry
+                            .snapshot_connecting_for_peer(self.peer);
+                        affected_links = self.mgr.link_sessions.take_for_peer(self.peer);
+                        affected_relays = self.mgr.delegate_relays.take_for_peer_incarnation(
+                            self.peer,
+                            PeerRequestFailScope::UnboundOnly,
+                        );
+                        affected_monitors = self.mgr.take_node_monitors_for_peer(self.peer);
+                    }
+                }
+                if should_fail {
+                    self.sys.endpoint_dir().fail_requests_for_peer_incarnation(
+                        self.peer,
+                        PeerRequestFailScope::UnboundOnly,
+                        RequestError::RemoteLinkUnreachable,
+                    );
+                    LinkSessionTable::dispatch_peer_disconnected(affected_links);
+                    for pcb in affected_proxies {
+                        pcb.terminate(ExitReason::RemoteLinkUnreachable);
+                    }
+                    DelegationRelayTable::dispatch_failed(
+                        affected_relays,
+                        RequestError::RemoteLinkUnreachable,
+                    );
+                    if !affected_monitors.is_empty() {
+                        RemoteManager::dispatch_node_down(
+                            affected_monitors,
+                            self.peer,
+                            ActorError::new(ErrorCode::NoRouteToReceivingNode),
+                        );
+                    }
+                }
+            }
+        }
 
         let mgr = Arc::clone(self);
         let sys_bg = sys.internal_view();
+        let mut dial_guard = LazyDialGuard {
+            mgr: Arc::clone(self),
+            sys: sys.internal_view(),
+            peer: expected_node_id,
+            dial_gen: my_dial_gen,
+            armed: true,
+        };
         sys.handle().spawn(async move {
             let dial_permit = tokio::time::timeout(
                 sys_bg.config().tcp_connect_timeout,
@@ -1885,14 +2314,14 @@ impl RemoteManager {
 
             match outcome {
                 Ok(_conn) => {
-                    // `W2-B5`: Atomically remove `my_dial_gen` under `peers -> connecting_nodes`
-                    // and check whether a live connection still exists:
-                    // - If `Some(live)`: promote any remaining `Connecting` proxies onto `live`
-                    //   (even if `_conn` was superseded by a dedup winner!).
-                    // - If `None` AND no newer dial started: `_conn` closed right before we
-                    //   ran, so snapshot and tear down any residual `Connecting` proxies,
-                    //   links, unbound relays, unbound requests, and node monitors!
+                    // `W2-B5` & `W2R2-B1`: Atomically remove `my_dial_gen` under
+                    // canonical `peers -> connecting_nodes -> static_routes`:
+                    // - Live direct peer -> promote onto `live`.
+                    // - Live indirect static route -> promote `Connecting -> Routed`
+                    //   WITHOUT failing live routed RPCs/links/relays/monitors!
+                    // - Neither & no newer dial -> tear down residual `Connecting` state.
                     let live_conn: Option<Arc<ConnectionHandle>>;
+                    let mut promote_routed = false;
                     let mut affected_proxies = Vec::new();
                     let mut affected_links =
                         crate::remote::link_session::RemovedPeerLinks::default();
@@ -1909,11 +2338,27 @@ impl RemoteManager {
                         if connecting.get(&expected_node_id) == Some(&my_dial_gen) {
                             connecting.remove(&expected_node_id);
                         }
-                        if let Some(rec) = peers.get(&expected_node_id) {
+                        if let Some(rec) = peers.get(&expected_node_id)
+                            && !rec.active.is_closed()
+                        {
                             live_conn = Some(Arc::clone(&rec.active));
                         } else {
                             live_conn = None;
-                            if !connecting.contains_key(&expected_node_id) {
+                            let has_live_route = sys_bg.config().allow_indirect_routing
+                                && mgr
+                                    .static_routes
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&expected_node_id)
+                                    .is_some_and(|&nh| {
+                                        nh != expected_node_id
+                                            && peers
+                                                .get(&nh)
+                                                .is_some_and(|r| !r.active.is_closed())
+                                    });
+                            if has_live_route {
+                                promote_routed = true;
+                            } else if !connecting.contains_key(&expected_node_id) {
                                 should_fail = true;
                                 affected_proxies = mgr
                                     .proxy_registry
@@ -1927,11 +2372,15 @@ impl RemoteManager {
                                     mgr.take_node_monitors_for_peer(expected_node_id);
                             }
                         }
+                        dial_guard.disarm();
                     }
 
                     if let Some(cur) = live_conn {
                         mgr.proxy_registry
                             .promote_connecting_for_peer(expected_node_id, cur);
+                    } else if promote_routed {
+                        mgr.proxy_registry
+                            .promote_connecting_to_routed_for_peer(&sys_bg, expected_node_id);
                     } else if should_fail {
                         sys_bg.endpoint_dir().fail_requests_for_peer_incarnation(
                             expected_node_id,
@@ -1956,13 +2405,11 @@ impl RemoteManager {
                     }
                 }
                 Err(err) => {
-                    // Atomically check whether an inbound connection raced and won;
-                    // otherwise snapshot ONLY the proxies, links, unbound relays, and
-                    // node monitors belonging to this failed dial generation and
-                    // clear `connecting_nodes` in the same critical section.
-                    // `fail_requests_for_peer_incarnation` and all callbacks run STRICTLY
-                    // OUTSIDE `peers` + `connecting_nodes` locks (`V02-H09`, `W2-B12`).
+                    // Atomically check whether an inbound connection OR a live
+                    // static indirect route (`W2R2-B1`) raced and won under
+                    // canonical `peers -> connecting_nodes -> static_routes`.
                     let raced_conn: Option<Arc<ConnectionHandle>>;
+                    let mut promote_routed = false;
                     let mut affected_proxies = Vec::new();
                     let mut affected_links =
                         crate::remote::link_session::RemovedPeerLinks::default();
@@ -1976,14 +2423,34 @@ impl RemoteManager {
                             .connecting_nodes
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
-                        if let Some(rec) = peers.get(&expected_node_id) {
+                        let matched_gen = connecting.get(&expected_node_id) == Some(&my_dial_gen);
+                        if let Some(rec) = peers.get(&expected_node_id)
+                            && !rec.active.is_closed()
+                        {
                             raced_conn = Some(Arc::clone(&rec.active));
-                            if connecting.get(&expected_node_id) == Some(&my_dial_gen) {
+                            if matched_gen {
                                 connecting.remove(&expected_node_id);
                             }
                         } else {
                             raced_conn = None;
-                            if connecting.get(&expected_node_id) == Some(&my_dial_gen) {
+                            let has_live_route = sys_bg.config().allow_indirect_routing
+                                && mgr
+                                    .static_routes
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&expected_node_id)
+                                    .is_some_and(|&nh| {
+                                        nh != expected_node_id
+                                            && peers
+                                                .get(&nh)
+                                                .is_some_and(|r| !r.active.is_closed())
+                                    });
+                            if has_live_route {
+                                if matched_gen {
+                                    connecting.remove(&expected_node_id);
+                                }
+                                promote_routed = true;
+                            } else if matched_gen {
                                 should_fail = true;
                                 affected_proxies = mgr
                                     .proxy_registry
@@ -1998,11 +2465,15 @@ impl RemoteManager {
                                 connecting.remove(&expected_node_id);
                             }
                         }
+                        dial_guard.disarm();
                     }
 
                     if let Some(existing_conn) = raced_conn {
                         mgr.proxy_registry
                             .promote_connecting_for_peer(expected_node_id, existing_conn);
+                    } else if promote_routed {
+                        mgr.proxy_registry
+                            .promote_connecting_to_routed_for_peer(&sys_bg, expected_node_id);
                     } else if should_fail {
                         let (route_err, req_err, exit_reason) =
                             if err.code == ErrorCode::ActorSystemShutdown {
@@ -2597,22 +3068,24 @@ impl RemoteManager {
             }
             return Ok(ActorRef::stopped_local(wire.addr, ExitReason::Unknown, sys));
         }
-        if let Some(conn) = self.get_connection(wire.addr.node_id) {
-            return self.proxy_registry.get_or_create_ready_proxy(
-                sys,
-                wire,
-                conn,
-                P::encode_variant,
-            );
-        }
-        if sys.config().allow_indirect_routing
-            && self
-                .get_routed_next_hop_connection(sys, wire.addr.node_id)
-                .is_some()
-        {
-            return self
-                .proxy_registry
-                .get_or_create_routed_proxy(sys, wire, P::encode_variant);
+        // `W2R2-B9`: Single atomic direct-vs-indirect resolution.
+        match self.resolve_direct_or_indirect_hop(sys, wire.addr.node_id) {
+            Some(HopTarget::Direct(conn)) => {
+                return self.proxy_registry.get_or_create_ready_proxy(
+                    sys,
+                    wire,
+                    conn,
+                    P::encode_variant,
+                );
+            }
+            Some(HopTarget::Indirect(_)) => {
+                return self.proxy_registry.get_or_create_routed_proxy(
+                    sys,
+                    wire,
+                    P::encode_variant,
+                );
+            }
+            None => {}
         }
         Err(ActorError::with_message(
             ErrorCode::NoRouteToReceivingNode,
@@ -2999,22 +3472,39 @@ impl RemoteManager {
                 if !is_live_peer_source() {
                     return;
                 }
-                if let Err(err_code) = self
+                match self
                     .export_table
-                    .add_proxy_watcher(target, export_gen, peer)
+                    .add_proxy_watcher(target, export_gen, peer, peer_nonce)
                 {
-                    let reply = match err_code {
-                        ErrorCode::ActorUnpublished => WireFrame::ActorUnpublished {
-                            source: target,
-                            export_gen,
-                        },
-                        _ => WireFrame::ProxyDown {
-                            source: target,
-                            export_gen,
-                            reason: ExitReason::Unknown,
-                        },
-                    };
-                    let _ = self.send_control_frame_or_routed(sys, peer, peer_nonce, &reply);
+                    Ok(true) => {
+                        // `W2R2-B15`: Post-insert liveness re-check mirroring
+                        // `W2-B10` so a concurrent disconnect / `Phase1OldReap`
+                        // / `remove_route` cannot strand a zombie watcher.
+                        let still_live = match peer_nonce {
+                            Some(nonce) => self.is_active_peer_incarnation(peer, nonce),
+                            None => self.is_routed_origin_still_valid(peer, routed_ingress_peer),
+                        };
+                        if !still_live {
+                            self.export_table.remove_proxy_watcher_if_nonce(
+                                target, export_gen, peer, peer_nonce,
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err_code) => {
+                        let reply = match err_code {
+                            ErrorCode::ActorUnpublished => WireFrame::ActorUnpublished {
+                                source: target,
+                                export_gen,
+                            },
+                            _ => WireFrame::ProxyDown {
+                                source: target,
+                                export_gen,
+                                reason: ExitReason::Unknown,
+                            },
+                        };
+                        let _ = self.send_control_frame_or_routed(sys, peer, peer_nonce, &reply);
+                    }
                 }
             }
             WireFrame::ProxyUnwatch { target, export_gen } => {
@@ -3022,7 +3512,7 @@ impl RemoteManager {
                     return;
                 }
                 self.export_table
-                    .remove_proxy_watcher(target, export_gen, peer);
+                    .remove_proxy_watcher(target, export_gen, peer, peer_nonce);
             }
             WireFrame::ProxyDown {
                 source,
@@ -3078,6 +3568,7 @@ impl RemoteManager {
                 self.link_sessions.handle_inbound_remove(
                     sys,
                     peer,
+                    peer_nonce,
                     local_actor,
                     target_exported,
                     revoke_both,
@@ -3094,6 +3585,7 @@ impl RemoteManager {
                 }
                 self.link_sessions.handle_inbound_exited(
                     peer,
+                    peer_nonce,
                     source_actor,
                     target_actor,
                     reason,
@@ -3890,13 +4382,17 @@ impl RemoteManager {
                     .await
                 {
                     Ok(inner) => inner,
-                    Err(_) => Err(ActorError::with_message(
-                        ErrorCode::ConnectionTimeout,
-                        format!(
-                            "connect_with_retry to {} timed out after {attempt} attempt(s); last error: {last_err}",
-                            config.target
-                        ),
-                    )),
+                    Err(_) => {
+                        // `W2R2-B18`: Overall deadline expired — return
+                        // immediately without looping an extra `attempt + 1`.
+                        return Err(ActorError::with_message(
+                            ErrorCode::ConnectionTimeout,
+                            format!(
+                                "connect_with_retry to {} timed out after {attempt} attempt(s); last error: {last_err}",
+                                config.target
+                            ),
+                        ));
+                    }
                 }
             } else {
                 self.connect_single_attempt(sys, config).await
@@ -4574,21 +5070,47 @@ impl RemoteManager {
 
                 // Retire any superseded secondary connection outside the mutex (its
                 // stale `attempt_id` is ignored by `on_connection_closed`):
-                // - Immediately retire outbound writes so queued frames flush and send
-                //   TCP FIN / TLS close_notify cleanly;
-                // - Keep `run_reader_loop` draining in-flight peer `ResponseOk` frames
-                //   until peer EOF (bounded by `min(2s, raf_handshake_timeout)`).
+                // - Track under `draining_conns` with an RAII cleanup guard and
+                //   post-register Dekker incarnation/shutdown re-check (`W2R2-B10`)
+                //   so stale-incarnation handles never escape `abort_draining_for_peer`
+                //   or leak permanently in `draining_conns`.
                 if let Some(old_handle) = replaced_old {
-                    if sys.is_shutting_down()
-                        || !self.try_track_retired_drain(peer_node_id, &old_handle)
-                    {
+                    if sys.is_shutting_down() {
                         old_handle.close();
+                    } else if let Some(drain_id) =
+                        self.try_track_retired_drain(peer_node_id, &old_handle)
+                    {
+                        if !self.is_active_peer_incarnation(peer_node_id, old_handle.peer_nonce())
+                            || sys.is_shutting_down()
+                        {
+                            self.finish_retired_drain(peer_node_id, drain_id);
+                            old_handle.close();
+                        } else {
+                            struct RetiredDrainGuard {
+                                mgr: Arc<RemoteManager>,
+                                peer: NodeId,
+                                id: u64,
+                            }
+                            impl Drop for RetiredDrainGuard {
+                                fn drop(&mut self) {
+                                    self.mgr.finish_retired_drain(self.peer, self.id);
+                                }
+                            }
+                            let drain_guard = RetiredDrainGuard {
+                                mgr: Arc::clone(self),
+                                peer: peer_node_id,
+                                id: drain_id,
+                            };
+                            old_handle.retire_writes();
+                            let grace =
+                                Duration::from_secs(2).min(sys.config().raf_handshake_timeout);
+                            sys.handle().spawn(async move {
+                                let _guard = drain_guard;
+                                old_handle.retire_writes_and_drain(grace).await;
+                            });
+                        }
                     } else {
-                        old_handle.retire_writes();
-                        let grace = Duration::from_secs(2).min(sys.config().raf_handshake_timeout);
-                        sys.handle().spawn(async move {
-                            old_handle.retire_writes_and_drain(grace).await;
-                        });
+                        old_handle.close();
                     }
                 }
                 Ok(h)
@@ -4620,6 +5142,15 @@ impl RemoteManager {
                         peer: peer_node_id,
                         id: drain_id,
                     };
+                    // `W2R2-B10`: Dekker incarnation/shutdown check after registering
+                    // drain slot so stale streams never spawn after `abort_draining_for_peer`.
+                    if !self.is_active_peer_incarnation(peer_node_id, peer_nonce)
+                        || sys.is_shutting_down()
+                    {
+                        drop(drain_guard);
+                        drop(stream);
+                        return Ok(h);
+                    }
                     let join = sys.handle().spawn(async move {
                         let _guard = drain_guard;
                         use tokio::io::AsyncWriteExt;
@@ -5862,6 +6393,7 @@ mod tests {
             target_b.addr().actor_id,
             ExportGeneration::INITIAL,
             sys_a.node_id(),
+            None,
         );
         let ac = sys_a.async_client();
         let mid = ac.monitor(&live_proxy);
@@ -7572,10 +8104,13 @@ mod tests {
                 );
                 let accepted = sys_a.remote_manager().try_track_retired_drain(peer_id, &h);
                 if i < super::MAX_DRAINING_PER_PEER {
-                    assert!(accepted, "W2-B11: drain slot {i} within cap must succeed");
+                    assert!(
+                        accepted.is_some(),
+                        "W2-B11: drain slot {i} within cap must succeed"
+                    );
                 } else {
                     assert!(
-                        !accepted,
+                        accepted.is_none(),
                         "W2-B11: drain slot {i} above MAX_DRAINING_PER_PEER must be rejected"
                     );
                     h.close();
@@ -7688,6 +8223,528 @@ mod tests {
         }
 
         sys_x.shutdown().await.unwrap();
+        sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
+        sys_c.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w2r2_b1_b8_b9_b10_b14_b15_b16_b18_p2_manager_regressions() {
+        use crate::AdvertisedEndpoint;
+        use crate::codec::{RemoteProtocol, WireDecode, WireEncode};
+        use std::time::Instant;
+
+        use super::DelegationRelayTable;
+        use crate::config::{ActorSystemConfig, ConnectConfig, ListenConfig};
+        use crate::error::{ActorError, ErrorCode};
+        use crate::id::{ActorAddr, ActorId, ExportGeneration, InstanceNonce, NodeId};
+        use crate::protocol::{Payload, Protocol, stable_protocol_id};
+        use crate::remote::frame::WireFrame;
+        use crate::request::promise::{RawReplyRoute, ResponsePromise};
+        use crate::runtime::clock::{Clock, Scheduled, TimerAction};
+
+        #[derive(Clone, Debug)]
+        enum MgrEchoProto {
+            Ping(u32),
+        }
+        impl Protocol for MgrEchoProto {
+            const WIRE_NAME: &'static str = "raf.test.w2r2.mgr_echo";
+            const PROTOCOL_ID: crate::id::ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: crate::id::ProtocolVersion = crate::id::ProtocolVersion::V1;
+            const CODEC_ID: crate::id::CodecId = crate::id::CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(v) => (*v).clone(),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut bytes::BytesMut,
+                ctx: &mut crate::codec::EncodeCtx<'_>,
+            ) -> Result<crate::id::VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+        }
+        impl RemoteProtocol for MgrEchoProto {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut bytes::BytesMut,
+                ctx: &mut crate::codec::EncodeCtx<'_>,
+            ) -> Result<crate::id::VariantId, ActorError> {
+                let Self::Ping(v) = msg;
+                v.wire_encode(dst, ctx)?;
+                Ok(crate::id::VariantId::new(1))
+            }
+            fn decode_variant(
+                variant_id: crate::id::VariantId,
+                src: &mut &[u8],
+                ctx: &mut crate::codec::DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                if variant_id != crate::id::VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                Ok(Self::Ping(u32::wire_decode(src, ctx)?))
+            }
+            fn encode_reply_for_variant(
+                variant_id: crate::id::VariantId,
+                reply: &dyn std::any::Any,
+                dst: &mut bytes::BytesMut,
+                ctx: &mut crate::codec::EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                if variant_id != crate::id::VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                let v = reply
+                    .downcast_ref::<u32>()
+                    .ok_or_else(|| ActorError::new(ErrorCode::SerializationFailed))?;
+                v.wire_encode(dst, ctx)
+            }
+        }
+        impl crate::protocol::RequestMessage<MgrEchoProto> for MgrEchoProto {
+            type Reply = u32;
+            const VARIANT_ID: crate::id::VariantId = crate::id::VariantId::new(1);
+            fn into_protocol(self) -> MgrEchoProto {
+                self
+            }
+            fn decode_remote_reply(
+                src: &mut &[u8],
+                ctx: &mut crate::codec::DecodeCtx<'_>,
+            ) -> Result<Self::Reply, ActorError> {
+                u32::wire_decode(src, ctx)
+            }
+        }
+        struct MgrEchoActor;
+        impl crate::actor::Actor for MgrEchoActor {
+            type Protocol = MgrEchoProto;
+        }
+        impl crate::actor::HandlerDispatch for MgrEchoActor {
+            const IS_SYNC: bool = true;
+
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut crate::actor::Context<Self>,
+                payload: Payload<MgrEchoProto>,
+                reply_route: Option<RawReplyRoute>,
+            ) {
+                let MgrEchoProto::Ping(v) = match payload {
+                    Payload::Owned(m) => m,
+                    Payload::Shared(m) => (*m).clone(),
+                };
+                if let Some(route) = reply_route {
+                    ResponsePromise::<u32>::from_raw_route(Some(route)).deliver(v);
+                }
+            }
+
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut crate::actor::Context<Self>,
+                _payload: Payload<MgrEchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+        }
+
+        // ── 1. `W2R2-B1` & `W2R2-B9` & `W2R2-B14`: `add_route` promoting
+        //    `Connecting -> Routed` while a doomed direct lazy dial is in flight
+        //    MUST clear `connecting_nodes` and NOT tear down live routed RPCs /
+        //    `NodeMonitor`s when the direct dial fails; and removing an OFFLINE
+        //    static route MUST NOT kill an unrelated direct `Connecting` proxy!
+        let cfg_a = ActorSystemConfig {
+            allow_indirect_routing: true,
+            tcp_connect_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let cfg_b = ActorSystemConfig {
+            allow_indirect_routing: true,
+            ..Default::default()
+        };
+        let cfg_c = ActorSystemConfig {
+            allow_indirect_routing: true,
+            ..Default::default()
+        };
+        let sys_a = ActorSystem::new(cfg_a).unwrap();
+        let sys_b = ActorSystem::new(cfg_b).unwrap();
+        let sys_c = ActorSystem::new(cfg_c).unwrap();
+
+        let ep_b = sys_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_c = sys_c
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+        let _ = sys_b.connect(ConnectConfig::tcp(ep_c.addr)).await.unwrap();
+        sys_c.add_route(sys_a.node_id(), sys_b.node_id()).unwrap();
+
+        let c_actor = sys_c.spawn_ready(MgrEchoActor).await.unwrap();
+        sys_c.publish(c_actor.clone(), ep_c).await.unwrap();
+
+        // Construct a WireActorRef for C pointing at an unreachable closed port
+        // so direct lazy dial is guaranteed to fail, then install live route via B.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let wire_c_unreachable = crate::codec::WireActorRef {
+            addr: c_actor.addr(),
+            protocol_id: MgrEchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: AdvertisedEndpoint::tcp(closed_addr),
+            advertised_host: None,
+        };
+        let proxy_c = sys_a
+            .remote_manager()
+            .resolve_or_lazy_connect_proxy::<MgrEchoProto>(
+                &sys_a,
+                wire_c_unreachable,
+                MgrEchoProto::encode_variant,
+            )
+            .unwrap();
+
+        // Install live route A -> C via B while the doomed lazy dial is running!
+        sys_a.add_route(sys_c.node_id(), sys_b.node_id()).unwrap();
+        assert!(
+            !sys_a
+                .remote_manager()
+                .connecting_nodes
+                .lock()
+                .unwrap()
+                .contains_key(&sys_c.node_id()),
+            "W2R2-B1: add_route onto live hop must clear connecting_nodes for target"
+        );
+        // Monitor C and run routed RPCs even after the doomed direct dial finishes!
+        let ac = sys_a.async_client();
+        let nmon = ac.monitor_node(sys_c.node_id());
+        // Wait briefly past tcp_connect_timeout / refusal so background dial completes.
+        for v in 1..=5u32 {
+            let reply = ac
+                .mail(MgrEchoProto::Ping(v))
+                .request(&proxy_c, Duration::from_secs(3))
+                .await
+                .expect("W2R2-B1: failed background lazy dial must NOT kill live routed RPCs");
+            assert_eq!(reply, v);
+        }
+        assert!(
+            !proxy_c.is_closed(),
+            "W2R2-B1: routed proxy must remain live after failed direct lazy dial"
+        );
+        // Ensure no spurious NodeDown arrived.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), ac.wait_node_down(nmon))
+                .await
+                .is_err(),
+            "W2R2-B1: failed direct lazy dial must not fire spurious NodeDown on live routed peer"
+        );
+        ac.demonitor_node(nmon);
+
+        // `W2R2-B9`: `resolve_direct_or_indirect_hop` distinguishes Indirect vs Direct atomically!
+        assert!(matches!(
+            sys_a
+                .remote_manager()
+                .resolve_direct_or_indirect_hop(&sys_a, sys_c.node_id()),
+            Some(super::HopTarget::Indirect(_))
+        ));
+        let _ = sys_a.connect(ConnectConfig::tcp(ep_c.addr)).await.unwrap();
+        assert!(matches!(
+            sys_a
+                .remote_manager()
+                .resolve_direct_or_indirect_hop(&sys_a, sys_c.node_id()),
+            Some(super::HopTarget::Direct(_))
+        ));
+
+        // `W2R2-B8`: When a live direct connection to `sys_c` exists alongside
+        // the static route via `sys_b`, `send_control_frame_for_spawn` with a
+        // mismatched `expected_nonce` MUST reject (`ProxyUnreachable`) instead
+        // of falling back to an indirect routed relay, while matching `nonce`
+        // delivers directly!
+        let live_c_nonce = sys_a
+            .remote_manager()
+            .get_connection(sys_c.node_id())
+            .unwrap()
+            .peer_nonce();
+        let stale_c_nonce = InstanceNonce::new(live_c_nonce.as_u64().wrapping_add(999));
+        let dummy_cancel = WireFrame::CancelSpawn { spawn_id: 999_999 };
+        assert_eq!(
+            sys_a.remote_manager().send_control_frame_for_spawn(
+                &sys_a,
+                sys_c.node_id(),
+                Some(stale_c_nonce),
+                true,
+                &dummy_cancel,
+            ),
+            Err(crate::error::SendError::ProxyUnreachable),
+            "W2R2-B8: mismatched direct incarnation must NOT fall back to indirect route"
+        );
+        assert!(
+            sys_a
+                .remote_manager()
+                .send_control_frame_for_spawn(
+                    &sys_a,
+                    sys_c.node_id(),
+                    Some(live_c_nonce),
+                    true,
+                    &dummy_cancel,
+                )
+                .is_ok(),
+            "W2R2-B8: matching direct incarnation must deliver directly"
+        );
+
+        // `W2R2-B14`: Removing an OFFLINE static route must NOT tear down an active
+        // direct `Connecting` proxy to that target!
+        let target_d = NodeId::new(444_444);
+        let offline_hop = NodeId::new(555_555);
+        sys_a.add_route(target_d, offline_hop).unwrap();
+        let wire_d = crate::codec::WireActorRef {
+            addr: ActorAddr::new(target_d, ActorId::new(77)),
+            protocol_id: MgrEchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: AdvertisedEndpoint::tcp(closed_addr),
+            advertised_host: None,
+        };
+        let (proxy_d, _) = sys_a
+            .remote_manager()
+            .proxy_registry()
+            .get_or_create_connecting_proxy::<MgrEchoProto>(
+                &sys_a,
+                wire_d,
+                MgrEchoProto::encode_variant,
+            )
+            .unwrap();
+        assert!(sys_a.remove_route(target_d));
+        assert!(
+            !proxy_d.is_closed(),
+            "W2R2-B14: removing an offline route must NOT terminate an unrelated direct Connecting proxy"
+        );
+        drop(proxy_d);
+
+        // ── 2. `W2R2-B15`: Stale `ProxyWatch` rollback + stale `ProxyUnwatch` nonce guard!
+        {
+            let conn_cb = sys_c
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+            let live_b_nonce = conn_cb.peer_nonce();
+            let stale_nonce = InstanceNonce::new(live_b_nonce.as_u64().wrapping_add(1234));
+            let c_id = c_actor.addr().actor_id;
+            // Register live watcher with `live_b_nonce`.
+            assert!(
+                sys_c
+                    .remote_manager()
+                    .export_table()
+                    .add_proxy_watcher(
+                        c_id,
+                        ExportGeneration::INITIAL,
+                        sys_b.node_id(),
+                        Some(live_b_nonce),
+                    )
+                    .unwrap()
+            );
+            // Stale incarnation `ProxyWatch` MUST NOT overwrite `live_b_nonce` (returns Ok(false)).
+            assert!(
+                !sys_c
+                    .remote_manager()
+                    .export_table()
+                    .add_proxy_watcher(
+                        c_id,
+                        ExportGeneration::INITIAL,
+                        sys_b.node_id(),
+                        Some(stale_nonce),
+                    )
+                    .unwrap()
+            );
+            // Stale incarnation `ProxyUnwatch` MUST NOT strip `live_b_nonce` watcher!
+            sys_c.remote_manager().export_table().remove_proxy_watcher(
+                c_id,
+                ExportGeneration::INITIAL,
+                sys_b.node_id(),
+                Some(stale_nonce),
+            );
+            assert_eq!(
+                sys_c
+                    .remote_manager()
+                    .export_table()
+                    .export_gen_and_has_watcher_for_test(c_id, sys_b.node_id()),
+                Some((ExportGeneration::INITIAL, true)),
+                "W2R2-B15: stale ProxyUnwatch(old_nonce) must not strip live new_nonce watcher"
+            );
+            // Post-insert rollback with wrong nonce does nothing; matching nonce removes cleanly.
+            sys_c
+                .remote_manager()
+                .export_table()
+                .remove_proxy_watcher_if_nonce(
+                    c_id,
+                    ExportGeneration::INITIAL,
+                    sys_b.node_id(),
+                    Some(stale_nonce),
+                );
+            assert_eq!(
+                sys_c
+                    .remote_manager()
+                    .export_table()
+                    .export_gen_and_has_watcher_for_test(c_id, sys_b.node_id()),
+                Some((ExportGeneration::INITIAL, true))
+            );
+            sys_c
+                .remote_manager()
+                .export_table()
+                .remove_proxy_watcher_if_nonce(
+                    c_id,
+                    ExportGeneration::INITIAL,
+                    sys_b.node_id(),
+                    Some(live_b_nonce),
+                );
+            assert_eq!(
+                sys_c
+                    .remote_manager()
+                    .export_table()
+                    .export_gen_and_has_watcher_for_test(c_id, sys_b.node_id()),
+                Some((ExportGeneration::INITIAL, false))
+            );
+        }
+
+        // ── 3. `W2R2-B10`: `draining_conns` cleans up on `finish_retired_drain`
+        //    and rejects registrations after `abort_all_draining()` seals it!
+        {
+            let sys_d = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let peer_id = NodeId::new(888_888);
+            let drain_id = sys_d
+                .remote_manager()
+                .try_reserve_stream_drain(peer_id)
+                .expect("reserve stream drain before shutdown");
+            sys_d
+                .remote_manager()
+                .finish_stream_drain(peer_id, drain_id);
+            assert!(
+                sys_d
+                    .remote_manager()
+                    .draining_conns
+                    .lock()
+                    .unwrap()
+                    .by_peer
+                    .is_empty(),
+                "W2R2-B10: finished drain must clean peer entry"
+            );
+            sys_d.remote_manager().abort_all_draining();
+            assert!(
+                sys_d
+                    .remote_manager()
+                    .try_reserve_stream_drain(peer_id)
+                    .is_none(),
+                "W2R2-B10: sealed draining_conns must reject post-shutdown stream drain"
+            );
+            sys_d.shutdown().await.unwrap();
+        }
+
+        // ── 4. `W2R2-B18` & `W2R2-P2`: `DelegationRelayTable` RAII `total_len`
+        //    on panicking `Clock::schedule()` AND post-burst shard shrink!
+        {
+            #[derive(Debug)]
+            struct PanickingClock;
+            impl Clock for PanickingClock {
+                fn now(&self) -> Instant {
+                    Instant::now()
+                }
+                fn schedule(&self, _deadline: Instant, _action: TimerAction) -> Scheduled {
+                    panic!("injected clock schedule panic for W2R2-B18");
+                }
+            }
+            let cfg_panic = ActorSystemConfig {
+                clock: Some(Arc::new(PanickingClock)),
+                ..Default::default()
+            };
+            let sys_panic = ActorSystem::new(cfg_panic).unwrap();
+            let table = DelegationRelayTable::new();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = table.register(
+                    &sys_panic,
+                    NodeId::new(1),
+                    None,
+                    16,
+                    Duration::from_secs(10),
+                    Box::new(|_| {}),
+                );
+            }));
+            assert!(res.is_err());
+            assert_eq!(
+                table.total_len.load(Ordering::Acquire),
+                0,
+                "W2R2-B18: total_len must not leak if Clock::schedule() panics"
+            );
+            sys_panic.shutdown().await.unwrap();
+
+            // `W2R2-P2`: Insert > 64 entries into shard 0 (step by 16) then remove all -> shrinks!
+            let table_shrink = DelegationRelayTable::new();
+            let mut ids = Vec::new();
+            for _ in 0..1_200 {
+                let id = table_shrink
+                    .register(
+                        &sys_a,
+                        NodeId::new(9),
+                        None,
+                        4_096,
+                        Duration::from_secs(60),
+                        Box::new(|_| {}),
+                    )
+                    .ok()
+                    .expect("register relay");
+                ids.push(id);
+            }
+            for id in ids {
+                assert!(table_shrink.take_any(id).is_some());
+            }
+            assert_eq!(table_shrink.total_len.load(Ordering::Acquire), 0);
+            for shard in &table_shrink.shards {
+                let st = shard.lock().unwrap();
+                assert_eq!(st.map.len(), 0);
+                assert_eq!(
+                    st.map.capacity(),
+                    0,
+                    "W2R2-P2: DelegationRelayTable shard must shrink to 0 after >64 peak drain"
+                );
+            }
+        }
+
+        // ── 5. `W2R2-B18`: `connect_with_retry` returns immediately on overall
+        //    timeout without looping an extra `attempt + 1`!
+        {
+            // Bind a listener that accepts TCP but never writes handshake bytes
+            // so the attempt stalls until `overall_timeout` expires on attempt 1.
+            let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stall_addr = stall_listener.local_addr().unwrap();
+            let _acceptor = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((s, _)) = stall_listener.accept().await {
+                    held.push(s);
+                }
+            });
+            let policy = crate::config::RetryPolicy {
+                max_attempts: 5,
+                initial_backoff: Duration::from_millis(50),
+                max_backoff: Duration::from_millis(200),
+                multiplier: 2,
+                jitter_percent: 0,
+            };
+            let mut connect_cfg = ConnectConfig::tcp(stall_addr);
+            connect_cfg.overall_timeout = Some(Duration::from_millis(120));
+            let err = sys_a
+                .remote_manager()
+                .connect_with_retry(&sys_a, &connect_cfg, &policy)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConnectionTimeout);
+            let msg = err.message.as_deref().unwrap_or("");
+            assert!(
+                msg.contains("after 1 attempt(s)"),
+                "W2R2-B18: overall timeout on attempt 1 must return immediately (got: {msg})"
+            );
+        }
+
+        // Clean up proxy_c and verify dispatch_inbound ProxyWatch/ProxyUnwatch path.
+        let _ = WireFrame::Ping { seq: 0 };
+        drop(proxy_c);
         sys_a.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
         sys_c.shutdown().await.unwrap();

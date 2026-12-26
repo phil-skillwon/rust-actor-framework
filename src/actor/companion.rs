@@ -269,8 +269,8 @@ impl<P: Protocol> ActorCompanion<P> {
                     // forced internally; treat as graceful drain.
                     self.draining_shutdown = true;
                 }
-                ControlSignal::LinkedExit(exit) => {
-                    if !self.anchor.header().accept_linked_exit(exit.source) {
+                ControlSignal::LinkedExit(seq, exit) => {
+                    if !self.anchor.header().accept_linked_exit(exit.source, seq) {
                         continue;
                     }
                     if exit.reason == ExitReason::Kill {
@@ -432,8 +432,8 @@ impl<P: Protocol> Drop for ActorCompanion<P> {
                     pending_reason = Some(r);
                     break;
                 }
-                ControlSignal::LinkedExit(exit)
-                    if self.anchor.header().accept_linked_exit(exit.source) =>
+                ControlSignal::LinkedExit(seq, exit)
+                    if self.anchor.header().accept_linked_exit(exit.source, seq) =>
                 {
                     if exit.reason == ExitReason::Kill {
                         pending_reason = Some(ExitReason::Kill);

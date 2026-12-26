@@ -748,12 +748,17 @@ pub(crate) struct LifecycleRareState {
     /// queued a `Down` envelope into this watcher's mailbox (CAF `disposable::dispose`
     /// parity: suppresses delivery when popped).
     pub(crate) suppressed_downs: LocalIdSet<MonitorId>,
+    /// Monotonic sequence counter for `ControlSignal::LinkedExit` queued into
+    /// this actor (`W2R2-B12`).
+    pub(crate) next_linked_exit_seq: u64,
     /// Count of queued `ControlSignal::LinkedExit` signals per peer still in
-    /// this actor's control channel and not yet popped (`R2-BUG-05`).
+    /// this actor's control channel and not yet popped (`R2-BUG-05`, `W2R2-B12`).
     pub(crate) pending_linked_exits: HashMap<ActorAddr, usize>,
-    /// Count of queued `ControlSignal::LinkedExit` signals per peer suppressed
-    /// by `unlink` after enqueue (`R2-BUG-05`).
-    pub(crate) suppressed_linked_exits: HashMap<ActorAddr, usize>,
+    /// Per-peer high-water mark: any `LinkedExit(seq, _)` from `source` with
+    /// `seq <= watermark` was recorded BEFORE `unlink` and must be suppressed
+    /// regardless of enqueue/pop interleaving (`W2R2-B12`). Removed once
+    /// `pending_linked_exits[source]` drains to `0`.
+    pub(crate) suppressed_linked_exit_watermark: HashMap<ActorAddr, u64>,
 }
 
 /// Cold lifecycle attachment collections lazily heap-allocated on first
@@ -1164,7 +1169,7 @@ impl ControlBlockHeader {
             .attachments
             .as_ref()
             .and_then(|att| att.rare.as_ref())
-            .map_or(0, |r| r.suppressed_linked_exits.values().sum())
+            .map_or(0, |r| r.suppressed_linked_exit_watermark.len())
     }
 
     /// Records the final `ExitReason`, removes stale outgoing monitor/link edges
@@ -1214,11 +1219,15 @@ impl ControlBlockHeader {
         // 2. Remove symmetric backlinks on linked peers and deliver `Exit` to each peer.
         if let Some(links) = att.links {
             for (_peer_addr, peer) in *links {
-                peer.remove_link_entry(self.addr);
-                peer.push_control(ControlSignal::LinkedExit(Exit {
-                    source: self.addr,
-                    reason: reason.clone(),
-                }));
+                if let Some(seq) = peer.remove_link_entry_for_exit(self.addr) {
+                    peer.push_control(ControlSignal::LinkedExit(
+                        seq,
+                        Exit {
+                            source: self.addr,
+                            reason: reason.clone(),
+                        },
+                    ));
+                }
             }
         }
 
@@ -1347,10 +1356,13 @@ impl ControlBlockHeader {
         !suppressed
     }
 
-    /// Checks whether a popped `ControlSignal::LinkedExit` from `source` should
-    /// be delivered (`true`) or suppressed because `unlink` already ran after the
-    /// exit signal was queued (`false`).
-    pub(crate) fn accept_linked_exit(&self, source: ActorAddr) -> bool {
+    /// Checks whether a popped `ControlSignal::LinkedExit(seq, exit)` from
+    /// `source` should be delivered (`true`) or suppressed because `unlink`
+    /// already ran after `seq` was recorded (`false`) (`W2R2-B12`).
+    pub(crate) fn accept_linked_exit(&self, source: ActorAddr, seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
         let mut guard = self
             .lifecycle_mu
             .lock()
@@ -1361,32 +1373,32 @@ impl ControlBlockHeader {
         let Some(rare) = att.rare.as_mut() else {
             return true;
         };
-        if let std::collections::hash_map::Entry::Occupied(mut e) =
-            rare.suppressed_linked_exits.entry(source)
-        {
-            if *e.get() > 1 {
-                *e.get_mut() -= 1;
-            } else {
-                e.remove();
-            }
-            return false;
-        }
-        if let std::collections::hash_map::Entry::Occupied(mut e) =
+        let drained = if let std::collections::hash_map::Entry::Occupied(mut e) =
             rare.pending_linked_exits.entry(source)
         {
             if *e.get() > 1 {
                 *e.get_mut() -= 1;
+                false
             } else {
                 e.remove();
+                true
             }
+        } else {
+            true
+        };
+        let suppressed = rare
+            .suppressed_linked_exit_watermark
+            .get(&source)
+            .is_some_and(|&wm| seq <= wm);
+        if drained {
+            rare.suppressed_linked_exit_watermark.remove(&source);
         }
-        true
+        !suppressed
     }
 
-    /// Marks any already-queued `ControlSignal::LinkedExit` signals from `source`
-    /// as suppressed (used by remote `unlink` cleanup). Moves exact pending count
-    /// into `suppressed_linked_exits` so neither future re-links nor repeated
-    /// `link -> unlink` sequences can drift (`R2-BUG-05`).
+    /// Marks any already-recorded `ControlSignal::LinkedExit` signals from
+    /// `source` as suppressed by advancing `suppressed_linked_exit_watermark`
+    /// to `next_linked_exit_seq` whenever in-flight signals exist (`W2R2-B12`).
     #[cfg(feature = "remote")]
     pub(crate) fn suppress_queued_linked_exit(&self, source: ActorAddr) {
         let mut guard = self
@@ -1396,16 +1408,16 @@ impl ControlBlockHeader {
         if guard.terminated_reason.is_none()
             && let Some(att) = guard.attachments.as_mut()
             && let Some(rare) = att.rare.as_mut()
-            && let Some(pending_count) = rare.pending_linked_exits.remove(&source)
-            && pending_count > 0
+            && rare.pending_linked_exits.get(&source).copied().unwrap_or(0) > 0
         {
-            *rare.suppressed_linked_exits.entry(source).or_insert(0) += pending_count;
+            let wm = rare.next_linked_exit_seq;
+            rare.suppressed_linked_exit_watermark.insert(source, wm);
         }
     }
 
     /// Combined `detach_on_terminate` + `suppress_queued_linked_exit` under a
-    /// single `lifecycle_mu` acquisition (`W2-P6`), dropping any detached
-    /// termination callback strictly outside `lifecycle_mu`.
+    /// single `lifecycle_mu` acquisition (`W2-P6`, `W2R2-B12`), dropping any
+    /// detached termination callback strictly outside `lifecycle_mu`.
     #[cfg(feature = "remote")]
     pub(crate) fn detach_on_terminate_and_suppress_linked_exit(
         &self,
@@ -1428,10 +1440,10 @@ impl ControlBlockHeader {
                     detached = att.on_terminate.remove(id);
                 }
                 if let Some(rare) = att.rare.as_mut()
-                    && let Some(pending_count) = rare.pending_linked_exits.remove(&source)
-                    && pending_count > 0
+                    && rare.pending_linked_exits.get(&source).copied().unwrap_or(0) > 0
                 {
-                    *rare.suppressed_linked_exits.entry(source).or_insert(0) += pending_count;
+                    let wm = rare.next_linked_exit_seq;
+                    rare.suppressed_linked_exit_watermark.insert(source, wm);
                 }
             }
             detached
@@ -1444,17 +1456,23 @@ impl ControlBlockHeader {
         }
     }
 
-    /// Records a newly queued `ControlSignal::LinkedExit` from `source` so a
-    /// subsequent `unlink` before the actor pops it can suppress it cleanly.
+    /// Records a newly queued `ControlSignal::LinkedExit` from `source` and
+    /// returns its monotonic sequence tag (`Some(seq >= 1)`), or `None` if this
+    /// actor has already terminated (`W2R2-B12`).
     #[cfg(feature = "remote")]
-    pub(crate) fn record_queued_linked_exit(&self, source: ActorAddr) {
+    pub(crate) fn record_queued_linked_exit(&self, source: ActorAddr) -> Option<u64> {
         let mut guard = self
             .lifecycle_mu
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.terminated_reason.is_none() {
             let rare = guard.attachments_mut().rare_mut();
+            rare.next_linked_exit_seq = rare.next_linked_exit_seq.wrapping_add(1).max(1);
+            let seq = rare.next_linked_exit_seq;
             *rare.pending_linked_exits.entry(source).or_insert(0) += 1;
+            Some(seq)
+        } else {
+            None
         }
     }
 }
@@ -1639,22 +1657,25 @@ impl LocalWeakHeader {
 
     #[cfg(feature = "remote")]
     #[inline]
-    pub(crate) fn record_queued_linked_exit(&self, source: ActorAddr) {
-        self.header().record_queued_linked_exit(source);
+    pub(crate) fn record_queued_linked_exit(&self, source: ActorAddr) -> Option<u64> {
+        self.header().record_queued_linked_exit(source)
     }
 
     #[cfg(feature = "remote")]
     #[inline]
-    pub(crate) fn push_linked_exit_pre_recorded(&self, exit: Exit) {
-        self.push_control(ControlSignal::LinkedExit(exit));
+    pub(crate) fn push_linked_exit_pre_recorded(&self, seq: Option<u64>, exit: Exit) {
+        if let Some(seq) = seq {
+            self.push_control(ControlSignal::LinkedExit(seq, exit));
+        }
     }
 
     #[cfg(feature = "remote")]
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn push_linked_exit(&self, exit: Exit) {
-        self.header().record_queued_linked_exit(exit.source);
-        self.push_control(ControlSignal::LinkedExit(exit));
+        if let Some(seq) = self.header().record_queued_linked_exit(exit.source) {
+            self.push_control(ControlSignal::LinkedExit(seq, exit));
+        }
     }
 
     #[cfg(feature = "remote")]
@@ -1755,31 +1776,37 @@ impl LocalWeakHeader {
     }
 
     /// Removes a specific `peer_addr` backlink from `self.links` during peer
-    /// termination, recording `pending_linked_exits` so a subsequent `unlink`
-    /// can suppress the queued `ControlSignal::LinkedExit`.
-    pub(crate) fn remove_link_entry(&self, peer_addr: ActorAddr) {
-        let removed = {
+    /// termination, returning `Some(seq)` iff the backlink was still present
+    /// and `self` is alive so a concurrent `unlink_pair` prevents duplicate
+    /// delivery and a later `unlink` suppresses strictly `seq <= watermark`
+    /// (`W2R2-B12`).
+    pub(crate) fn remove_link_entry_for_exit(&self, peer_addr: ActorAddr) -> Option<u64> {
+        let (removed, seq) = {
             let mut guard = self
                 .header()
                 .lifecycle_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let alive = guard.terminated_reason.is_none();
-            guard.attachments.as_mut().and_then(|att| {
+            let mut out_seq = None;
+            let r = guard.attachments.as_mut().and_then(|att| {
                 let r = att
                     .links
                     .as_mut()
                     .and_then(|links| links.remove(&peer_addr));
                 if r.is_some() && alive {
-                    *att.rare_mut()
-                        .pending_linked_exits
-                        .entry(peer_addr)
-                        .or_insert(0) += 1;
+                    let rare = att.rare_mut();
+                    rare.next_linked_exit_seq = rare.next_linked_exit_seq.wrapping_add(1).max(1);
+                    let seq = rare.next_linked_exit_seq;
+                    *rare.pending_linked_exits.entry(peer_addr).or_insert(0) += 1;
+                    out_seq = Some(seq);
                 }
                 r
-            })
+            });
+            (r, out_seq)
         };
         drop(removed);
+        seq
     }
 
     /// Installs a one-way `monitor` from `watcher` onto `target` (`self`).
@@ -2136,7 +2163,7 @@ impl LocalWeakHeader {
             (b, a)
         };
 
-        let immediate_exit: Option<(&LocalWeakHeader, Exit)> = {
+        let immediate_exit: Option<(&LocalWeakHeader, u64, Exit)> = {
             let mut g1 = first
                 .header()
                 .lifecycle_mu
@@ -2151,9 +2178,12 @@ impl LocalWeakHeader {
             match (&g1.terminated_reason, &g2.terminated_reason) {
                 (Some(r1), None) => {
                     let rare2 = g2.attachments_mut().rare_mut();
+                    rare2.next_linked_exit_seq = rare2.next_linked_exit_seq.wrapping_add(1).max(1);
+                    let seq = rare2.next_linked_exit_seq;
                     *rare2.pending_linked_exits.entry(first.addr()).or_insert(0) += 1;
                     Some((
                         second,
+                        seq,
                         Exit {
                             source: first.addr(),
                             reason: r1.clone(),
@@ -2162,9 +2192,12 @@ impl LocalWeakHeader {
                 }
                 (None, Some(r2)) => {
                     let rare1 = g1.attachments_mut().rare_mut();
+                    rare1.next_linked_exit_seq = rare1.next_linked_exit_seq.wrapping_add(1).max(1);
+                    let seq = rare1.next_linked_exit_seq;
                     *rare1.pending_linked_exits.entry(second.addr()).or_insert(0) += 1;
                     Some((
                         first,
+                        seq,
                         Exit {
                             source: second.addr(),
                             reason: r2.clone(),
@@ -2186,8 +2219,8 @@ impl LocalWeakHeader {
             }
         };
 
-        if let Some((recipient, exit)) = immediate_exit {
-            recipient.push_control(ControlSignal::LinkedExit(exit));
+        if let Some((recipient, seq, exit)) = immediate_exit {
+            recipient.push_control(ControlSignal::LinkedExit(seq, exit));
         }
     }
 
@@ -2221,17 +2254,18 @@ impl LocalWeakHeader {
                     .links
                     .as_mut()
                     .and_then(|links| links.remove(&second.addr()));
-                let queued_pending = att
-                    .rare
-                    .as_mut()
-                    .and_then(|rare| rare.pending_linked_exits.remove(&second.addr()))
-                    .unwrap_or(0);
-                let pending = queued_pending + usize::from(removed.is_some() && second_dead);
-                if !first_dead && pending > 0 {
-                    *att.rare_mut()
-                        .suppressed_linked_exits
-                        .entry(second.addr())
-                        .or_insert(0) += pending;
+                if !first_dead
+                    && let Some(rare) = att.rare.as_mut()
+                    && rare
+                        .pending_linked_exits
+                        .get(&second.addr())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                {
+                    let wm = rare.next_linked_exit_seq;
+                    rare.suppressed_linked_exit_watermark
+                        .insert(second.addr(), wm);
                 }
                 removed
             });
@@ -2240,17 +2274,18 @@ impl LocalWeakHeader {
                     .links
                     .as_mut()
                     .and_then(|links| links.remove(&first.addr()));
-                let queued_pending = att
-                    .rare
-                    .as_mut()
-                    .and_then(|rare| rare.pending_linked_exits.remove(&first.addr()))
-                    .unwrap_or(0);
-                let pending = queued_pending + usize::from(removed.is_some() && first_dead);
-                if !second_dead && pending > 0 {
-                    *att.rare_mut()
-                        .suppressed_linked_exits
-                        .entry(first.addr())
-                        .or_insert(0) += pending;
+                if !second_dead
+                    && let Some(rare) = att.rare.as_mut()
+                    && rare
+                        .pending_linked_exits
+                        .get(&first.addr())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                {
+                    let wm = rare.next_linked_exit_seq;
+                    rare.suppressed_linked_exit_watermark
+                        .insert(first.addr(), wm);
                 }
                 removed
             });
@@ -4365,6 +4400,57 @@ mod tests {
 
         assert!(anchor.header().mark_closed());
         assert!(!hdr.is_system_fully_shutdown());
+
+        drop(hdr);
+        drop(strong);
+        drop(anchor);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn w2r2_b12_linked_exit_sequence_watermark_survives_out_of_order_relink_miri_safe() {
+        let addr = ActorAddr::new(NodeId::new(1), ActorId::new(100));
+        let peer_b = ActorAddr::new(NodeId::new(2), ActorId::new(200));
+        let (strong, anchor) =
+            HostAnchor::<CbProto, u64>::allocate(addr, None, WakeSlot::new_async(), 42);
+        let hdr = strong.weak_header();
+
+        // Scenario 1: Old `seq1` recorded BEFORE unlink, new `seq2` recorded AFTER
+        // relink and popped FIRST. `seq2` MUST be delivered and `seq1` suppressed!
+        let seq1 = hdr.record_queued_linked_exit(peer_b).expect("seq1");
+        hdr.suppress_queued_linked_exit(peer_b);
+        let seq2 = hdr.record_queued_linked_exit(peer_b).expect("seq2");
+        assert!(seq2 > seq1);
+        assert_eq!(anchor.header().pending_linked_exit_count(), 2);
+        assert_eq!(anchor.header().suppressed_linked_exit_count(), 1);
+
+        assert!(
+            anchor.header().accept_linked_exit(peer_b, seq2),
+            "W2R2-B12: newer post-relink exit seq2 must NOT be swallowed by pre-unlink watermark"
+        );
+        assert_eq!(anchor.header().pending_linked_exit_count(), 1);
+        assert_eq!(anchor.header().suppressed_linked_exit_count(), 1);
+
+        assert!(
+            !anchor.header().accept_linked_exit(peer_b, seq1),
+            "W2R2-B12: stale pre-unlink exit seq1 must still be suppressed even when popped second"
+        );
+        assert_eq!(anchor.header().pending_linked_exit_count(), 0);
+        assert_eq!(anchor.header().suppressed_linked_exit_count(), 0);
+
+        // Scenario 2: In-order pop (`seq3` popped first, `seq4` popped second).
+        let seq3 = hdr.record_queued_linked_exit(peer_b).expect("seq3");
+        hdr.suppress_queued_linked_exit(peer_b);
+        let seq4 = hdr.record_queued_linked_exit(peer_b).expect("seq4");
+        assert!(!anchor.header().accept_linked_exit(peer_b, seq3));
+        assert!(anchor.header().accept_linked_exit(peer_b, seq4));
+        assert_eq!(anchor.header().pending_linked_exit_count(), 0);
+        assert_eq!(anchor.header().suppressed_linked_exit_count(), 0);
+
+        // Synthetic untagged `seq == 0` always delivers without touching maps.
+        assert!(anchor.header().accept_linked_exit(peer_b, 0));
+        assert_eq!(anchor.header().pending_linked_exit_count(), 0);
+        assert_eq!(anchor.header().suppressed_linked_exit_count(), 0);
 
         drop(hdr);
         drop(strong);

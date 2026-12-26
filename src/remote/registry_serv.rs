@@ -587,18 +587,20 @@ impl RegistryServ {
         payload: Bytes,
     ) -> Result<WireActorRef, ActorError> {
         let mgr = sys.remote_manager();
-        let direct_conn = mgr.get_connection(peer);
-        let peer_nonce = if let Some(ref conn) = direct_conn {
-            Some(conn.peer_nonce())
-        } else if sys.config().allow_indirect_routing
-            && mgr.get_routed_next_hop_connection(sys, peer).is_some()
-        {
-            None
-        } else {
-            return Err(ActorError::with_message(
-                ErrorCode::NoRouteToReceivingNode,
-                format!("no active connection or static route to peer node {peer}"),
-            ));
+        // `W2R2-B9`: Single atomic direct-vs-indirect resolution so a
+        // concurrent direct connect preserves exact `peer_nonce` pinning.
+        let (direct_conn, peer_nonce) = match mgr.resolve_direct_or_indirect_hop(sys, peer) {
+            Some(crate::remote::manager::HopTarget::Direct(conn)) => {
+                let nonce = conn.peer_nonce();
+                (Some(conn), Some(nonce))
+            }
+            Some(crate::remote::manager::HopTarget::Indirect(_)) => (None, None),
+            None => {
+                return Err(ActorError::with_message(
+                    ErrorCode::NoRouteToReceivingNode,
+                    format!("no active connection or static route to peer node {peer}"),
+                ));
+            }
         };
 
         let (msg_id, rx) = mgr.system_service_client().register_waiter(

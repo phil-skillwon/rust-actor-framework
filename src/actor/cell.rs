@@ -280,8 +280,8 @@ where
             while let Some(sig) = mailbox.pop_control() {
                 match sig {
                     ControlSignal::Kill => return Poll::Ready(AsyncPollOutcome::Killed),
-                    ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
-                        if header.accept_linked_exit(exit.source) {
+                    ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                        if header.accept_linked_exit(exit.source, seq) {
                             return Poll::Ready(AsyncPollOutcome::Killed);
                         }
                     }
@@ -356,8 +356,8 @@ async fn run_actor_task<A>(
                     early_reason = Some(ExitReason::Kill);
                     break;
                 }
-                ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
-                    if anchor.header().accept_linked_exit(exit.source) {
+                ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                    if anchor.header().accept_linked_exit(exit.source, seq) {
                         early_reason = Some(ExitReason::Kill);
                         break;
                     }
@@ -449,8 +449,8 @@ async fn run_actor_task_with<A, F, Fut>(
                     early_reason = Some(ExitReason::Kill);
                     break;
                 }
-                ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
-                    if anchor.header().accept_linked_exit(exit.source) {
+                ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                    if anchor.header().accept_linked_exit(exit.source, seq) {
                         early_reason = Some(ExitReason::Kill);
                         break;
                     }
@@ -708,8 +708,8 @@ async fn run_actor_running_and_exit<A>(
                                         break;
                                     }
                                 }
-                                ControlSignal::LinkedExit(exit) => {
-                                    if !anchor.header().accept_linked_exit(exit.source) {
+                                ControlSignal::LinkedExit(seq, exit) => {
+                                    if !anchor.header().accept_linked_exit(exit.source, seq) {
                                         continue;
                                     }
                                     // SPEC §8.2 / CAF scheduled_actor.cpp:704:
@@ -1289,8 +1289,8 @@ where
                             break;
                         }
                     }
-                    ControlSignal::LinkedExit(exit) => {
-                        if !anchor.header().accept_linked_exit(exit.source) {
+                    ControlSignal::LinkedExit(seq, exit) => {
+                        if !anchor.header().accept_linked_exit(exit.source, seq) {
                             continue;
                         }
                         if exit.reason == ExitReason::Kill {
@@ -1784,8 +1784,8 @@ where
                 }
                 return (true, ctx.__take_quit_reason());
             }
-            ControlSignal::LinkedExit(exit) => {
-                if !anchor.header().accept_linked_exit(exit.source) {
+            ControlSignal::LinkedExit(seq, exit) => {
+                if !anchor.header().accept_linked_exit(exit.source, seq) {
                     return (true, None);
                 }
                 if exit.reason == ExitReason::Kill {

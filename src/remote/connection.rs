@@ -1046,6 +1046,8 @@ impl ConnectionHandle {
         let notified = self.close_wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        // ARM64 Dekker fence paired with `close()` (`fetch_or(CONN_CLOSED_BIT, AcqRel); fence(SeqCst); notify_waiters()`) (`W2R2-B10`).
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.is_closed() || self.sys.is_fully_shutdown() {
             self.close();
             return;

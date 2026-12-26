@@ -1167,6 +1167,7 @@ impl WireFrame {
                 if let Some(bc) = f.broadcaster {
                     bc.wire_encode(dst, ctx)?;
                 }
+                ctx.check_additional_budget(dst, f.payload.len())?;
                 wire_buf::put_bytes(dst, &f.payload);
             }
             Self::Request(f) => {
@@ -1180,6 +1181,7 @@ impl WireFrame {
                     w.put_u32_le(f.variant_id.as_u32());
                     w.put_u64_le(f.message_id.as_raw());
                 });
+                ctx.check_additional_budget(dst, f.payload.len())?;
                 wire_buf::put_bytes(dst, &f.payload);
             }
             Self::ResponseOk(f) => {
@@ -1188,6 +1190,7 @@ impl WireFrame {
                     w.put_u64_le(f.dest_actor.as_u64());
                     w.put_u64_le(f.message_id.as_raw());
                 });
+                ctx.check_additional_budget(dst, f.payload.len())?;
                 wire_buf::put_bytes(dst, &f.payload);
             }
             Self::ResponseErr(f) => {
@@ -1292,6 +1295,10 @@ impl WireFrame {
                 }
                 let inner_len = u32::try_from(r.inner_payload.len())
                     .map_err(|_| ActorError::new(ErrorCode::FrameTooLarge))?;
+                ctx.check_additional_budget(
+                    dst,
+                    ROUTED_ENVELOPE_HEADER_LEN.saturating_add(r.inner_payload.len()),
+                )?;
                 wire_buf::write_fixed_with(dst, ROUTED_ENVELOPE_HEADER_LEN, |w| {
                     w.put_u8(0);
                     w.put_u64_le(r.origin_node.as_u64());
@@ -1465,9 +1472,11 @@ impl WireFrame {
                     let bc_actor = ActorId::new(u64::from_le_bytes(
                         b[fixed_len + 8..fixed_len + 16].try_into().ok()?,
                     ));
-                    (bc_node == routed.origin_node && !bc_actor.is_reserved_system())
-                        .then_some(bc_actor)
-                        .or(src_actor)
+                    (bc_node == routed.origin_node
+                        && bc_actor != ActorId::INVALID
+                        && !bc_actor.is_reserved_system())
+                    .then_some(bc_actor)
+                    .or(src_actor)
                 } else {
                     src_actor
                 };
@@ -3122,6 +3131,13 @@ mod tests {
             Some((Some(orig_sender), dst_actor, 8))
         );
 
+        // `W1R2-B5`: `broadcaster.actor_id == ActorId::INVALID` must fall back to `source_actor`.
+        let routed_invalid_bc = encode_one_way(Some(ActorAddr::new(origin, ActorId::INVALID)));
+        assert_eq!(
+            WireFrame::peek_routed_offload_meta(&routed_invalid_bc),
+            Some((Some(orig_sender), dst_actor, 8))
+        );
+
         // 2. `RoutedFrame::decode_inner` enforces `ctx.system().config().max_frame_size` (`REM-B14`).
         let oversized_routed = RoutedFrame {
             origin_node: origin,
@@ -3135,6 +3151,37 @@ mod tests {
         assert_eq!(
             oversized_routed.decode_inner(&mut dctx).unwrap_err().code,
             ErrorCode::FrameTooLarge
+        );
+
+        // 3. `W1R2-P4`: `WireFrame::encode_into` rejects oversized payloads BEFORE
+        //    allocating/copying the payload bytes into `dst`.
+        let oversized_one_way = WireFrame::OneWay(OneWayFrame {
+            source_actor: None,
+            source_node: None,
+            dest_actor: dst_actor,
+            export_gen: ExportGeneration::INITIAL,
+            protocol_id: ProtocolId::new(1),
+            protocol_version: ProtocolVersion::V1,
+            codec_id: CodecId::RAF_BINARY,
+            variant_id: VariantId::new(1),
+            priority: Priority::Normal,
+            broadcaster: None,
+            payload: Bytes::from(vec![0x77u8; 64 * 1024]),
+        });
+        let mut dst = BytesMut::with_capacity(64);
+        let mut enc = EncodeCtx::new(&sys);
+        assert_eq!(
+            oversized_one_way
+                .encode_into(&mut dst, &mut enc)
+                .unwrap_err()
+                .code,
+            ErrorCode::FrameTooLarge
+        );
+        assert!(dst.is_empty());
+        assert!(
+            dst.capacity() < 1024,
+            "W1R2-P4: oversized WireFrame::encode_into must not allocate 64 KiB before rejecting, cap={}",
+            dst.capacity()
         );
 
         sys.shutdown().await.unwrap();

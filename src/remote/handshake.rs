@@ -11,9 +11,9 @@ use crate::codec::{DecodeCtx, EncodeCtx};
 use crate::constants::{MAX_HANDSHAKE_FRAME_SIZE, WIRE_PROTOCOL_VERSION};
 use crate::error::{ActorError, ErrorCode};
 use crate::id::{ApplicationId, InstanceNonce, NodeId};
-use crate::remote::AdvertisedEndpoint;
 use crate::remote::frame::{FrameDecoder, FrameKind, HandshakeFrame, WireFrame};
 use crate::remote::transport::TransportStream;
+use crate::remote::{AdvertisedEndpoint, TransportKind};
 use crate::runtime::ActorSystem;
 
 /// Local node identity advertised during handshake.
@@ -31,6 +31,7 @@ pub(crate) struct VerifiedPeerHandshake {
     pub(crate) peer_node_id: NodeId,
     pub(crate) peer_nonce: InstanceNonce,
     pub(crate) peer_attempt_id: u64,
+    #[allow(dead_code)]
     pub(crate) peer_advertised: Option<AdvertisedEndpoint>,
     /// Preserved streaming decoder (upgraded to `config.max_frame_size`) so any
     /// frames pipelined behind the handshake byte stream are never dropped.
@@ -138,6 +139,7 @@ fn remaining_handshake_budget(
 
 fn validate_peer_handshake(
     local: &LocalHandshakeIdentity,
+    actual_transport: TransportKind,
     peer: HandshakeFrame,
     decoder: FrameDecoder,
 ) -> Result<HandshakeOutcome, ActorError> {
@@ -184,11 +186,14 @@ fn validate_peer_handshake(
         ));
     }
     // Strip unroutable/forbidden peer advertised endpoints (`0.0.0.0`, `::`,
-    // `::ffff:0.0.0.0`, multicast, broadcast, or port 0) so untrusted handshakes
-    // can never pollute peer routing tables (`REM-B2`).
-    let peer_advertised = peer
-        .advertised_endpoint
-        .filter(|ep| ep.addr.port() != 0 && !crate::remote::dns::is_forbidden_ip(ep.addr.ip()));
+    // `::ffff:0.0.0.0`, multicast, broadcast, port 0) AND any endpoint whose
+    // advertised transport disagrees with the established stream transport
+    // (preventing silent TLS downgrade via plain-TCP handshake, `REM-B2` / `W1R2-B3`).
+    let peer_advertised = peer.advertised_endpoint.filter(|ep| {
+        ep.transport == actual_transport
+            && ep.addr.port() != 0
+            && !crate::remote::dns::is_forbidden_ip(ep.addr.ip())
+    });
     Ok(HandshakeOutcome::Peer(VerifiedPeerHandshake {
         peer_node_id: peer.node_id,
         peer_nonce: peer.instance_nonce,
@@ -205,6 +210,7 @@ pub(crate) async fn perform_client_handshake(
     sys: &ActorSystem,
     timeout: Duration,
 ) -> Result<HandshakeOutcome, ActorError> {
+    let actual_transport = stream.transport_kind();
     let deadline = tokio::time::Instant::now().checked_add(timeout);
     let client_frame = WireFrame::ClientHandshake(HandshakeFrame {
         wire_version: WIRE_PROTOCOL_VERSION,
@@ -230,7 +236,7 @@ pub(crate) async fn perform_client_handshake(
     .await?;
 
     let upgraded = upgrade_decoder_limit(decoder, sys.config().max_frame_size);
-    validate_peer_handshake(&local, peer, upgraded)
+    validate_peer_handshake(&local, actual_transport, peer, upgraded)
 }
 
 /// Runs the inbound server-side RAF handshake (`ClientHandshake` -> `ServerHandshake`).
@@ -240,6 +246,7 @@ pub(crate) async fn perform_server_handshake(
     sys: &ActorSystem,
     timeout: Duration,
 ) -> Result<HandshakeOutcome, ActorError> {
+    let actual_transport = stream.transport_kind();
     let deadline = tokio::time::Instant::now().checked_add(timeout);
     let handshake_limit = MAX_HANDSHAKE_FRAME_SIZE.min(sys.config().max_frame_size);
     let mut decoder = FrameDecoder::new(handshake_limit);
@@ -270,7 +277,7 @@ pub(crate) async fn perform_server_handshake(
     };
 
     let upgraded = upgrade_decoder_limit(decoder, sys.config().max_frame_size);
-    let outcome = validate_peer_handshake(&local, peer, upgraded)?;
+    let outcome = validate_peer_handshake(&local, actual_transport, peer, upgraded)?;
     write_res?;
     Ok(outcome)
 }
@@ -319,10 +326,15 @@ mod tests {
             advertised_endpoint: None,
         };
         assert_eq!(
-            validate_peer_handshake(&local, bad_node, FrameDecoder::new(4096))
-                .err()
-                .unwrap()
-                .code,
+            validate_peer_handshake(
+                &local,
+                TransportKind::Tcp,
+                bad_node,
+                FrameDecoder::new(4096)
+            )
+            .err()
+            .unwrap()
+            .code,
             ErrorCode::ProtocolMismatch
         );
 
@@ -336,10 +348,15 @@ mod tests {
             advertised_endpoint: None,
         };
         assert_eq!(
-            validate_peer_handshake(&local, bad_nonce, FrameDecoder::new(4096))
-                .err()
-                .unwrap()
-                .code,
+            validate_peer_handshake(
+                &local,
+                TransportKind::Tcp,
+                bad_nonce,
+                FrameDecoder::new(4096)
+            )
+            .err()
+            .unwrap()
+            .code,
             ErrorCode::ProtocolMismatch
         );
 
@@ -360,7 +377,9 @@ mod tests {
                 attempt_id: 2,
                 advertised_endpoint: Some(AdvertisedEndpoint::tcp(bad_addr.parse().unwrap())),
             };
-            match validate_peer_handshake(&local, peer, FrameDecoder::new(4096)).unwrap() {
+            match validate_peer_handshake(&local, TransportKind::Tcp, peer, FrameDecoder::new(4096))
+                .unwrap()
+            {
                 HandshakeOutcome::Peer(verified) => {
                     assert!(
                         verified.peer_advertised.is_none(),
@@ -371,8 +390,32 @@ mod tests {
             }
         }
 
-        // 4. Valid routable advertised endpoint is preserved.
-        let valid_ep = AdvertisedEndpoint::tcp("127.0.0.1:9000".parse().unwrap());
+        // 4. Mismatched transport (e.g. TLS endpoint advertised inside plain TCP handshake)
+        //    MUST be stripped to prevent silent TLS downgrade (`W1R2-B3`).
+        let tls_ep = AdvertisedEndpoint::tls("127.0.0.1:9443".parse().unwrap());
+        let tcp_ep = AdvertisedEndpoint::tcp("127.0.0.1:9000".parse().unwrap());
+        for (actual, advertised) in [(TransportKind::Tcp, tls_ep), (TransportKind::Tls, tcp_ep)] {
+            let peer = HandshakeFrame {
+                wire_version: WIRE_PROTOCOL_VERSION,
+                application_id: local.application_id,
+                node_id: NodeId::new(200),
+                instance_nonce: InstanceNonce::new(2002),
+                attempt_id: 2,
+                advertised_endpoint: Some(advertised),
+            };
+            match validate_peer_handshake(&local, actual, peer, FrameDecoder::new(4096)).unwrap() {
+                HandshakeOutcome::Peer(verified) => {
+                    assert!(
+                        verified.peer_advertised.is_none(),
+                        "W1R2-B3: mismatched advertised transport {advertised} on {actual} stream must be stripped"
+                    );
+                }
+                HandshakeOutcome::SelfConnect => panic!("unexpected SelfConnect"),
+            }
+        }
+
+        // 5. Valid routable advertised endpoint with matching transport is preserved.
+        let valid_ep = tcp_ep;
         let good_peer = HandshakeFrame {
             wire_version: WIRE_PROTOCOL_VERSION,
             application_id: local.application_id,
@@ -381,7 +424,14 @@ mod tests {
             attempt_id: 2,
             advertised_endpoint: Some(valid_ep),
         };
-        match validate_peer_handshake(&local, good_peer, FrameDecoder::new(4096)).unwrap() {
+        match validate_peer_handshake(
+            &local,
+            TransportKind::Tcp,
+            good_peer,
+            FrameDecoder::new(4096),
+        )
+        .unwrap()
+        {
             HandshakeOutcome::Peer(verified) => {
                 assert_eq!(verified.peer_advertised, Some(valid_ep));
             }

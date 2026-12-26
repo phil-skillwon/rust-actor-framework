@@ -1652,8 +1652,10 @@ impl RemoteManager {
                 port: *port,
             },
             None => {
-                // Reject unroutable wildcard / zero-port endpoints (`V02-H10`).
-                if endpoint.addr.ip().is_unspecified() || endpoint.addr.port() == 0 {
+                // Reject unroutable wildcard / multicast / broadcast / zero-port endpoints (`V02-H10` / `W1R2-B6`).
+                if crate::remote::dns::is_forbidden_ip(endpoint.addr.ip())
+                    || endpoint.addr.port() == 0
+                {
                     return Err(ActorError::with_message(
                         ErrorCode::NoRouteToReceivingNode,
                         format!("refusing lazy dial to unroutable endpoint {endpoint}"),
@@ -1723,7 +1725,8 @@ impl RemoteManager {
             node_id: sys.node_id(),
             instance_nonce: sys.instance_nonce(),
             attempt_id,
-            advertised_endpoint: self.primary_routable_advertised_endpoint(),
+            advertised_endpoint: self
+                .primary_routable_advertised_endpoint_for(stream.transport_kind()),
         };
 
         let outcome = perform_client_handshake(&mut stream, local_id, sys, raf_timeout).await?;
@@ -1747,13 +1750,12 @@ impl RemoteManager {
                     ));
                 }
 
-                let mut endpoints = Vec::with_capacity(3);
+                // Register only locally dialed & verified endpoints in `endpoint_to_peer`
+                // (never untrusted self-asserted `peer_advertised`, `W1R2-B3`).
+                let mut endpoints = Vec::with_capacity(2);
                 endpoints.push(endpoint);
                 if connected_ep != endpoint {
                     endpoints.push(connected_ep);
-                }
-                if let Some(peer_ep) = verified.peer_advertised {
-                    endpoints.push(peer_ep);
                 }
                 let conn = self
                     .install_verified_connection(
@@ -1881,6 +1883,12 @@ impl RemoteManager {
                                 ),
                             )
                         })?;
+                    if ep.addr.port() == 0 || crate::remote::dns::is_forbidden_ip(ep.addr.ip()) {
+                        return Err(ActorError::with_message(
+                            ErrorCode::InvalidArgument,
+                            format!("cannot connect to unroutable/forbidden TLS endpoint {ep}"),
+                        ));
+                    }
                     let tcp = connect_tcp(ep.addr, sys.config().tcp_connect_timeout).await?;
                     let server_name = crate::remote::tls::resolve_server_name(
                         default_sni.as_deref(),
@@ -1900,7 +1908,8 @@ impl RemoteManager {
                         node_id: sys.node_id(),
                         instance_nonce: sys.instance_nonce(),
                         attempt_id,
-                        advertised_endpoint: self.primary_routable_advertised_endpoint(),
+                        advertised_endpoint: self
+                            .primary_routable_advertised_endpoint_for(stream.transport_kind()),
                     };
                     let outcome = perform_client_handshake(
                         &mut stream,
@@ -1912,11 +1921,7 @@ impl RemoteManager {
                     match outcome {
                         HandshakeOutcome::SelfConnect => Ok(sys.node_id()),
                         HandshakeOutcome::Peer(verified) => {
-                            let mut endpoints = Vec::with_capacity(2);
-                            endpoints.push(ep);
-                            if let Some(peer_ep) = verified.peer_advertised {
-                                endpoints.push(peer_ep);
-                            }
+                            let endpoints = [ep];
                             let _ = self
                                 .install_verified_connection(
                                     sys,
@@ -2011,7 +2016,8 @@ impl RemoteManager {
                         node_id: sys.node_id(),
                         instance_nonce: sys.instance_nonce(),
                         attempt_id,
-                        advertised_endpoint: self.primary_routable_advertised_endpoint(),
+                        advertised_endpoint: self
+                            .primary_routable_advertised_endpoint_for(stream.transport_kind()),
                     };
                     let outcome = perform_client_handshake(
                         &mut stream,
@@ -2023,11 +2029,7 @@ impl RemoteManager {
                     match outcome {
                         HandshakeOutcome::SelfConnect => Ok((sys.node_id(), connected_ep)),
                         HandshakeOutcome::Peer(verified) => {
-                            let mut endpoints = Vec::with_capacity(2);
-                            endpoints.push(connected_ep);
-                            if let Some(peer_ep) = verified.peer_advertised {
-                                endpoints.push(peer_ep);
-                            }
+                            let endpoints = [connected_ep];
                             let _ = self
                                 .install_verified_connection(
                                     sys,
@@ -2137,7 +2139,10 @@ impl RemoteManager {
             .unwrap_or_else(|p| p.into_inner())
             .get(lookup_ref)
             .copied()?;
-        if self.get_connection(nid).is_some_and(|c| !c.is_closed()) {
+        if self
+            .get_connection(nid)
+            .is_some_and(|c| !c.is_closed() && c.transport() == transport)
+        {
             Some((nid, ep))
         } else {
             None
@@ -2152,7 +2157,10 @@ impl RemoteManager {
             .unwrap_or_else(|p| p.into_inner())
             .get(&ep)
             .copied()?;
-        if self.get_connection(nid).is_some_and(|c| !c.is_closed()) {
+        if self
+            .get_connection(nid)
+            .is_some_and(|c| !c.is_closed() && c.transport() == ep.transport)
+        {
             Some(nid)
         } else {
             None
@@ -2222,16 +2230,24 @@ impl RemoteManager {
             .copied()
     }
 
-    /// Returns the first non-wildcard (`!ip.is_unspecified() && port != 0`)
-    /// open listening endpoint suitable for advertising in `HandshakeFrame`
-    /// (`V02-H10`), preventing `0.0.0.0`/`[::]` from polluting peer routing tables.
-    pub(crate) fn primary_routable_advertised_endpoint(&self) -> Option<AdvertisedEndpoint> {
+    /// Returns the first routable (`!is_forbidden_ip && port != 0`) open
+    /// listening endpoint matching `transport` for advertising in
+    /// `HandshakeFrame` (`V02-H10` / `W1R2-B3`), preventing wildcard, forbidden,
+    /// or mismatched-transport endpoints from polluting peer routing tables.
+    pub(crate) fn primary_routable_advertised_endpoint_for(
+        &self,
+        transport: TransportKind,
+    ) -> Option<AdvertisedEndpoint> {
         self.listener_order
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .copied()
-            .find(|ep| !ep.addr.ip().is_unspecified() && ep.addr.port() != 0)
+            .find(|ep| {
+                ep.transport == transport
+                    && ep.addr.port() != 0
+                    && !crate::remote::dns::is_forbidden_ip(ep.addr.ip())
+            })
     }
 
     /// Installs an inbound frame dispatcher (used by S22–S26).
@@ -3247,7 +3263,8 @@ impl RemoteManager {
             node_id: sys.node_id(),
             instance_nonce: sys.instance_nonce(),
             attempt_id,
-            advertised_endpoint: self.primary_routable_advertised_endpoint(),
+            advertised_endpoint: self
+                .primary_routable_advertised_endpoint_for(stream.transport_kind()),
         };
 
         let outcome = perform_server_handshake(
@@ -3261,10 +3278,9 @@ impl RemoteManager {
         match outcome {
             HandshakeOutcome::SelfConnect => Ok(()),
             HandshakeOutcome::Peer(verified) => {
-                let mut endpoints = Vec::with_capacity(1);
-                if let Some(peer_ep) = verified.peer_advertised {
-                    endpoints.push(peer_ep);
-                }
+                // Never insert unverified inbound `peer_advertised` endpoints
+                // into `endpoint_to_peer` so an untrusted inbound peer cannot
+                // hijack another node's endpoint or bypass TLS verification (`W1R2-B3`).
                 let _ = self
                     .install_verified_connection(
                         sys,
@@ -3275,7 +3291,7 @@ impl RemoteManager {
                         false,
                         stream,
                         verified.decoder,
-                        &endpoints,
+                        &[],
                     )
                     .await?;
                 Ok(())
@@ -3481,7 +3497,8 @@ impl RemoteManager {
             node_id: sys.node_id(),
             instance_nonce: sys.instance_nonce(),
             attempt_id,
-            advertised_endpoint: self.primary_routable_advertised_endpoint(),
+            advertised_endpoint: self
+                .primary_routable_advertised_endpoint_for(stream.transport_kind()),
         };
 
         let outcome = perform_client_handshake(&mut stream, local_id, sys, raf_timeout).await?;
@@ -3505,11 +3522,7 @@ impl RemoteManager {
                 Ok((sys.node_id(), dialed_ep))
             }
             HandshakeOutcome::Peer(verified) => {
-                let mut endpoints = Vec::with_capacity(2);
-                endpoints.push(dialed_ep);
-                if let Some(peer_ep) = verified.peer_advertised {
-                    endpoints.push(peer_ep);
-                }
+                let endpoints = [dialed_ep];
                 let _ = self
                     .install_verified_connection(
                         sys,
@@ -3842,8 +3855,10 @@ impl RemoteManager {
                                     ),
                                     None => (None, Vec::new(), Vec::new()),
                                 };
+                            let conn_transport = handle.transport();
                             for &ep in endpoints_to_register {
-                                if !ep.addr.ip().is_unspecified()
+                                if ep.transport == conn_transport
+                                    && !crate::remote::dns::is_forbidden_ip(ep.addr.ip())
                                     && ep.addr.port() != 0
                                     && !reg_eps.contains(&ep)
                                 {
@@ -3874,9 +3889,11 @@ impl RemoteManager {
                         );
                         handle
                             .set_install_seq(self.next_install_seq.fetch_add(1, Ordering::Relaxed));
+                        let conn_transport = handle.transport();
                         let mut reg_eps = Vec::new();
                         for &ep in endpoints_to_register {
-                            if !ep.addr.ip().is_unspecified()
+                            if ep.transport == conn_transport
+                                && !crate::remote::dns::is_forbidden_ip(ep.addr.ip())
                                 && ep.addr.port() != 0
                                 && !reg_eps.contains(&ep)
                             {
@@ -3902,9 +3919,14 @@ impl RemoteManager {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
                         if let Some(rec) = peers.get_mut(&peer_node_id) {
+                            let active_transport = rec.active.transport();
                             for &ep in endpoints_to_register {
-                                // Never pollute `endpoint_to_peer` with wildcard `0.0.0.0`/`[::]` (`V02-H10`).
-                                if !ep.addr.ip().is_unspecified() && ep.addr.port() != 0 {
+                                // Never pollute `endpoint_to_peer` with forbidden IPs,
+                                // port 0, or mismatched transport (`V02-H10` / `W1R2-B3`).
+                                if ep.transport == active_transport
+                                    && !crate::remote::dns::is_forbidden_ip(ep.addr.ip())
+                                    && ep.addr.port() != 0
+                                {
                                     map.insert(ep, peer_node_id);
                                     if !rec.registered_endpoints.contains(&ep) {
                                         rec.registered_endpoints.push(ep);
@@ -6091,5 +6113,127 @@ mod tests {
         relay_b1.shutdown().await.unwrap();
         node_a.shutdown().await.unwrap();
         node_c.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w1r2_b3_inbound_handshake_cannot_hijack_endpoint_to_peer_or_downgrade_transport() {
+        use crate::remote::AdvertisedEndpoint;
+
+        let mk_cfg = |nid: u64, nonce: u64| ActorSystemConfig {
+            node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+            ..Default::default()
+        };
+        let node_a = ActorSystem::new(mk_cfg(8101, 1)).unwrap();
+        let node_b = ActorSystem::new(mk_cfg(8102, 1)).unwrap();
+
+        let ep_a = node_a
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_b = node_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        // A dials B over verified plain TCP -> `ep_b` maps to B.
+        assert_eq!(
+            node_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap(),
+            node_b.node_id()
+        );
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(ep_b),
+            Some(node_b.node_id())
+        );
+        // `peer_for_endpoint` rejects mismatched TLS lookup on a plain TCP connection.
+        assert_eq!(
+            node_a
+                .remote_manager()
+                .peer_for_endpoint(AdvertisedEndpoint::tls(ep_b.addr)),
+            None,
+            "W1R2-B3: TLS endpoint lookup must never reuse a plain TCP connection"
+        );
+
+        // An untrusted inbound peer C connects to A and sends a forged
+        // `ClientHandshake` claiming `ep_b` (already verified) and a victim
+        // TLS endpoint; A must NEVER register either in `endpoint_to_peer`!
+        let victim_ep = AdvertisedEndpoint::tcp("127.0.0.1:49999".parse().unwrap());
+        let mut raw_sock = crate::remote::transport::connect_tcp(ep_a.addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut stream = crate::remote::transport::TransportStream::Plain(raw_sock);
+        let forged_local = crate::remote::handshake::LocalHandshakeIdentity {
+            application_id: node_a.application_id(),
+            node_id: NodeId::new(8199),
+            instance_nonce: InstanceNonce::new(99),
+            attempt_id: 1,
+            advertised_endpoint: Some(ep_b),
+        };
+        let _ = crate::remote::handshake::perform_client_handshake(
+            &mut stream,
+            forged_local,
+            &node_b,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        // Wait for A to install C's inbound connection.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node_a
+                .remote_manager()
+                .get_connection(NodeId::new(8199))
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(ep_b),
+            Some(node_b.node_id()),
+            "W1R2-B3: untrusted inbound handshake must never hijack verified endpoint_to_peer"
+        );
+
+        // Second forged inbound peer D claims an unregistered victim endpoint.
+        raw_sock = crate::remote::transport::connect_tcp(ep_a.addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut stream2 = crate::remote::transport::TransportStream::Plain(raw_sock);
+        let forged_local2 = crate::remote::handshake::LocalHandshakeIdentity {
+            application_id: node_a.application_id(),
+            node_id: NodeId::new(8200),
+            instance_nonce: InstanceNonce::new(100),
+            attempt_id: 1,
+            advertised_endpoint: Some(victim_ep),
+        };
+        let _ = crate::remote::handshake::perform_client_handshake(
+            &mut stream2,
+            forged_local2,
+            &node_b,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while node_a
+                .remote_manager()
+                .get_connection(NodeId::new(8200))
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            node_a.remote_manager().peer_for_endpoint(victim_ep),
+            None,
+            "W1R2-B3: untrusted inbound handshake must never pre-poison unregistered endpoint_to_peer"
+        );
+
+        drop(stream);
+        drop(stream2);
+        node_b.shutdown().await.unwrap();
+        node_a.shutdown().await.unwrap();
     }
 }

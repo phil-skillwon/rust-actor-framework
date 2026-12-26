@@ -1896,6 +1896,7 @@ async fn run_spawn_coordinator(
     });
 
     let write_timeout = sys.config().remote_spawn_response_write_timeout;
+    let write_deadline = tokio::time::Instant::now().checked_add(write_timeout);
     let direct_reply_conn = match key.peer_nonce {
         Some(nonce) => sys
             .remote_manager()
@@ -1909,14 +1910,25 @@ async fn run_spawn_coordinator(
         let first = conn
             .send_control_frame_confirmed_until(&resp_frame, write_timeout, &mut cancel_rx)
             .await;
-        if first.is_err() && conn.is_writes_retired() {
-            if let Some(next_conn) = sys
-                .remote_manager()
-                .get_connection_for_nonce(key.peer, conn.peer_nonce())
+        // Only retry on a superseding connection when the retired socket failed
+        // with `RemoteLinkUnreachable` (never after `RequestTimeout` / cancel),
+        // bounded strictly by the remaining total deadline (`W1R2-B2`).
+        if matches!(&first, Err(e) if e.code == ErrorCode::RemoteLinkUnreachable)
+            && conn.is_writes_retired()
+            && cancel_rx.borrow().is_none()
+        {
+            let rem_timeout = match write_deadline {
+                Some(d) => d.saturating_duration_since(tokio::time::Instant::now()),
+                None => write_timeout,
+            };
+            if !rem_timeout.is_zero()
+                && let Some(next_conn) = sys
+                    .remote_manager()
+                    .get_connection_for_nonce(key.peer, conn.peer_nonce())
                 && next_conn.attempt_id() != conn.attempt_id()
             {
                 next_conn
-                    .send_control_frame_confirmed_until(&resp_frame, write_timeout, &mut cancel_rx)
+                    .send_control_frame_confirmed_until(&resp_frame, rem_timeout, &mut cancel_rx)
                     .await
             } else {
                 first
@@ -1955,16 +1967,25 @@ async fn run_spawn_coordinator(
             let first = relay_conn
                 .send_control_frame_confirmed_until(&routed_resp, write_timeout, &mut cancel_rx)
                 .await;
-            if first.is_err() && relay_conn.is_writes_retired() {
-                if let Some(next_conn) = sys
-                    .remote_manager()
-                    .get_connection_for_nonce(relay_conn.peer_node_id(), relay_conn.peer_nonce())
+            if matches!(&first, Err(e) if e.code == ErrorCode::RemoteLinkUnreachable)
+                && relay_conn.is_writes_retired()
+                && cancel_rx.borrow().is_none()
+            {
+                let rem_timeout = match write_deadline {
+                    Some(d) => d.saturating_duration_since(tokio::time::Instant::now()),
+                    None => write_timeout,
+                };
+                if !rem_timeout.is_zero()
+                    && let Some(next_conn) = sys.remote_manager().get_connection_for_nonce(
+                        relay_conn.peer_node_id(),
+                        relay_conn.peer_nonce(),
+                    )
                     && next_conn.attempt_id() != relay_conn.attempt_id()
                 {
                     next_conn
                         .send_control_frame_confirmed_until(
                             &routed_resp,
-                            write_timeout,
+                            rem_timeout,
                             &mut cancel_rx,
                         )
                         .await

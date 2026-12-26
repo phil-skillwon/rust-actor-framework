@@ -40,6 +40,16 @@ pub(crate) enum TransportWriteHalf {
 }
 
 impl TransportStream {
+    /// Returns the transport security mode (`Tcp` or `Tls`) of this stream.
+    #[inline]
+    pub(crate) const fn transport_kind(&self) -> crate::remote::TransportKind {
+        match self {
+            Self::Plain(_) => crate::remote::TransportKind::Tcp,
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => crate::remote::TransportKind::Tls,
+        }
+    }
+
     /// Splits this stream into independent read and write halves for dedicated
     /// connection Reader and Writer tasks (lock-free on Plain TCP).
     #[allow(dead_code)]

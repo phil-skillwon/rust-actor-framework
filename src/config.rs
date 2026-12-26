@@ -756,12 +756,24 @@ impl ConnectConfig {
                 if addr.port() == 0 {
                     return Err(invalid_arg("connect target port must be >= 1"));
                 }
+                if crate::remote::dns::is_forbidden_ip(addr.ip()) {
+                    return Err(invalid_arg(format!(
+                        "connect target IP {} cannot be unspecified, multicast, or broadcast",
+                        addr.ip()
+                    )));
+                }
             }
             crate::remote::EndpointAddr::Host { host, port } => {
                 if *port == 0 {
                     return Err(invalid_arg("connect target port must be >= 1"));
                 }
-                if host.parse::<std::net::IpAddr>().is_err() {
+                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    if crate::remote::dns::is_forbidden_ip(ip) {
+                        return Err(invalid_arg(format!(
+                            "connect target IP literal `{host}` cannot be unspecified, multicast, or broadcast"
+                        )));
+                    }
+                } else {
                     crate::remote::dns::validate_hostname(host)?;
                 }
             }

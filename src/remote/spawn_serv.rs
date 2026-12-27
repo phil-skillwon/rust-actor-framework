@@ -618,6 +618,7 @@ impl SpawnServ {
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        ingress_session_id: Option<u64>,
         req: RequestFrame,
     ) {
         let spawn_id = req.message_id.as_raw();
@@ -983,14 +984,18 @@ impl SpawnServ {
             }),
         );
 
-        // For direct spawns, immediately verify the requester's incarnation is
-        // still the active direct connection right after registering `node_mon_id`
-        // so a fast same-node restart cannot slip between disconnect and register.
+        // For direct spawns, immediately verify the requester's incarnation AND
+        // session id are still the active open direct connection right after
+        // registering `node_mon_id` so neither a fast restart nor a disconnect +
+        // same-`InstanceNonce` reconnect on a superseded/draining socket can
+        // slip between disconnect and register (`W2R4-B9`, `W2R5-B8`).
         if !allow_routed_reply
             && let Some(expected_nonce) = key.peer_nonce
-            && !sys
-                .remote_manager()
-                .is_active_peer_incarnation(key.peer, expected_nonce)
+            && !sys.remote_manager().is_active_peer_session(
+                key.peer,
+                expected_nonce,
+                ingress_session_id,
+            )
         {
             let disc_err = ActorError::with_message(
                 ErrorCode::RemoteLinkUnreachable,
@@ -2849,6 +2854,7 @@ mod tests {
                 &srv_early,
                 peer,
                 None, // arrived routed!
+                None,
                 RequestFrame {
                     source_actor: Some(ActorId::SPAWN_SERV),
                     dest_actor: ActorId::SPAWN_SERV,
@@ -3012,6 +3018,7 @@ mod tests {
             &srv,
             cli_node,
             Some(cli_nonce),
+            conn_srv_to_cli.session_id(),
             RequestFrame {
                 source_actor: Some(ActorId::SPAWN_SERV),
                 dest_actor: ActorId::SPAWN_SERV,
@@ -3059,6 +3066,192 @@ mod tests {
             factory_calls.load(Ordering::SeqCst),
             0,
             "W2R4-B9: immediate disconnect + same-nonce reconnect must cancel spawn with zero orphan actors"
+        );
+        assert_eq!(
+            srv.remote_manager().export_table().exported_actor_count(),
+            0
+        );
+
+        cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
+    }
+
+    /// `W2R5-B8`: A `SpawnServ` request pipelined on a superseded/draining socket
+    /// whose `session_id` belongs to the pre-disconnect session MUST be cancelled
+    /// with ZERO orphan actors even after `on_connection_closed` + reconnect by
+    /// the EXACT SAME client with the EXACT SAME `InstanceNonce`!
+    #[tokio::test]
+    async fn w2r5_b8_stale_session_same_nonce_reconnect_cancels_spawn_zero_orphans() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::AdvertisedEndpoint;
+        use crate::codec::{EncodeCtx, WireEncode};
+        use crate::config::{ActorSystemConfig, ConnectConfig, ListenConfig};
+        use crate::remote::frame::RequestFrame;
+
+        let srv = ActorSystem::with_handle(
+            tokio::runtime::Handle::current(),
+            ActorSystemConfig::default(),
+        )
+        .unwrap();
+        let cli = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let fc = Arc::clone(&factory_calls);
+        srv.register_factory::<CounterArgs, CounterActor, _>(
+            "w2r5_b8_session_guard",
+            move |args| {
+                fc.fetch_add(1, Ordering::SeqCst);
+                Ok(CounterActor {
+                    val: args.base,
+                    gate: None,
+                })
+            },
+            crate::config::FactoryOptions::default(),
+        )
+        .unwrap();
+
+        let ep_srv = srv
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let _ = cli.connect(ConnectConfig::tcp(ep_srv.addr)).await.unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv.remote_manager().get_connection(cli.node_id()).is_none()
+            && tokio::time::Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let conn1 = srv
+            .remote_manager()
+            .get_connection(cli.node_id())
+            .expect("initial connection installed");
+        let old_session_id = conn1.session_id().expect("real connection has session_id");
+        let cli_nonce = conn1.peer_nonce();
+        let cli_node = cli.node_id();
+
+        // Simulate conn_winner dropping and the EXACT SAME client (same InstanceNonce!)
+        // reconnecting BEFORE a delayed request from superseded `conn_loser` reaches
+        // `SpawnServ::handle_inbound_request`!
+        conn1.close();
+        srv.remote_manager().on_connection_closed_for_test(
+            &srv,
+            cli_node,
+            conn1.attempt_id(),
+            ActorError::new(ErrorCode::RemoteLinkUnreachable),
+        );
+        // Wait for `cli` to observe TCP EOF and clear its stale peer entry so
+        // `cli.connect(...)` opens a fresh TCP connection (still same `InstanceNonce`).
+        let dl_cli = tokio::time::Instant::now() + Duration::from_secs(2);
+        while cli.remote_manager().get_connection(srv.node_id()).is_some()
+            && tokio::time::Instant::now() < dl_cli
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = cli.connect(ConnectConfig::tcp(ep_srv.addr)).await.unwrap();
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv
+            .remote_manager()
+            .get_connection(cli_node)
+            .is_none_or(|c| c.attempt_id() == conn1.attempt_id())
+            && tokio::time::Instant::now() < dl2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let conn2 = srv
+            .remote_manager()
+            .get_connection(cli_node)
+            .expect("reconnected session installed");
+        assert_eq!(
+            conn2.peer_nonce(),
+            cli_nonce,
+            "same InstanceNonce reconnect"
+        );
+        assert_ne!(
+            conn2.session_id(),
+            Some(old_session_id),
+            "W2R5-B8: reconnect after disconnect MUST allocate a strictly new session_id"
+        );
+
+        let mut enc = EncodeCtx::new(&cli);
+        let mut args_buf = BytesMut::new();
+        CounterArgs { base: 9 }
+            .encode_spawn_args(&mut args_buf, &mut enc)
+            .unwrap();
+        let mut req_payload = BytesMut::new();
+        "w2r5_b8_session_guard"
+            .to_owned()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        Option::<AdvertisedEndpoint>::None
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_PROTOCOL_ID
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_PROTOCOL_VERSION
+            .as_u32()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_CODEC_ID
+            .as_u16()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::PROTOCOL_ID
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::PROTOCOL_VERSION
+            .as_u32()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::CODEC_ID
+            .as_u16()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        5_000u64.wire_encode(&mut req_payload, &mut enc).unwrap();
+        args_buf
+            .freeze()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        cli_nonce
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+
+        let baseline_monitors = srv.remote_manager().node_monitor_count_for_test(cli_node);
+        // Dispatch delayed request carrying `Some(old_session_id)` against the active
+        // same-nonce reconnected session `conn2`!
+        srv.remote_manager().spawn_serv().handle_inbound_request(
+            &srv,
+            cli_node,
+            Some(cli_nonce),
+            Some(old_session_id),
+            RequestFrame {
+                source_actor: Some(ActorId::SPAWN_SERV),
+                dest_actor: ActorId::SPAWN_SERV,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: SPAWN_SERV_PROTOCOL_ID,
+                protocol_version: SPAWN_SERV_PROTOCOL_VERSION,
+                codec_id: SPAWN_SERV_CODEC_ID,
+                variant_id: VARIANT_REMOTE_SPAWN,
+                message_id: MessageId::from_raw(909_092),
+                priority: Priority::High,
+                payload: req_payload.freeze(),
+            },
+        );
+        let dl_done = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv.remote_manager().node_monitor_count_for_test(cli_node) > baseline_monitors
+            && tokio::time::Instant::now() < dl_done
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            0,
+            "W2R5-B8: stale session_id must cancel spawn immediately even across same-InstanceNonce reconnect"
         );
         assert_eq!(
             srv.remote_manager().export_table().exported_actor_count(),

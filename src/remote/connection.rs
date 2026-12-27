@@ -172,6 +172,10 @@ pub(crate) struct ConnectionHandle {
     #[allow(dead_code)]
     peer_nonce: InstanceNonce,
     attempt_id: u64,
+    /// Monotonic peer session id assigned by `RemoteManager::install_verified_connection`
+    /// (`0` for standalone unit-test handles; preserved across same-nonce dedup and
+    /// changed across every disconnect/reap + reconnect cycle, `W2R5-B8`).
+    session_id: u64,
     /// Monotonic installation order assigned by `RemoteManager::install_verified_connection`
     /// so out-of-order `promote_connecting_for_peer` calls can never regress a
     /// `Ready` proxy back to a superseded connection.
@@ -228,12 +232,42 @@ pub(crate) struct ConnectionHandle {
 impl ConnectionHandle {
     /// Spawns dedicated Reader and Writer Tokio tasks for an already-handshaked
     /// [`TransportStream`] and returns its shared [`ConnectionHandle`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         sys: ActorSystem,
         peer_node_id: NodeId,
         peer_nonce: InstanceNonce,
         attempt_id: u64,
+        initiated_by_us: bool,
+        stream: TransportStream,
+        decoder: FrameDecoder,
+        on_inbound: InboundFrameFn,
+        on_closed: ConnectionClosedFn,
+    ) -> Arc<Self> {
+        Self::spawn_with_session(
+            sys,
+            peer_node_id,
+            peer_nonce,
+            attempt_id,
+            0,
+            initiated_by_us,
+            stream,
+            decoder,
+            on_inbound,
+            on_closed,
+        )
+    }
+
+    /// Spawns dedicated Reader and Writer Tokio tasks tagged with a monotonic
+    /// peer `session_id` (`W2R5-B8`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_session(
+        sys: ActorSystem,
+        peer_node_id: NodeId,
+        peer_nonce: InstanceNonce,
+        attempt_id: u64,
+        session_id: u64,
         initiated_by_us: bool,
         stream: TransportStream,
         decoder: FrameDecoder,
@@ -250,6 +284,7 @@ impl ConnectionHandle {
             peer_node_id,
             peer_nonce,
             attempt_id,
+            session_id,
             install_seq: AtomicU64::new(0),
             initiated_by_us,
             transport,
@@ -363,6 +398,24 @@ impl ConnectionHandle {
     #[inline]
     pub(crate) fn is_reader_draining(&self) -> bool {
         self.reader_draining.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` iff `run_reader_loop` (including any `OrderedOffloadRouter`
+    /// drain) has finished and released its `ReaderExitGuard` (`W2R5-B1`).
+    #[inline]
+    pub(crate) fn is_reader_drained(&self) -> bool {
+        self.reader_drained.load(Ordering::Acquire)
+    }
+
+    /// Returns the monotonic peer session id assigned by `RemoteManager`
+    /// (`None` for standalone unit-test handles without a session, `W2R5-B8`).
+    #[inline]
+    pub(crate) const fn session_id(&self) -> Option<u64> {
+        if self.session_id == 0 {
+            None
+        } else {
+            Some(self.session_id)
+        }
     }
 
     #[inline]
@@ -1034,25 +1087,43 @@ impl ConnectionHandle {
     }
 
     /// Retires outbound writes (half-close FIN after flushing queued frames),
-    /// waits up to `grace` for `run_reader_loop` to observe peer EOF and close
-    /// naturally (or for `RemoteManager::shutdown()` / full system shutdown to
-    /// close this handle immediately, `W2-B11`), then forces full local close.
+    /// waits up to `grace` for `run_reader_loop` (including any in-flight
+    /// `OrderedOffloadRouter::drain_all()`) to observe peer EOF and finish
+    /// draining naturally, then revokes any still-running offloads and forces
+    /// full local close (`W2-B11`, `W2R5-B1`).
     pub(crate) async fn retire_writes_and_drain(&self, grace: Duration) {
         self.retire_writes();
-        if self.is_closed() || self.sys.is_fully_shutdown() {
+        if self.is_reader_drained() {
             self.close();
             return;
         }
-        let notified = self.close_wake.notified();
+        if self.sys.is_fully_shutdown() {
+            self.cancel_offloads();
+            self.close();
+            return;
+        }
+        let notified = self.reader_drained_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        // ARM64 Dekker fence paired with `close()` (`fetch_or(CONN_CLOSED_BIT, AcqRel); fence(SeqCst); notify_waiters()`) (`W2R2-B10`).
+        // ARM64 Dekker fence paired with `mark_reader_drained()`
+        // (`store(true, Release); fence(SeqCst); notify_waiters()`) (`W2R5-B1`).
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.is_closed() || self.sys.is_fully_shutdown() {
+        if self.is_reader_drained() {
+            self.close();
+            return;
+        }
+        if self.sys.is_fully_shutdown() {
+            self.cancel_offloads();
             self.close();
             return;
         }
         let _ = tokio::time::timeout(grace, notified).await;
+        if !self.is_reader_drained() {
+            // `W2R5-B1`: Cancel any still-draining offloads BEFORE returning
+            // and dropping `RetiredDrainGuard` so offloaded frames cannot keep
+            // delivering after the retired handle leaves `draining_conns`!
+            self.cancel_offloads();
+        }
         self.close();
     }
 

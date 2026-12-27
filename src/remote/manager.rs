@@ -1588,13 +1588,15 @@ impl RemoteManager {
     ///
     /// Canonical lock order: `peers -> static_routes -> (ExportTable::state | LinkSessionTable::state | ProxyRegistry::proxies)`.
     #[inline]
-    pub(crate) fn with_live_peer_source_locked<R>(
+    #[allow(clippy::too_many_arguments)]
+    fn with_live_peer_source_locked_inner<R>(
         &self,
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
         routed_ingress: Option<RoutedIngress>,
         ingress_session_id: Option<u64>,
+        min_direct_install_seq: Option<u64>,
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
@@ -1604,6 +1606,7 @@ impl RemoteManager {
                     rec.peer_nonce == nonce
                         && !rec.active.is_closed()
                         && ingress_session_id.is_none_or(|sid| rec.session_id == sid)
+                        && min_direct_install_seq.is_none_or(|seq| seq >= rec.active.install_seq())
                 });
                 if !live {
                     return None;
@@ -1641,6 +1644,26 @@ impl RemoteManager {
                 Some(f())
             }
         }
+    }
+
+    pub(crate) fn with_live_peer_source_locked<R>(
+        &self,
+        sys: &ActorSystem,
+        peer: NodeId,
+        peer_nonce: Option<InstanceNonce>,
+        routed_ingress: Option<RoutedIngress>,
+        ingress_session_id: Option<u64>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_live_peer_source_locked_inner(
+            sys,
+            peer,
+            peer_nonce,
+            routed_ingress,
+            ingress_session_id,
+            None,
+            f,
+        )
     }
 
     /// Executes `f(&rec.active)` strictly while holding `peers.read()` iff
@@ -4038,17 +4061,28 @@ impl RemoteManager {
                 let _ = sys.endpoint_dir().deliver_response(resp.dest_actor, env);
             }
             WireFrame::ProxyWatch { target, export_gen } => {
-                // `W2R3-B2` & `W2R6-B4`: Verify peer/route session liveness AND
-                // insert watcher atomically under `peers.read()` (+ `static_routes.read()`).
-                let outcome = self.with_live_peer_source_locked(
+                // `W2R3-B2`, `W2R6-B4`, `W2R8-B1`: Verify peer/route session liveness
+                // AND (for direct sockets) active `install_seq` monotonicity under
+                // `peers.read()` so a superseded draining socket or `UseExisting`
+                // losing stream can NEVER re-insert a zombie watcher after the active
+                // winning socket already watched & unwatched (while every surviving
+                // proxy on the client re-emits `ProxyWatch` on the active winner).
+                let ingress_install_seq = conn_opt.map_or(0, |c| c.install_seq());
+                let outcome = self.with_live_peer_source_locked_inner(
                     sys,
                     peer,
                     peer_nonce,
                     routed_ingress,
                     ingress_session_id,
+                    Some(ingress_install_seq),
                     || {
-                        self.export_table
-                            .add_proxy_watcher(target, export_gen, peer, peer_nonce)
+                        self.export_table.add_proxy_watcher_with_seq(
+                            target,
+                            export_gen,
+                            peer,
+                            peer_nonce,
+                            ingress_install_seq,
+                        )
                     },
                 );
                 if let Some(Err(err_code)) = outcome {
@@ -4073,8 +4107,12 @@ impl RemoteManager {
                 }
             }
             WireFrame::ProxyUnwatch { target, export_gen } => {
-                // `W2R3-B2` & `W2R6-B4`: Verify peer/route session liveness AND
-                // remove watcher atomically under `peers.read()` (+ `static_routes.read()`).
+                // `W2R3-B2`, `W2R6-B4`, `W2R8-B1`: Verify peer/route session liveness
+                // AND pass `ingress_install_seq` into `WatcherIndex::remove` so a
+                // delayed `ProxyUnwatch` from a superseded draining socket can clear
+                // its own old-socket watcher (`seq == stored_seq`) without stripping
+                // a watcher installed/renewed by a newer winning socket (`seq < stored_seq`).
+                let ingress_install_seq = conn_opt.map_or(0, |c| c.install_seq());
                 let _ = self.with_live_peer_source_locked(
                     sys,
                     peer,
@@ -4082,8 +4120,13 @@ impl RemoteManager {
                     routed_ingress,
                     ingress_session_id,
                     || {
-                        self.export_table
-                            .remove_proxy_watcher(target, export_gen, peer, peer_nonce);
+                        self.export_table.remove_proxy_watcher_with_seq(
+                            target,
+                            export_gen,
+                            peer,
+                            peer_nonce,
+                            ingress_install_seq,
+                        );
                     },
                 );
             }
@@ -11409,5 +11452,258 @@ mod tests {
             sys_a.shutdown().await.unwrap();
             sys_b.shutdown().await.unwrap();
         }
+    }
+
+    /// `W2R8-B1` deterministic cross-socket same-session `ProxyWatch` / `ProxyUnwatch`
+    /// monotonicity regressions across dedup / `Tcp -> Tls` upgrade:
+    /// 1. Failure Mode A: delayed `ProxyUnwatch` on superseded `conn1` (`seq < active`)
+    ///    MUST NOT strip a watcher installed/renewed by active `conn2` (`seq == active`).
+    /// 2. Failure Mode B: delayed `ProxyWatch` on superseded `conn1` (`seq < active`)
+    ///    or `UseExisting` losing stream (`conn_opt == None`, `seq = 0`) MUST NOT
+    ///    re-insert a zombie watcher after active `conn2` unwatched.
+    /// 3. Clean old-only unwatch: when `conn2` never renewed the watcher, `conn1`'s
+    ///    delayed `ProxyUnwatch` (`seq == stored_seq`) cleanly removes it (0 leaks).
+    #[tokio::test]
+    async fn w2r8_b1_cross_socket_proxy_watch_unwatch_monotonicity() {
+        use bytes::BytesMut;
+
+        use crate::codec::{RemoteProtocol, WireDecode, WireEncode};
+        use crate::id::{ExportGeneration, VariantId};
+        use crate::protocol::stable_protocol_id;
+
+        #[derive(Clone, Debug)]
+        enum W2R8Proto {
+            Ping(u32),
+        }
+
+        impl Protocol for W2R8Proto {
+            const WIRE_NAME: &'static str = "raf.test.w2r8.watch";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = ();
+
+            fn into_blocking_message(_: Payload<Self>, _: Option<RawReplyRoute>) {}
+        }
+
+        impl RemoteProtocol for W2R8Proto {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                match msg {
+                    Self::Ping(v) => {
+                        v.wire_encode(dst, ctx)?;
+                        Ok(VariantId::new(1))
+                    }
+                }
+            }
+
+            fn decode_variant(
+                variant_id: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                Ok(Self::Ping(u32::wire_decode(src, ctx)?))
+            }
+        }
+
+        let mk_cfg = |nid: u64, nonce: u64| ActorSystemConfig {
+            node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+            ..Default::default()
+        };
+        // `sys_a` (NodeId 8202) connects to `sys_b` (NodeId 8201) first (`conn1`),
+        // then `sys_b` connects to `sys_a` (`conn2`, `PromoteNew` with higher `install_seq`
+        // and the EXACT SAME `session_id`!).
+        let sys_a = ActorSystem::new(mk_cfg(8202, 81)).unwrap();
+        let sys_b = ActorSystem::new(mk_cfg(8201, 82)).unwrap();
+        let ep_a = sys_a
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_b = sys_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        let (b_actor, b_comp) = sys_b.spawn_companion::<W2R8Proto>(None).unwrap();
+        sys_b.publish(b_actor.clone(), ep_b).await.unwrap();
+        let b_id = b_actor.addr().actor_id;
+
+        let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+        let conn1_b = sys_b
+            .remote_manager()
+            .get_connection(sys_a.node_id())
+            .expect("initial conn1 on B");
+        let seq1 = conn1_b.install_seq();
+        let sid_b = conn1_b.session_id();
+        let peer_nonce_a = conn1_b.peer_nonce();
+
+        // Install a `conn1`-era watcher on B first.
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            Some(&conn1_b),
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn1_b.attempt_id(),
+            WireFrame::ProxyWatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        assert_eq!(
+            sys_b
+                .remote_manager()
+                .export_table()
+                .export_gen_and_has_watcher_for_test(b_id, sys_a.node_id()),
+            Some((ExportGeneration::INITIAL, true))
+        );
+
+        // Trigger same-session `PromoteNew` (`B -> A`, `conn2_b.install_seq() > conn1_b.install_seq()`).
+        assert_eq!(
+            sys_b.connect(ConnectConfig::tcp(ep_a.addr)).await.unwrap(),
+            sys_a.node_id()
+        );
+        let conn2_b = sys_b
+            .remote_manager()
+            .get_connection(sys_a.node_id())
+            .expect("promoted conn2 on B");
+        assert_eq!(conn2_b.session_id(), sid_b);
+        assert!(conn2_b.install_seq() > seq1);
+
+        // ── 1. Clean old-only unwatch: `conn2_b` has NOT renewed `(b_id, INITIAL)` yet,
+        //    so delayed `ProxyUnwatch` from `conn1_b` (`seq1 == stored_seq`) cleanly removes it!
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            Some(&conn1_b),
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn1_b.attempt_id(),
+            WireFrame::ProxyUnwatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        assert_eq!(
+            sys_b
+                .remote_manager()
+                .export_table()
+                .export_gen_and_has_watcher_for_test(b_id, sys_a.node_id()),
+            Some((ExportGeneration::INITIAL, false)),
+            "W2R8-B1: unrenewed old-socket watcher must still be removable by old socket ProxyUnwatch"
+        );
+
+        // ── 2. Failure Mode A: `conn2_b` installs fresh `ProxyWatch` (`seq2`), then
+        //    delayed `ProxyUnwatch` arrives on `conn1_b` (`seq1 < seq2`) AND on
+        //    `UseExisting` losing stream (`conn_opt == None`, `seq = 0`) -> watcher MUST SURVIVE!
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            Some(&conn2_b),
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn2_b.attempt_id(),
+            WireFrame::ProxyWatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            Some(&conn1_b),
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn1_b.attempt_id(),
+            WireFrame::ProxyUnwatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            None,
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn1_b.attempt_id(),
+            WireFrame::ProxyUnwatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        assert_eq!(
+            sys_b
+                .remote_manager()
+                .export_table()
+                .export_gen_and_has_watcher_for_test(b_id, sys_a.node_id()),
+            Some((ExportGeneration::INITIAL, true)),
+            "W2R8-B1 Failure Mode A: superseded socket / losing stream ProxyUnwatch must not strip active conn2 watcher"
+        );
+
+        // ── 3. Failure Mode B: `conn2_b` unwatches (`seq2 >= seq2`), then delayed
+        //    `ProxyWatch` arrives on `conn1_b` (`seq1 < seq2`) AND `UseExisting`
+        //    losing stream (`conn_opt == None`, `seq = 0`) -> ZERO zombie watcher leak!
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            Some(&conn2_b),
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn2_b.attempt_id(),
+            WireFrame::ProxyUnwatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        assert_eq!(
+            sys_b
+                .remote_manager()
+                .export_table()
+                .export_gen_and_has_watcher_for_test(b_id, sys_a.node_id()),
+            Some((ExportGeneration::INITIAL, false))
+        );
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            Some(&conn1_b),
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn1_b.attempt_id(),
+            WireFrame::ProxyWatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        sys_b.remote_manager().dispatch_inbound(
+            &sys_b,
+            None,
+            sys_a.node_id(),
+            peer_nonce_a,
+            sid_b,
+            conn1_b.attempt_id(),
+            WireFrame::ProxyWatch {
+                target: b_id,
+                export_gen: ExportGeneration::INITIAL,
+            },
+        );
+        assert_eq!(
+            sys_b
+                .remote_manager()
+                .export_table()
+                .export_gen_and_has_watcher_for_test(b_id, sys_a.node_id()),
+            Some((ExportGeneration::INITIAL, false)),
+            "W2R8-B1 Failure Mode B: superseded socket / losing stream ProxyWatch must not re-insert zombie watcher"
+        );
+
+        b_comp.close(crate::error::ExitReason::Normal);
+        sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
     }
 }

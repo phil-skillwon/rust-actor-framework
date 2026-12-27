@@ -327,30 +327,31 @@ type HotExportShard = CachePadded<RwLock<HashMap<ActorId, HotExportEntry>>>;
 /// Dedicated leaf-lock watcher index separating `ProxyWatch`/`ProxyUnwatch`
 /// and peer-disconnect cleanup (`O(K_peer)`) from `ExportTable::state` and hot
 /// inbound dispatch (`P2`), tracking per-watcher `Option<InstanceNonce>` so
-/// post-insert disconnect rollbacks and stale incarnation `ProxyUnwatch` frames
-/// never disturb a newer live peer incarnation (`W2R2-B15`).
+type PeerWatcherMap = HashMap<NodeId, (Option<crate::id::InstanceNonce>, u64)>;
+
+/// Tracks remote peers watching exported actors (`ProxyWatch`/`ProxyUnwatch`),
+/// pinning each watcher entry to `(Option<InstanceNonce>, u64 /* install_seq */)`
+/// so post-insert disconnect rollbacks, stale incarnation `ProxyUnwatch` frames,
+/// and cross-socket same-session dedup/TLS-upgrade reordering never disturb a
+/// newer live peer watcher (`W2R2-B15`, `W2R8-B1`).
 #[derive(Default)]
 struct WatcherIndex {
-    by_actor: HashMap<
-        ActorId,
-        (
-            ExportGeneration,
-            HashMap<NodeId, Option<crate::id::InstanceNonce>>,
-        ),
-    >,
+    by_actor: HashMap<ActorId, (ExportGeneration, PeerWatcherMap)>,
     by_peer: HashMap<NodeId, HashSet<ActorId>>,
 }
 
 impl WatcherIndex {
     /// Returns `true` if the watcher entry was inserted/updated, or `false` if
     /// an active watcher for `peer` already exists with a different concrete
-    /// `InstanceNonce` (preventing stale incarnation clobbering, `W2R2-B15`).
+    /// `InstanceNonce` or a strictly newer same-incarnation `install_seq`
+    /// (`W2R2-B15`, `W2R8-B1`).
     fn insert(
         &mut self,
         actor_id: ActorId,
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        install_seq: u64,
     ) -> bool {
         let entry = self
             .by_actor
@@ -367,13 +368,22 @@ impl WatcherIndex {
             }
             entry.0 = export_gen;
         }
-        if let Some(existing_nonce) = entry.1.get(&peer)
-            && existing_nonce.is_some()
-            && *existing_nonce != peer_nonce
-        {
-            return false;
-        }
-        let inserted_new = entry.1.insert(peer, peer_nonce).is_none();
+        let next_seq = if let Some(&(existing_nonce, existing_seq)) = entry.1.get(&peer) {
+            if existing_nonce.is_some() && existing_nonce != peer_nonce {
+                return false;
+            }
+            if peer_nonce.is_some() && existing_nonce == peer_nonce {
+                if install_seq < existing_seq {
+                    return false;
+                }
+                existing_seq.max(install_seq)
+            } else {
+                install_seq
+            }
+        } else {
+            install_seq
+        };
+        let inserted_new = entry.1.insert(peer, (peer_nonce, next_seq)).is_none();
         if inserted_new {
             self.by_peer.entry(peer).or_default().insert(actor_id);
         }
@@ -386,20 +396,23 @@ impl WatcherIndex {
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        install_seq: u64,
     ) {
         let remove_actor = if let Some((stored_gen, peers)) = self.by_actor.get_mut(&actor_id)
             && *stored_gen == export_gen
         {
-            let allowed =
-                peers
-                    .get(&peer)
-                    .is_some_and(|stored_nonce| match (peer_nonce, *stored_nonce) {
-                        (Some(req_n), Some(cur_n)) => req_n == cur_n,
-                        // `W2R3-B2`: A delayed unbound/routed `ProxyUnwatch(None)`
-                        // must never strip a concrete-nonce direct watcher.
-                        (None, Some(_)) => false,
-                        _ => true,
-                    });
+            let allowed = peers.get(&peer).is_some_and(|&(stored_nonce, stored_seq)| {
+                match (peer_nonce, stored_nonce) {
+                    // `W2R8-B1`: A delayed `ProxyUnwatch` from a superseded
+                    // older socket (`install_seq < stored_seq`) must never
+                    // strip a watcher installed/renewed by a newer winning socket.
+                    (Some(req_n), Some(cur_n)) => req_n == cur_n && install_seq >= stored_seq,
+                    // `W2R3-B2`: A delayed unbound/routed `ProxyUnwatch(None)`
+                    // must never strip a concrete-nonce direct watcher.
+                    (None, Some(_)) => false,
+                    _ => true,
+                }
+            });
             if allowed
                 && peers.remove(&peer).is_some()
                 && let Some(actors) = self.by_peer.get_mut(&peer)
@@ -432,7 +445,9 @@ impl WatcherIndex {
     ) {
         let remove_actor = if let Some((stored_gen, peers)) = self.by_actor.get_mut(&actor_id)
             && *stored_gen == export_gen
-            && peers.get(&peer) == Some(&expected_nonce)
+            && peers
+                .get(&peer)
+                .is_some_and(|&(stored_nonce, _)| stored_nonce == expected_nonce)
         {
             if peers.remove(&peer).is_some()
                 && let Some(actors) = self.by_peer.get_mut(&peer)
@@ -1727,16 +1742,15 @@ impl ExportTable {
     ///
     /// Acquires `state.read()` -> `watchers.lock()` (no global write lock on
     /// `ExportTable::state`, `P2`). Returns `Ok(true)` if inserted/updated,
-    /// `Ok(false)` if rejected as a stale incarnation clobber, or
-    /// `Err(ActorUnpublished / ReceiverDown)` if the actor is no longer
-    /// exported at `export_gen` (`W2R2-B15`).
-    #[allow(dead_code)]
-    pub(crate) fn add_proxy_watcher(
+    /// Registers a remote peer node's `ProxyWatch` subscription pinned to
+    /// `(export_gen, peer_nonce, install_seq)` (`W2R2-B15`, `W2R8-B1`).
+    pub(crate) fn add_proxy_watcher_with_seq(
         &self,
         actor_id: ActorId,
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        install_seq: u64,
     ) -> Result<bool, ErrorCode> {
         let st = self.state.read().unwrap_or_else(|p| p.into_inner());
         let Some(rec) = st.records.get(&actor_id) else {
@@ -1753,8 +1767,22 @@ impl ExportTable {
             .watchers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(actor_id, export_gen, peer, peer_nonce);
+            .insert(actor_id, export_gen, peer, peer_nonce, install_seq);
         Ok(inserted)
+    }
+
+    /// `Ok(false)` if rejected as a stale incarnation clobber, or
+    /// `Err(ActorUnpublished / ReceiverDown)` if the actor is no longer
+    /// exported at `export_gen` (`W2R2-B15`).
+    #[cfg(test)]
+    pub(crate) fn add_proxy_watcher(
+        &self,
+        actor_id: ActorId,
+        export_gen: ExportGeneration,
+        peer: NodeId,
+        peer_nonce: Option<crate::id::InstanceNonce>,
+    ) -> Result<bool, ErrorCode> {
+        self.add_proxy_watcher_with_seq(actor_id, export_gen, peer, peer_nonce, 0)
     }
 
     #[cfg(test)]
@@ -1774,8 +1802,24 @@ impl ExportTable {
     }
 
     /// Removes a remote peer node's `ProxyWatch` registration (`ProxyUnwatch`)
-    /// only when the current record still matches `export_gen` and does not
-    /// belong to a different live `InstanceNonce` (leaf lock only, `P2`, `W2R2-B15`).
+    /// only when the current record still matches `export_gen`, does not belong
+    /// to a different live `InstanceNonce`, and (for direct peers) has
+    /// `install_seq >= stored_install_seq` (`P2`, `W2R2-B15`, `W2R8-B1`).
+    pub(crate) fn remove_proxy_watcher_with_seq(
+        &self,
+        actor_id: ActorId,
+        export_gen: ExportGeneration,
+        peer: NodeId,
+        peer_nonce: Option<crate::id::InstanceNonce>,
+        install_seq: u64,
+    ) {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(actor_id, export_gen, peer, peer_nonce, install_seq);
+    }
+
+    #[cfg(test)]
     pub(crate) fn remove_proxy_watcher(
         &self,
         actor_id: ActorId,
@@ -1783,10 +1827,7 @@ impl ExportTable {
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
     ) {
-        self.watchers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(actor_id, export_gen, peer, peer_nonce);
+        self.remove_proxy_watcher_with_seq(actor_id, export_gen, peer, peer_nonce, 0);
     }
 
     /// Post-insert disconnect rollback for `ProxyWatch` (`W2R2-B15`), removing

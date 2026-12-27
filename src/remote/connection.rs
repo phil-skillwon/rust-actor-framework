@@ -1069,20 +1069,35 @@ impl ConnectionHandle {
     }
 
     /// Initiates graceful half-close write retirement on a superseded socket:
+    /// - Refuses to set `CONN_RETIRED_BIT` if `CONN_CLOSED_BIT` is already set
+    ///   (`W2R6-B11a`) so an already-closed socket is never misclassified as
+    ///   gracefully retired for cross-socket rerouting.
     /// - Rejects all new outbound writes immediately.
     /// - Wakes `run_writer_loop` to flush any already-queued frames and then
     ///   invoke `write_half.shutdown()` (TCP FIN / TLS `close_notify`).
     /// - Leaves `run_reader_loop` open so in-flight peer `ResponseOk` / `OneWay`
     ///   frames drain cleanly until peer EOF or grace deadline.
     pub(crate) fn retire_writes(&self) {
-        let prev = self
-            .lifecycle_and_enq
-            .fetch_or(CONN_RETIRED_BIT, Ordering::AcqRel);
-        if (prev & CONN_RETIRED_BIT) == 0 {
-            // ARM64 Dekker fence paired with sleeper `enable(); fence(SeqCst); load(Acquire)` (`R2-BUG-07`).
-            std::sync::atomic::fence(Ordering::SeqCst);
-            self.write_space.notify_closed();
-            self.writer_wake.notify_waiters();
+        let mut cur = self.lifecycle_and_enq.load(Ordering::Acquire);
+        loop {
+            if (cur & (CONN_CLOSED_BIT | CONN_RETIRED_BIT)) != 0 {
+                return;
+            }
+            match self.lifecycle_and_enq.compare_exchange_weak(
+                cur,
+                cur | CONN_RETIRED_BIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // ARM64 Dekker fence paired with sleeper `enable(); fence(SeqCst); load(Acquire)` (`R2-BUG-07`).
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    self.write_space.notify_closed();
+                    self.writer_wake.notify_waiters();
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 

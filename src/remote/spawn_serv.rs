@@ -480,18 +480,29 @@ struct ParsedSpawnRequest {
     requester_nonce: Option<InstanceNonce>,
 }
 
+/// Sealed table state for `SpawnServ` entries (`S3-7`): `clear_all()` sets
+/// `closed = true` so late inbound/coordinator paths can never re-insert
+/// entries after `ActorSystem::shutdown()`.
+struct SpawnEntriesState {
+    closed: bool,
+    map: HashMap<SpawnKey, SpawnEntry>,
+}
+
 /// Built-in reserved system service `SpawnServ (ActorId = 2)` implementing the
 /// A+ Remote Spawn protocol with bounded tombstones and automatic orphan cleanup.
 pub(crate) struct SpawnServ {
     factories: FactoryRegistry,
-    entries: Arc<Mutex<HashMap<SpawnKey, SpawnEntry>>>,
+    entries: Arc<Mutex<SpawnEntriesState>>,
 }
 
 impl SpawnServ {
     pub(crate) fn new() -> Self {
         Self {
             factories: FactoryRegistry::new(),
-            entries: Arc::new(Mutex::new(HashMap::new())),
+            entries: Arc::new(Mutex::new(SpawnEntriesState {
+                closed: false,
+                map: HashMap::new(),
+            })),
         }
     }
 
@@ -504,7 +515,11 @@ impl SpawnServ {
     /// table (for unit tests and soak diagnostics).
     #[allow(dead_code)]
     pub(crate) fn entry_count(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .len()
     }
 
     /// Handles an inbound `WireFrame::OneWay` targeting `ActorId::SPAWN_SERV`
@@ -571,12 +586,16 @@ impl SpawnServ {
             format!("remote spawn {spawn_id} cancelled by requester {peer}"),
         );
         let cancel_tx = {
-            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if state.closed {
+                return;
+            }
+            let map = &mut state.map;
             let Some(entry) = map.get_mut(&key) else {
                 // Record a short Cancelled tombstone so a racing late duplicate
                 // Request for the exact same `(peer, peer_nonce, spawn_id)`
                 // does NOT start a fresh spawn!
-                if self.sweep_and_make_room_locked(&mut map, peer, sys.config()) {
+                if self.sweep_and_make_room_locked(map, peer, sys.config()) {
                     map.insert(
                         key,
                         SpawnEntry {
@@ -613,11 +632,13 @@ impl SpawnServ {
 
     /// Handles an inbound `WireFrame::Request` targeting `ActorId::SPAWN_SERV`
     /// without blocking other concurrent spawn requests!
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_inbound_request(
         &self,
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        routed_ingress: Option<crate::remote::manager::RoutedIngress>,
         ingress_session_id: Option<u64>,
         req: RequestFrame,
     ) {
@@ -630,6 +651,7 @@ impl SpawnServ {
                 sys,
                 peer,
                 peer_nonce,
+                ingress_session_id,
                 peer_nonce.is_none(),
                 source_actor,
                 req.message_id,
@@ -648,6 +670,7 @@ impl SpawnServ {
                 sys,
                 peer,
                 peer_nonce,
+                ingress_session_id,
                 peer_nonce.is_none(),
                 source_actor,
                 req.message_id,
@@ -668,6 +691,7 @@ impl SpawnServ {
                     sys,
                     peer,
                     peer_nonce,
+                    ingress_session_id,
                     peer_nonce.is_none(),
                     source_actor,
                     req.message_id,
@@ -695,6 +719,7 @@ impl SpawnServ {
                         sys,
                         peer,
                         peer_nonce,
+                        ingress_session_id,
                         peer_nonce.is_none(),
                         source_actor,
                         req.message_id,
@@ -714,6 +739,7 @@ impl SpawnServ {
                         sys,
                         peer,
                         peer_nonce,
+                        ingress_session_id,
                         peer_nonce.is_none(),
                         source_actor,
                         req.message_id,
@@ -745,6 +771,7 @@ impl SpawnServ {
                         sys,
                         peer,
                         Some(verified),
+                        ingress_session_id,
                         false,
                         source_actor,
                         req.message_id,
@@ -778,7 +805,23 @@ impl SpawnServ {
 
         // 1. Check idempotency & bounded tombstone capacity under lock!
         let cancel_notify = {
-            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if state.closed || sys.is_shutting_down() {
+                drop(state);
+                Self::send_err_now(
+                    sys,
+                    peer,
+                    effective_nonce,
+                    ingress_session_id,
+                    allow_routed_reply,
+                    source_actor,
+                    req.message_id,
+                    priority,
+                    ActorError::new(ErrorCode::ActorSystemShutdown),
+                );
+                return;
+            }
+            let map = &mut state.map;
             let now = Instant::now();
             let ttl = sys.config().remote_spawn_tombstone_ttl;
 
@@ -796,11 +839,12 @@ impl SpawnServ {
                     if let Some(ref existing_sig) = existing.signature
                         && *existing_sig != incoming_sig
                     {
-                        drop(map);
+                        drop(state);
                         Self::send_err_now(
                             sys,
                             peer,
                             effective_nonce,
+                            ingress_session_id,
                             allow_routed_reply,
                             source_actor,
                             req.message_id,
@@ -818,11 +862,12 @@ impl SpawnServ {
                     match &mut existing.state {
                         SpawnEntryState::Completed { wire, .. } => {
                             let w = wire.clone();
-                            drop(map);
+                            drop(state);
                             Self::send_ok_now(
                                 sys,
                                 peer,
                                 effective_nonce,
+                                ingress_session_id,
                                 allow_routed_reply,
                                 source_actor,
                                 req.message_id,
@@ -834,11 +879,12 @@ impl SpawnServ {
                         SpawnEntryState::Cancelled { error, .. }
                         | SpawnEntryState::Failed { error, .. } => {
                             let err = error.clone();
-                            drop(map);
+                            drop(state);
                             Self::send_err_now(
                                 sys,
                                 peer,
                                 effective_nonce,
+                                ingress_session_id,
                                 allow_routed_reply,
                                 source_actor,
                                 req.message_id,
@@ -850,11 +896,12 @@ impl SpawnServ {
                         SpawnEntryState::Initializing { extra_waiters, .. }
                         | SpawnEntryState::ResponsePending { extra_waiters, .. } => {
                             if extra_waiters.len() >= MAX_EXTRA_SPAWN_WAITERS {
-                                drop(map);
+                                drop(state);
                                 Self::send_err_now(
                                     sys,
                                     peer,
                                     effective_nonce,
+                                    ingress_session_id,
                                     allow_routed_reply,
                                     source_actor,
                                     req.message_id,
@@ -876,12 +923,13 @@ impl SpawnServ {
             }
 
             // Sweep expired tombstones & enforce per-peer + global capacity (`V02-H16`).
-            if !self.sweep_and_make_room_locked(&mut map, peer, sys.config()) {
-                drop(map);
+            if !self.sweep_and_make_room_locked(map, peer, sys.config()) {
+                drop(state);
                 Self::send_err_now(
                     sys,
                     peer,
                     effective_nonce,
+                    ingress_session_id,
                     allow_routed_reply,
                     source_actor,
                     req.message_id,
@@ -919,11 +967,12 @@ impl SpawnServ {
                             },
                         },
                     );
-                    drop(map);
+                    drop(state);
                     Self::send_err_now(
                         sys,
                         peer,
                         effective_nonce,
+                        ingress_session_id,
                         allow_routed_reply,
                         source_actor,
                         req.message_id,
@@ -984,24 +1033,29 @@ impl SpawnServ {
             }),
         );
 
-        // For direct spawns, immediately verify the requester's incarnation AND
-        // session id are still the active open direct connection right after
-        // registering `node_mon_id` so neither a fast restart nor a disconnect +
-        // same-`InstanceNonce` reconnect on a superseded/draining socket can
-        // slip between disconnect and register (`W2R4-B9`, `W2R5-B8`).
-        if !allow_routed_reply
-            && let Some(expected_nonce) = key.peer_nonce
-            && !sys.remote_manager().is_active_peer_session(
-                key.peer,
-                expected_nonce,
-                ingress_session_id,
-            )
-        {
+        // Immediately verify BOTH direct AND routed requester session liveness
+        // right after registering `node_mon_id` so neither a fast peer/relay
+        // restart nor a disconnect + same-`InstanceNonce` reconnect on a
+        // superseded/draining socket can slip between disconnect and register
+        // (`W2R4-B9`, `W2R5-B8`, `W2R6-B3`).
+        let source_still_live = if !allow_routed_reply {
+            key.peer_nonce.is_none_or(|expected_nonce| {
+                sys.remote_manager().is_active_peer_session(
+                    key.peer,
+                    expected_nonce,
+                    ingress_session_id,
+                )
+            })
+        } else {
+            sys.remote_manager()
+                .is_live_peer_source(sys, key.peer, None, routed_ingress, None)
+        };
+        if !source_still_live {
             let disc_err = ActorError::with_message(
                 ErrorCode::RemoteLinkUnreachable,
                 format!(
-                    "requester node {} incarnation {} is no longer active during remote_spawn",
-                    key.peer, expected_nonce
+                    "requester node {} session is no longer active during remote_spawn",
+                    key.peer
                 ),
             );
             cancel_tx.send_if_modified(|slot| {
@@ -1018,6 +1072,7 @@ impl SpawnServ {
             sys: sys.internal_view(),
             entries: Arc::clone(&entries),
             key,
+            ingress_session_id,
             allow_routed_reply,
             node_mon_id,
             spawned: None,
@@ -1030,6 +1085,7 @@ impl SpawnServ {
                 sys_task,
                 entries,
                 key,
+                ingress_session_id,
                 allow_routed_reply,
                 incoming_sig,
                 source_actor,
@@ -1186,6 +1242,7 @@ impl SpawnServ {
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        expected_session_id: Option<u64>,
         allow_routed_fallback: bool,
         dest_actor: Option<ActorId>,
         message_id: crate::request::MessageId,
@@ -1198,6 +1255,7 @@ impl SpawnServ {
             sys,
             peer,
             peer_nonce,
+            expected_session_id,
             allow_routed_fallback,
             &WireFrame::ResponseOk(ResponseOkFrame {
                 source_actor: Some(ActorId::SPAWN_SERV),
@@ -1214,6 +1272,7 @@ impl SpawnServ {
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        expected_session_id: Option<u64>,
         allow_routed_fallback: bool,
         dest_actor: Option<ActorId>,
         message_id: crate::request::MessageId,
@@ -1224,6 +1283,7 @@ impl SpawnServ {
             sys,
             peer,
             peer_nonce,
+            expected_session_id,
             allow_routed_fallback,
             &WireFrame::ResponseErr(ResponseErrFrame {
                 source_actor: Some(ActorId::SPAWN_SERV),
@@ -1471,9 +1531,10 @@ impl SpawnServ {
         let send_res = if let Some(ref conn) = direct_conn {
             match conn.send_control_frame(&req_frame) {
                 Ok(()) => Ok(()),
-                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_nonce(
+                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_session(
                     peer_node_id,
                     peer_nonce.expect("direct nonce present"),
+                    conn.session_id(),
                     &req_frame,
                 ),
                 Err(err) => Err(err),
@@ -1634,10 +1695,9 @@ impl SpawnServ {
 
     pub(crate) fn clear_all(&self) {
         self.factories.clear_all();
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        let mut state = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        state.map.clear();
     }
 }
 
@@ -1645,8 +1705,9 @@ impl SpawnServ {
 /// active `SpawnServ` table slots, `node_mon_id`, or an exported orphan actor (`V02-M26`).
 struct CoordinatorCleanupGuard {
     sys: ActorSystem,
-    entries: Arc<Mutex<HashMap<SpawnKey, SpawnEntry>>>,
+    entries: Arc<Mutex<SpawnEntriesState>>,
     key: SpawnKey,
+    ingress_session_id: Option<u64>,
     allow_routed_reply: bool,
     node_mon_id: crate::id::NodeMonitorId,
     spawned: Option<(ActorId, Arc<dyn Fn() + Send + Sync>)>,
@@ -1680,7 +1741,8 @@ impl Drop for CoordinatorCleanupGuard {
             (kill_fn)();
         }
         let extra_waiters = {
-            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let map = &mut state.map;
             let should_remove = map.get(&self.key).is_some_and(|e| {
                 matches!(
                     e.state,
@@ -1708,6 +1770,7 @@ impl Drop for CoordinatorCleanupGuard {
                 &self.sys,
                 self.key.peer,
                 self.key.peer_nonce,
+                self.ingress_session_id,
                 self.allow_routed_reply,
                 extra_src,
                 extra_mid,
@@ -1721,8 +1784,9 @@ impl Drop for CoordinatorCleanupGuard {
 #[allow(clippy::too_many_arguments)]
 async fn run_spawn_coordinator(
     sys: ActorSystem,
-    entries: Arc<Mutex<HashMap<SpawnKey, SpawnEntry>>>,
+    entries: Arc<Mutex<SpawnEntriesState>>,
     key: SpawnKey,
+    ingress_session_id: Option<u64>,
     allow_routed_reply: bool,
     signature: SpawnSignature,
     source_actor: Option<ActorId>,
@@ -1739,13 +1803,14 @@ async fn run_spawn_coordinator(
 ) {
     let node_mon_id = cleanup_guard.node_mon_id;
 
-    // Check if already cancelled before invoking factory!
+    // Check if already cancelled or shutting down before invoking user factory (`S3-7`)!
     if let Some(err) = cancel_rx.borrow().clone() {
         cleanup_guard.defuse();
         finalize_terminal_err(
             &sys,
             &entries,
             key,
+            ingress_session_id,
             allow_routed_reply,
             signature,
             source_actor,
@@ -1753,6 +1818,24 @@ async fn run_spawn_coordinator(
             priority,
             node_mon_id,
             err,
+            true,
+        );
+        return;
+    }
+    if sys.is_shutting_down() {
+        cleanup_guard.defuse();
+        finalize_terminal_err(
+            &sys,
+            &entries,
+            key,
+            ingress_session_id,
+            allow_routed_reply,
+            signature,
+            source_actor,
+            message_id,
+            priority,
+            node_mon_id,
+            ActorError::new(ErrorCode::ActorSystemShutdown),
             true,
         );
         return;
@@ -1767,6 +1850,7 @@ async fn run_spawn_coordinator(
                 &sys,
                 &entries,
                 key,
+                ingress_session_id,
                 allow_routed_reply,
                 signature,
                 source_actor,
@@ -1829,6 +1913,7 @@ async fn run_spawn_coordinator(
             &sys,
             &entries,
             key,
+            ingress_session_id,
             allow_routed_reply,
             signature,
             source_actor,
@@ -1849,6 +1934,7 @@ async fn run_spawn_coordinator(
             &sys,
             &entries,
             key,
+            ingress_session_id,
             allow_routed_reply,
             signature,
             source_actor,
@@ -1871,6 +1957,7 @@ async fn run_spawn_coordinator(
                 &sys,
                 &entries,
                 key,
+                ingress_session_id,
                 allow_routed_reply,
                 signature,
                 source_actor,
@@ -1887,9 +1974,13 @@ async fn run_spawn_coordinator(
     // Step 4: Transition `Initializing -> ResponsePending` and flush `ResponseOk`
     //         within `remote_spawn_response_write_timeout` (10s)!
     {
-        let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(err) = cancel_rx.borrow().clone() {
-            drop(map);
+        let mut state = entries.lock().unwrap_or_else(|p| p.into_inner());
+        let abort_err = cancel_rx.borrow().clone().or_else(|| {
+            (state.closed || sys.is_shutting_down())
+                .then(|| ActorError::new(ErrorCode::ActorSystemShutdown))
+        });
+        if let Some(err) = abort_err {
+            drop(state);
             cleanup_guard.defuse();
             let _ = sys
                 .remote_manager()
@@ -1900,6 +1991,7 @@ async fn run_spawn_coordinator(
                 &sys,
                 &entries,
                 key,
+                ingress_session_id,
                 allow_routed_reply,
                 signature,
                 source_actor,
@@ -1911,6 +2003,7 @@ async fn run_spawn_coordinator(
             );
             return;
         }
+        let map = &mut state.map;
         let extras = match map.get_mut(&key).map(|e| &mut e.state) {
             Some(SpawnEntryState::Initializing { extra_waiters, .. }) => {
                 std::mem::take(extra_waiters)
@@ -1952,9 +2045,12 @@ async fn run_spawn_coordinator(
         .resolve_direct_or_indirect_hop(&sys, key.peer)
     {
         Some(crate::remote::manager::HopTarget::Direct(conn)) => {
+            let session_mismatch =
+                ingress_session_id.is_some_and(|sid| conn.session_id().is_some_and(|cs| cs != sid));
             if key
                 .peer_nonce
                 .is_some_and(|expected| conn.peer_nonce() != expected)
+                || session_mismatch
             {
                 Err(ActorError::new(ErrorCode::RemoteLinkUnreachable))
             } else {
@@ -1963,7 +2059,7 @@ async fn run_spawn_coordinator(
                     .await;
                 // Only retry on a superseding connection when the retired socket failed
                 // with `RemoteLinkUnreachable` (never after `RequestTimeout` / cancel),
-                // bounded strictly by the remaining total deadline (`W1R2-B2`).
+                // bounded strictly by the remaining total deadline (`W1R2-B2`, `SM-1b`).
                 if matches!(&first, Err(e) if e.code == ErrorCode::RemoteLinkUnreachable)
                     && conn.is_writes_retired()
                     && cancel_rx.borrow().is_none()
@@ -1973,9 +2069,11 @@ async fn run_spawn_coordinator(
                         None => write_timeout,
                     };
                     if !rem_timeout.is_zero()
-                        && let Some(next_conn) = sys
-                            .remote_manager()
-                            .get_connection_for_nonce(key.peer, conn.peer_nonce())
+                        && let Some(next_conn) = sys.remote_manager().get_connection_for_session(
+                            key.peer,
+                            conn.peer_nonce(),
+                            conn.session_id(),
+                        )
                         && next_conn.attempt_id() != conn.attempt_id()
                     {
                         next_conn
@@ -2029,9 +2127,10 @@ async fn run_spawn_coordinator(
                     None => write_timeout,
                 };
                 if !rem_timeout.is_zero()
-                    && let Some(next_conn) = sys.remote_manager().get_connection_for_nonce(
+                    && let Some(next_conn) = sys.remote_manager().get_connection_for_session(
                         relay_conn.peer_node_id(),
                         relay_conn.peer_nonce(),
+                        relay_conn.session_id(),
                     )
                     && next_conn.attempt_id() != relay_conn.attempt_id()
                 {
@@ -2066,23 +2165,25 @@ async fn run_spawn_coordinator(
         Ok(()) => {
             // Transition `ResponsePending -> Completed`! Actor is now INDEPENDENT!
             let extra_waiters = {
-                let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
-                let extras = match map.get_mut(&key).map(|e| &mut e.state) {
+                let mut state = entries.lock().unwrap_or_else(|p| p.into_inner());
+                let extras = match state.map.get_mut(&key).map(|e| &mut e.state) {
                     Some(SpawnEntryState::ResponsePending { extra_waiters, .. }) => {
                         std::mem::take(extra_waiters)
                     }
                     _ => Vec::new(),
                 };
-                map.insert(
-                    key,
-                    SpawnEntry {
-                        signature: Some(signature),
-                        state: SpawnEntryState::Completed {
-                            wire: wire.clone(),
-                            finished_at: Instant::now(),
+                if !state.closed {
+                    state.map.insert(
+                        key,
+                        SpawnEntry {
+                            signature: Some(signature),
+                            state: SpawnEntryState::Completed {
+                                wire: wire.clone(),
+                                finished_at: Instant::now(),
+                            },
                         },
-                    },
-                );
+                    );
+                }
                 extras
             };
             // Reply to any duplicate SpawnId waiters using EACH waiter's own `MessageId`!
@@ -2091,6 +2192,7 @@ async fn run_spawn_coordinator(
                     &sys,
                     key.peer,
                     key.peer_nonce,
+                    ingress_session_id,
                     allow_routed_reply,
                     extra_src,
                     extra_mid,
@@ -2108,29 +2210,32 @@ async fn run_spawn_coordinator(
                 .unpublish_all(&sys, actor_id);
             (kill_fn)();
             let extra_waiters = {
-                let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
-                let extras = match map.get_mut(&key).map(|e| &mut e.state) {
+                let mut state = entries.lock().unwrap_or_else(|p| p.into_inner());
+                let extras = match state.map.get_mut(&key).map(|e| &mut e.state) {
                     Some(SpawnEntryState::ResponsePending { extra_waiters, .. }) => {
                         std::mem::take(extra_waiters)
                     }
                     _ => Vec::new(),
                 };
-                map.insert(
-                    key,
-                    SpawnEntry {
-                        signature: Some(signature),
-                        state: SpawnEntryState::Cancelled {
-                            error: err.clone(),
-                            finished_at: Instant::now(),
+                if !state.closed {
+                    state.map.insert(
+                        key,
+                        SpawnEntry {
+                            signature: Some(signature),
+                            state: SpawnEntryState::Cancelled {
+                                error: err.clone(),
+                                finished_at: Instant::now(),
+                            },
                         },
-                    },
-                );
+                    );
+                }
                 extras
             };
             SpawnServ::send_err_now(
                 &sys,
                 key.peer,
                 key.peer_nonce,
+                ingress_session_id,
                 allow_routed_reply,
                 source_actor,
                 message_id,
@@ -2142,6 +2247,7 @@ async fn run_spawn_coordinator(
                     &sys,
                     key.peer,
                     key.peer_nonce,
+                    ingress_session_id,
                     allow_routed_reply,
                     extra_src,
                     extra_mid,
@@ -2171,8 +2277,9 @@ fn spawn_failed_to_actor_error(failed: crate::error::SpawnFailed) -> ActorError 
 #[allow(clippy::too_many_arguments)]
 fn finalize_terminal_err(
     sys: &ActorSystem,
-    entries: &Mutex<HashMap<SpawnKey, SpawnEntry>>,
+    entries: &Mutex<SpawnEntriesState>,
     key: SpawnKey,
+    ingress_session_id: Option<u64>,
     allow_routed_reply: bool,
     signature: SpawnSignature,
     source_actor: Option<ActorId>,
@@ -2184,33 +2291,35 @@ fn finalize_terminal_err(
 ) {
     sys.demonitor_node(node_mon_id);
     let extra_waiters = {
-        let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
-        let extras = match map.get_mut(&key).map(|e| &mut e.state) {
+        let mut state = entries.lock().unwrap_or_else(|p| p.into_inner());
+        let extras = match state.map.get_mut(&key).map(|e| &mut e.state) {
             Some(
                 SpawnEntryState::Initializing { extra_waiters, .. }
                 | SpawnEntryState::ResponsePending { extra_waiters, .. },
             ) => std::mem::take(extra_waiters),
             _ => Vec::new(),
         };
-        let finished_at = Instant::now();
-        let next_state = if is_cancel {
-            SpawnEntryState::Cancelled {
-                error: error.clone(),
-                finished_at,
-            }
-        } else {
-            SpawnEntryState::Failed {
-                error: error.clone(),
-                finished_at,
-            }
-        };
-        map.insert(
-            key,
-            SpawnEntry {
-                signature: Some(signature),
-                state: next_state,
-            },
-        );
+        if !state.closed {
+            let finished_at = Instant::now();
+            let next_state = if is_cancel {
+                SpawnEntryState::Cancelled {
+                    error: error.clone(),
+                    finished_at,
+                }
+            } else {
+                SpawnEntryState::Failed {
+                    error: error.clone(),
+                    finished_at,
+                }
+            };
+            state.map.insert(
+                key,
+                SpawnEntry {
+                    signature: Some(signature),
+                    state: next_state,
+                },
+            );
+        }
         extras
     };
 
@@ -2218,6 +2327,7 @@ fn finalize_terminal_err(
         sys,
         key.peer,
         key.peer_nonce,
+        ingress_session_id,
         allow_routed_reply,
         source_actor,
         message_id,
@@ -2229,6 +2339,7 @@ fn finalize_terminal_err(
             sys,
             key.peer,
             key.peer_nonce,
+            ingress_session_id,
             allow_routed_reply,
             extra_src,
             extra_mid,
@@ -2709,8 +2820,8 @@ mod tests {
         let (tx_legacy, rx_legacy) = watch::channel(None);
         let (tx_old, rx_old) = watch::channel(None);
         {
-            let mut map = serv.entries.lock().unwrap();
-            map.insert(
+            let mut state = serv.entries.lock().unwrap();
+            state.map.insert(
                 SpawnKey {
                     peer,
                     peer_nonce: None,
@@ -2724,7 +2835,7 @@ mod tests {
                     },
                 },
             );
-            map.insert(
+            state.map.insert(
                 SpawnKey {
                     peer,
                     peer_nonce: Some(InstanceNonce::new(100)),
@@ -2854,6 +2965,7 @@ mod tests {
                 &srv_early,
                 peer,
                 None, // arrived routed!
+                None,
                 None,
                 RequestFrame {
                     source_actor: Some(ActorId::SPAWN_SERV),
@@ -3018,6 +3130,7 @@ mod tests {
             &srv,
             cli_node,
             Some(cli_nonce),
+            None,
             conn_srv_to_cli.session_id(),
             RequestFrame {
                 source_actor: Some(ActorId::SPAWN_SERV),
@@ -3227,6 +3340,7 @@ mod tests {
             &srv,
             cli_node,
             Some(cli_nonce),
+            None,
             Some(old_session_id),
             RequestFrame {
                 source_actor: Some(ActorId::SPAWN_SERV),
@@ -3259,6 +3373,201 @@ mod tests {
         );
 
         cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
+    }
+
+    /// `W2R6-B3` & `S3-7` deterministic `SpawnServ` regressions:
+    /// 1. `W2R6-B3`: Routed `SpawnServ::handle_inbound_request` arriving over a
+    ///    stale relay `session_id` MUST cancel synchronously after registering
+    ///    `node_mon_id`, spawning ZERO orphan actors.
+    /// 2. `S3-7`: `SpawnServ::clear_all()` seals `entries` permanently so late
+    ///    `handle_cancel_spawn` / `handle_inbound_request` can NEVER re-insert
+    ///    entries after shutdown.
+    #[tokio::test]
+    async fn w2r6_b3_s3_7_routed_stale_relay_and_clear_all_seal() {
+        use crate::config::ConnectConfig;
+        use crate::remote::AdvertisedEndpoint;
+
+        let cfg = ActorSystemConfig {
+            allow_indirect_routing: true,
+            ..Default::default()
+        };
+        let srv = ActorSystem::new(cfg.clone()).unwrap();
+        let relay = ActorSystem::new(cfg.clone()).unwrap();
+        let cli = ActorSystem::new(cfg).unwrap();
+
+        let ep_srv = srv
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_relay = relay
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let _ = relay
+            .connect(ConnectConfig::tcp(ep_srv.addr))
+            .await
+            .unwrap();
+        let _ = cli
+            .connect(ConnectConfig::tcp(ep_relay.addr))
+            .await
+            .unwrap();
+        srv.add_route(cli.node_id(), relay.node_id()).unwrap();
+        cli.add_route(srv.node_id(), relay.node_id()).unwrap();
+
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&factory_calls);
+        srv.register_factory::<CounterArgs, CounterActor, _>(
+            "w2r6_routed_probe",
+            move |args| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(CounterActor {
+                    val: args.base,
+                    gate: None,
+                })
+            },
+            FactoryOptions::default(),
+        )
+        .unwrap();
+
+        let conn_srv_relay = srv
+            .remote_manager()
+            .get_connection(relay.node_id())
+            .expect("srv -> relay conn");
+        let stale_relay_sid = conn_srv_relay.session_id().unwrap().wrapping_add(777);
+
+        let mut args_buf = BytesMut::new();
+        let mut enc = EncodeCtx::new(&srv);
+        CounterArgs { base: 7 }
+            .encode_spawn_args(&mut args_buf, &mut enc)
+            .unwrap();
+        let mut req_payload = BytesMut::new();
+        "w2r6_routed_probe"
+            .to_owned()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        Option::<AdvertisedEndpoint>::None
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_PROTOCOL_ID
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_PROTOCOL_VERSION
+            .as_u32()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterArgs::ARGS_CODEC_ID
+            .as_u16()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::PROTOCOL_ID
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::PROTOCOL_VERSION
+            .as_u32()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        CounterProto::CODEC_ID
+            .as_u16()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        2_000u64.wire_encode(&mut req_payload, &mut enc).unwrap();
+        args_buf
+            .freeze()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        cli.instance_nonce()
+            .as_u64()
+            .wire_encode(&mut req_payload, &mut enc)
+            .unwrap();
+        let payload_bytes = req_payload.freeze();
+
+        // ── 1. `W2R6-B3`: Routed SpawnServ request with stale relay session_id
+        //    MUST cancel immediately without invoking the user factory!
+        let baseline_mons = srv
+            .remote_manager()
+            .node_monitor_count_for_test(cli.node_id());
+        srv.remote_manager().spawn_serv().handle_inbound_request(
+            &srv,
+            cli.node_id(),
+            None,
+            Some((
+                relay.node_id(),
+                conn_srv_relay.peer_nonce(),
+                Some(stale_relay_sid),
+            )),
+            None,
+            RequestFrame {
+                source_actor: Some(ActorId::SPAWN_SERV),
+                dest_actor: ActorId::SPAWN_SERV,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: SPAWN_SERV_PROTOCOL_ID,
+                protocol_version: SPAWN_SERV_PROTOCOL_VERSION,
+                codec_id: SPAWN_SERV_CODEC_ID,
+                variant_id: VARIANT_REMOTE_SPAWN,
+                message_id: MessageId::from_raw(960_001),
+                priority: Priority::High,
+                payload: payload_bytes.clone(),
+            },
+        );
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv
+            .remote_manager()
+            .node_monitor_count_for_test(cli.node_id())
+            > baseline_mons
+            && tokio::time::Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            0,
+            "W2R6-B3: stale routed relay session_id must cancel SpawnServ without invoking factory"
+        );
+        assert_eq!(
+            srv.remote_manager().export_table().exported_actor_count(),
+            0
+        );
+
+        // ── 2. `S3-7`: `SpawnServ::clear_all()` seals `entries` permanently!
+        srv.remote_manager().spawn_serv().clear_all();
+        assert_eq!(srv.remote_manager().spawn_serv().entry_count(), 0);
+        srv.remote_manager().spawn_serv().handle_cancel_spawn(
+            &srv,
+            cli.node_id(),
+            Some(cli.instance_nonce()),
+            960_002,
+        );
+        srv.remote_manager().spawn_serv().handle_inbound_request(
+            &srv,
+            cli.node_id(),
+            Some(cli.instance_nonce()),
+            None,
+            None,
+            RequestFrame {
+                source_actor: Some(ActorId::SPAWN_SERV),
+                dest_actor: ActorId::SPAWN_SERV,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: SPAWN_SERV_PROTOCOL_ID,
+                protocol_version: SPAWN_SERV_PROTOCOL_VERSION,
+                codec_id: SPAWN_SERV_CODEC_ID,
+                variant_id: VARIANT_REMOTE_SPAWN,
+                message_id: MessageId::from_raw(960_003),
+                priority: Priority::High,
+                payload: payload_bytes,
+            },
+        );
+        assert_eq!(
+            srv.remote_manager().spawn_serv().entry_count(),
+            0,
+            "S3-7: SpawnServ::clear_all() must seal entries against late inserts"
+        );
+
+        cli.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
         srv.shutdown().await.unwrap();
     }
 }

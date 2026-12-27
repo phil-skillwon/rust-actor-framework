@@ -625,9 +625,10 @@ impl RegistryServ {
         let send_res = if let Some(ref conn) = direct_conn {
             match conn.send_control_frame(&req_frame) {
                 Ok(()) => Ok(()),
-                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_nonce(
+                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_session(
                     peer,
                     peer_nonce.expect("direct nonce present"),
+                    conn.session_id(),
                     &req_frame,
                 ),
                 Err(err) => Err(err),

@@ -1161,6 +1161,7 @@ impl ConnectionHandle {
     ///   invoke `write_half.shutdown()` (TCP FIN / TLS `close_notify`).
     /// - Leaves `run_reader_loop` open so in-flight peer `ResponseOk` / `OneWay`
     ///   frames drain cleanly until peer EOF or grace deadline.
+    #[cfg(test)]
     pub(crate) fn retire_writes(&self) {
         let mut cur = self.lifecycle_and_enq.load(Ordering::Acquire);
         loop {
@@ -1191,14 +1192,16 @@ impl ConnectionHandle {
         }
     }
 
-    /// Retires outbound writes immediately (blocking new enqueues and flushing
-    /// all already-queued frames onto the wire) while deferring TCP FIN / TLS
-    /// `close_notify` until `release_deferred_fin()` (`W2R7-B1`).
-    pub(crate) fn retire_writes_deferred_fin(&self) {
+    /// Atomically marks outbound writes retired while deferring TCP FIN / TLS
+    /// `close_notify` without waking user `Waker`s (`W2R7-B1`, `W2R10-B1`,
+    /// `W2R10-B2`). Safe to call while holding `RemoteManager::peers.write()`;
+    /// caller MUST invoke [`Self::notify_retired_waiters`] strictly outside
+    /// locks whenever this returns `true`.
+    pub(crate) fn seal_retired_deferred_fin_atomic(&self) -> bool {
         let mut cur = self.lifecycle_and_enq.load(Ordering::Acquire);
         loop {
             if (cur & (CONN_CLOSED_BIT | CONN_RETIRED_BIT)) != 0 {
-                return;
+                return false;
             }
             match self.lifecycle_and_enq.compare_exchange_weak(
                 cur,
@@ -1208,12 +1211,28 @@ impl ConnectionHandle {
             ) {
                 Ok(_) => {
                     std::sync::atomic::fence(Ordering::SeqCst);
-                    self.write_space.notify_closed();
-                    self.writer_wake.notify_waiters();
-                    return;
+                    return true;
                 }
                 Err(actual) => cur = actual,
             }
+        }
+    }
+
+    /// Wakes write-space waiters and `run_writer_loop` after
+    /// [`Self::seal_retired_deferred_fin_atomic`] strictly outside locks
+    /// (`W2R10-B1`).
+    #[inline]
+    pub(crate) fn notify_retired_waiters(&self) {
+        self.write_space.notify_closed();
+        self.writer_wake.notify_waiters();
+    }
+
+    /// Retires outbound writes immediately (blocking new enqueues and flushing
+    /// all already-queued frames onto the wire) while deferring TCP FIN / TLS
+    /// `close_notify` until `release_deferred_fin()` (`W2R7-B1`).
+    pub(crate) fn retire_writes_deferred_fin(&self) {
+        if self.seal_retired_deferred_fin_atomic() {
+            self.notify_retired_waiters();
         }
     }
 
@@ -1364,15 +1383,12 @@ impl ConnectionHandle {
         self.close();
     }
 
-    /// Marks this connection closed, seals all outbound queues so racing
-    /// callers fail immediately instead of stalling, and wakes both Reader and
-    /// Writer tasks to exit.
-    ///
-    /// Sets ONLY `CONN_CLOSED_BIT` (preserving any pre-existing `CONN_RETIRED_BIT`
-    /// from graceful supersession) so abruptly crashed connections are NEVER
-    /// misclassified as gracefully retired for silent cross-incarnation rerouting
-    /// (`R2-BUG-02`).
-    pub(crate) fn close(&self) {
+    /// Atomically sets `CONN_CLOSED_BIT` and seals lock-free outbound queues
+    /// without invoking any user `Waker::wake()` (`W2R10-B1`). Safe to call
+    /// while holding `RemoteManager::peers.write()`; caller MUST invoke
+    /// [`Self::notify_closed_waiters`] strictly outside locks whenever this
+    /// returns `true`.
+    pub(crate) fn seal_closed_atomic(&self) -> bool {
         let prev = self
             .lifecycle_and_enq
             .fetch_or(CONN_CLOSED_BIT, Ordering::AcqRel);
@@ -1387,10 +1403,33 @@ impl ConnectionHandle {
             if let Some(nq) = self.normal_queue.get() {
                 nq.close();
             }
-            self.write_space.notify_closed();
-            self.writer_wake.notify_waiters();
-            self.close_wake.notify_waiters();
-            self.peer_confirmed_notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Wakes all parked write-space waiters, writer, reader, and peer-confirm
+    /// tasks strictly outside locks after [`Self::seal_closed_atomic`] (`W2R10-B1`).
+    #[inline]
+    pub(crate) fn notify_closed_waiters(&self) {
+        self.write_space.notify_closed();
+        self.writer_wake.notify_waiters();
+        self.close_wake.notify_waiters();
+        self.peer_confirmed_notify.notify_waiters();
+    }
+
+    /// Marks this connection closed, seals all outbound queues so racing
+    /// callers fail immediately instead of stalling, and wakes both Reader and
+    /// Writer tasks to exit.
+    ///
+    /// Sets ONLY `CONN_CLOSED_BIT` (preserving any pre-existing `CONN_RETIRED_BIT`
+    /// from graceful supersession) so abruptly crashed connections are NEVER
+    /// misclassified as gracefully retired for silent cross-incarnation rerouting
+    /// (`R2-BUG-02`).
+    pub(crate) fn close(&self) {
+        if self.seal_closed_atomic() {
+            self.notify_closed_waiters();
         }
     }
 
@@ -3678,7 +3717,7 @@ mod offload_tests {
         }
         let (_cancel_tx, mut cancel_rx) = watch::channel(None);
         let confirm_handle = Arc::clone(&h);
-        let confirm_task = tokio::spawn(async move {
+        let mut confirm_fut = Box::pin(async move {
             confirm_handle
                 .send_control_frame_confirmed_until(
                     &WireFrame::Ping { seq: 0xC0FF_EE01 },
@@ -3687,8 +3726,18 @@ mod offload_tests {
                 )
                 .await
         });
-        // Yield briefly so `send_control_frame_confirmed_until` enqueues before retire.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // `W2R10-TEST`: Poll once synchronously so the confirmed `Ping` is
+        // deterministically enqueued BEFORE `retire_writes_deferred_fin()`,
+        // eliminating any timing dependency on a slow CI scheduler.
+        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(
+                std::future::Future::poll(confirm_fut.as_mut(), &mut noop_cx),
+                std::task::Poll::Pending
+            ),
+            "confirmed Ping must enqueue synchronously before awaiting writer flush"
+        );
+        let confirm_task = tokio::spawn(confirm_fut);
 
         // Retire outbound writes with deferred FIN, then send peer FIN FIRST
         // BEFORE `srv_read` drains a single byte!

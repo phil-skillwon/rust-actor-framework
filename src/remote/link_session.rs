@@ -270,6 +270,11 @@ pub(crate) struct LinkEdgeEntry {
     /// half of a bidirectional edge so an older delayed `LinkEstablish` cannot
     /// resurrect it.
     inbound_wire_seq: u64,
+    /// Incarnation nonce scoping `inbound_wire_seq` (`None` for routed frames,
+    /// `Some(nonce)` for direct frames, `W2R10-B4`) so a stale routed sequence
+    /// from an earlier peer incarnation NEVER poisons a restarted direct peer's
+    /// fresh sequence starting at 1.
+    inbound_wire_seq_nonce: Option<InstanceNonce>,
     /// Optional weak handle to the local remote proxy (present on the initiator
     /// side so `LinkExited` / local exit cleanly decrements `proxy.links` for
     /// `ProxyUnwatch` zero-residue GC).
@@ -305,15 +310,20 @@ const MAX_LINK_EDGES_GLOBAL: usize = 262_144;
 /// Maximum transient cross-socket link-reordering tombstones retained per peer
 /// during a same-session dedup / TLS-upgrade window (`W2R9-B2` DoS cap).
 const MAX_REORDER_TOMBSTONES_PER_PEER: usize = 4096;
+/// Bounded TTL for routed (`peer_nonce == None`) link-reordering tombstones so
+/// upstream `A <-> R` dedup / TLS upgrade is still protected even when local
+/// node `B` has no active direct reorder window (`W2R10-B3`).
+const ROUTED_LINK_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Hysteresis thresholds for shrinking hash maps after link spikes (`W2-P6`).
 const EMPTY_MAP_SHRINK_CAP: usize = 64;
 const SPARSE_MAP_SHRINK_CAP: usize = 1024;
 
-/// Transient per-edge tombstone recorded ONLY while a peer has an active
-/// handshake or draining superseded/duplicate socket (`W2R9-B2`) so a
-/// `LinkRemove` or `LinkExited` arriving early on the promoted socket catches a
-/// delayed lower-`link_seq` `LinkEstablish` on the draining socket (and for
+/// Transient per-edge tombstone recorded during a direct handshake/drain
+/// reorder window (`expires_at: None`) OR for routed (`peer_nonce: None`)
+/// `LinkRemove` / `LinkExited` frames (`expires_at: Some(ttl)`) (`W2R9-B2`,
+/// `W2R10-B3`) so a frame arriving early on a promoted socket catches a delayed
+/// lower-`link_seq` `LinkEstablish` on the draining socket (and for
 /// `LinkExited`, still delivers its `ExitReason` once instead of leaking a
 /// zombie link edge).
 struct LinkReorderTombstone {
@@ -321,6 +331,7 @@ struct LinkReorderTombstone {
     session_id: Option<u64>,
     seq: u64,
     pending_exit: Option<ExitReason>,
+    expires_at: Option<std::time::Instant>,
 }
 
 struct LinkSessionState {
@@ -351,6 +362,37 @@ struct LinkSessionState {
 }
 
 impl LinkSessionState {
+    fn prune_expired_routed_tombstones_for_peer(
+        &mut self,
+        tombstone_count: &AtomicUsize,
+        peer_node: NodeId,
+        now: std::time::Instant,
+    ) {
+        let mut peer_now_empty = false;
+        if let Some(peer_set) = self.peer_tombstones.get_mut(&peer_node) {
+            peer_set.retain(|&(remote_actor, local_actor)| {
+                let k = LinkEdgeKey {
+                    peer_node,
+                    remote_actor,
+                    local_actor,
+                };
+                match self.reorder_tombstones.get(&k) {
+                    Some(t) if !t.expires_at.is_some_and(|exp| now >= exp) => true,
+                    Some(_) => {
+                        self.reorder_tombstones.remove(&k);
+                        false
+                    }
+                    None => false,
+                }
+            });
+            peer_now_empty = peer_set.is_empty();
+        }
+        if peer_now_empty {
+            self.peer_tombstones.remove(&peer_node);
+        }
+        tombstone_count.store(self.reorder_tombstones.len(), Ordering::Release);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_reorder_tombstone(
         &mut self,
@@ -364,18 +406,39 @@ impl LinkSessionState {
         if seq == 0 {
             return;
         }
+        let now = peer_nonce.is_none().then(std::time::Instant::now);
+        let expires_at = now.map(|t| t + ROUTED_LINK_TOMBSTONE_TTL);
+        if !self.reorder_tombstones.contains_key(&key)
+            && self
+                .peer_tombstones
+                .get(&key.peer_node)
+                .is_some_and(|s| s.len() >= MAX_REORDER_TOMBSTONES_PER_PEER)
+        {
+            self.prune_expired_routed_tombstones_for_peer(
+                tombstone_count,
+                key.peer_node,
+                now.unwrap_or_else(std::time::Instant::now),
+            );
+        }
         match self.reorder_tombstones.entry(key) {
             Entry::Occupied(mut occ) => {
                 let cur = occ.get_mut();
-                if cur.peer_nonce == peer_nonce && cur.session_id == session_id {
+                let cur_expired = cur
+                    .expires_at
+                    .is_some_and(|exp| now.unwrap_or_else(std::time::Instant::now) >= exp);
+                if !cur_expired && cur.peer_nonce == peer_nonce && cur.session_id == session_id {
                     if seq < cur.seq {
                         return;
                     }
                     if seq > cur.seq {
                         cur.seq = seq;
                         cur.pending_exit = pending_exit;
-                    } else if pending_exit.is_some() && cur.pending_exit.is_none() {
-                        cur.pending_exit = pending_exit;
+                        cur.expires_at = expires_at;
+                    } else {
+                        if pending_exit.is_some() && cur.pending_exit.is_none() {
+                            cur.pending_exit = pending_exit;
+                        }
+                        cur.expires_at = expires_at;
                     }
                 } else {
                     *cur = LinkReorderTombstone {
@@ -383,6 +446,7 @@ impl LinkSessionState {
                         session_id,
                         seq,
                         pending_exit,
+                        expires_at,
                     };
                 }
             }
@@ -396,11 +460,79 @@ impl LinkSessionState {
                     session_id,
                     seq,
                     pending_exit,
+                    expires_at,
                 });
                 peer_set.insert((key.remote_actor, key.local_actor));
                 tombstone_count.store(self.reorder_tombstones.len(), Ordering::Release);
             }
         }
+    }
+
+    fn clear_routed_reorder_tombstones_for_peer(
+        &mut self,
+        tombstone_count: &AtomicUsize,
+        peer_node: NodeId,
+    ) {
+        let mut peer_now_empty = false;
+        if let Some(peer_set) = self.peer_tombstones.get_mut(&peer_node) {
+            peer_set.retain(|&(remote_actor, local_actor)| {
+                let k = LinkEdgeKey {
+                    peer_node,
+                    remote_actor,
+                    local_actor,
+                };
+                match self.reorder_tombstones.get(&k) {
+                    Some(t) if t.peer_nonce.is_some() => true,
+                    Some(_) => {
+                        self.reorder_tombstones.remove(&k);
+                        false
+                    }
+                    None => false,
+                }
+            });
+            peer_now_empty = peer_set.is_empty();
+        }
+        if peer_now_empty {
+            self.peer_tombstones.remove(&peer_node);
+        }
+        if self.reorder_tombstones.is_empty() {
+            if self.reorder_tombstones.capacity() > EMPTY_MAP_SHRINK_CAP {
+                self.reorder_tombstones.shrink_to_fit();
+            }
+            if self.peer_tombstones.capacity() > EMPTY_MAP_SHRINK_CAP {
+                self.peer_tombstones.shrink_to_fit();
+            }
+        }
+        tombstone_count.store(self.reorder_tombstones.len(), Ordering::Release);
+    }
+
+    fn clear_idle_reorder_tombstones(&mut self, tombstone_count: &AtomicUsize) {
+        if self.reorder_tombstones.is_empty() && self.peer_tombstones.is_empty() {
+            tombstone_count.store(0, Ordering::Release);
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.reorder_tombstones
+            .retain(|_, t| t.expires_at.is_some_and(|exp| now < exp));
+        self.peer_tombstones.retain(|&peer_node, peer_set| {
+            peer_set.retain(|&(remote_actor, local_actor)| {
+                self.reorder_tombstones.contains_key(&LinkEdgeKey {
+                    peer_node,
+                    remote_actor,
+                    local_actor,
+                })
+            });
+            !peer_set.is_empty()
+        });
+        if self.reorder_tombstones.is_empty() {
+            if self.reorder_tombstones.capacity() > EMPTY_MAP_SHRINK_CAP {
+                self.reorder_tombstones.shrink_to_fit();
+            }
+            if self.peer_tombstones.capacity() > EMPTY_MAP_SHRINK_CAP {
+                self.peer_tombstones.shrink_to_fit();
+            }
+        }
+        tombstone_count.store(self.reorder_tombstones.len(), Ordering::Release);
     }
 
     fn remove_reorder_tombstone(&mut self, tombstone_count: &AtomicUsize, key: &LinkEdgeKey) {
@@ -787,12 +919,14 @@ impl LinkSessionTable {
         self.inner.tombstone_count.load(Ordering::Acquire) > 0
     }
 
-    /// Clears all transient cross-socket link reordering tombstones iff
-    /// `is_idle()` still holds strictly inside `inner.state` (`W2R9-B2`).
+    /// Clears all direct handshake/drain tombstones and any expired routed
+    /// tombstones iff `is_idle()` still holds strictly inside `inner.state`
+    /// (`W2R9-B2`, `W2R10-B3`), preserving unexpired routed tombstones that
+    /// protect upstream `A <-> R` dedup windows.
     pub(crate) fn clear_reorder_tombstones_if_idle(&self, is_idle: impl FnOnce() -> bool) {
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         if is_idle() {
-            st.clear_all_reorder_tombstones(&self.inner.tombstone_count);
+            st.clear_idle_reorder_tombstones(&self.inner.tombstone_count);
         }
     }
 
@@ -1043,6 +1177,7 @@ impl LinkSessionTable {
                         inbound_session_id: None,
                         inbound_seq: 0,
                         inbound_wire_seq: 0,
+                        inbound_wire_seq_nonce: None,
                         proxy: Some(Arc::downgrade(proxy)),
                         outbound_export_gen: Some(proxy.export_gen()),
                         outbound_gen: gen_id,
@@ -1492,6 +1627,7 @@ impl LinkSessionTable {
             target_exported,
             export_gen,
             None,
+            None,
         );
     }
 
@@ -1507,6 +1643,7 @@ impl LinkSessionTable {
         target_exported: ActorId,
         export_gen: ExportGeneration,
         link_seq: Option<u64>,
+        ingress_conn: Option<&crate::remote::connection::ConnectionHandle>,
     ) {
         // `W2-B18`: Reject invalid or reserved system `remote_actor` IDs.
         if remote_actor == ActorId::INVALID || remote_actor.is_reserved_system() {
@@ -1566,13 +1703,16 @@ impl LinkSessionTable {
                 became_inbound: bool,
                 need_hook_gen: Option<u64>,
             },
-            /// `W2R9-B2` (L1a): A strictly newer `LinkExited` from the promoted
-            /// socket already arrived before this delayed `LinkEstablish` from a
-            /// draining socket; deliver the captured `ExitReason` once outside
-            /// locks without installing a zombie link edge.
+            /// `W2R9-B2` (L1a) & `W2R10-B6`: A strictly newer `LinkExited` from
+            /// the promoted socket already arrived before this delayed
+            /// `LinkEstablish` from a draining socket; deliver the captured
+            /// `ExitReason` once outside locks without installing a zombie link
+            /// edge (and cleanly removing any concurrently installed outbound edge).
             DeliverPendingExit {
                 reason: ExitReason,
                 exit_seq: Option<u64>,
+                detached_hook: Option<(LocalWeakHeader, AttachmentId)>,
+                removed_outbound_pcb: Option<(Arc<ProxyControlBlock>, u64)>,
             },
             CapacityExceeded,
             RejectStaleGen,
@@ -1580,8 +1720,9 @@ impl LinkSessionTable {
         }
 
         let mut drop_outside_lock: Option<Arc<ProxyControlBlock>> = None;
-        // `W2R3-B3`, `W2R6-B4`, `W2R9-B2`: Verify peer/route session liveness AND
-        // enforce monotonic `link_seq` / tombstone checks + insert/update `st.edges`
+        // `W2R3-B3`, `W2R6-B4`, `W2R9-B2`, `W2R10-B3`, `W2R10-B4`, `W2R10-B6`, `W2R10-B7`:
+        // Verify peer/route session liveness AND enforce closed-socket guard +
+        // monotonic `link_seq` / tombstone checks + insert/update `st.edges`
         // atomically under canonical lock order `peers -> static_routes -> link_sessions.state`.
         let Some(action) = sys.remote_manager().with_live_peer_source_locked(
             sys,
@@ -1591,6 +1732,14 @@ impl LinkSessionTable {
             ingress_session_id,
             || {
                 let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                let st = &mut *st;
+                // `W2R10-B7`: Reject any inline `LinkEstablish` delayed on a
+                // retired socket after `drain_reader_until_close` called `close()`
+                // (which happens-before `finish_retired_drain` cleared tombstones).
+                if ingress_conn.is_some_and(crate::remote::connection::ConnectionHandle::is_closed)
+                {
+                    return InboundEstablishAction::IgnoreStalePeer;
+                }
                 if let Some(seq) = seq_opt {
                     enum TombCheck {
                         None,
@@ -1599,6 +1748,13 @@ impl LinkSessionTable {
                         RemoveSuperseded,
                     }
                     let tomb_check = match st.reorder_tombstones.get_mut(&key) {
+                        Some(tomb)
+                            if tomb
+                                .expires_at
+                                .is_some_and(|exp| std::time::Instant::now() >= exp) =>
+                        {
+                            TombCheck::RemoveSuperseded
+                        }
                         Some(tomb)
                             if tomb.peer_nonce == peer_nonce
                                 && tomb.session_id == ingress_session_id =>
@@ -1617,9 +1773,58 @@ impl LinkSessionTable {
                     };
                     match tomb_check {
                         TombCheck::DeliverExit(reason) => {
+                            let mut detached_hook = None;
+                            let mut removed_outbound_pcb = None;
+                            if let Entry::Occupied(occ) = st.edges.entry(key) {
+                                let existing = occ.get();
+                                let mut same_incarnation = !existing
+                                    .inbound_nonce
+                                    .is_some_and(|n| Some(n) != peer_nonce)
+                                    && !ingress_session_id.is_some_and(|sid| {
+                                        existing.inbound_session_id.is_some_and(|es| es != sid)
+                                    });
+                                let upgraded = if same_incarnation
+                                    && let Some(ref w) = existing.proxy
+                                    && let Some(pcb) = w.upgrade()
+                                {
+                                    same_incarnation = pcb
+                                        .bound_peer_nonce()
+                                        .is_none_or(|n| Some(n) == peer_nonce)
+                                        && ingress_session_id.is_none_or(|sid| {
+                                            pcb.bound_peer_session_id().is_none_or(|bs| bs == sid)
+                                        });
+                                    Some(pcb)
+                                } else {
+                                    None
+                                };
+                                if same_incarnation {
+                                    let (entry, hook) = remove_occupied_edge_locked(
+                                        occ,
+                                        &mut st.local_edges,
+                                        &mut st.hooks,
+                                        &mut st.peer_edges,
+                                    );
+                                    detached_hook = hook;
+                                    if entry.proxy.is_some() && entry.outbound_gen != 0 {
+                                        if let Some(pcb) = upgraded {
+                                            removed_outbound_pcb = Some((pcb, entry.outbound_gen));
+                                        }
+                                    } else {
+                                        drop_outside_lock = upgraded;
+                                    }
+                                    st.maybe_shrink_maps();
+                                } else {
+                                    drop_outside_lock = upgraded;
+                                }
+                            }
                             let exit_seq = local_header
                                 .record_queued_linked_exit(ActorAddr::new(peer_node, remote_actor));
-                            return InboundEstablishAction::DeliverPendingExit { reason, exit_seq };
+                            return InboundEstablishAction::DeliverPendingExit {
+                                reason,
+                                exit_seq,
+                                detached_hook,
+                                removed_outbound_pcb,
+                            };
                         }
                         TombCheck::StaleDrop => {
                             return InboundEstablishAction::IgnoreStalePeer;
@@ -1631,6 +1836,11 @@ impl LinkSessionTable {
                     }
                 }
                 if let Some(existing) = st.edges.get_mut(&key) {
+                    let seq_stale = seq_opt.is_some_and(|seq| {
+                        existing.inbound_wire_seq != 0
+                            && existing.inbound_wire_seq_nonce == peer_nonce
+                            && seq < existing.inbound_wire_seq
+                    });
                     if let Some(prev_gen) = existing.inbound_export_gen
                         && (export_gen.as_u32().wrapping_sub(prev_gen.as_u32()) as i32) < 0
                     {
@@ -1641,7 +1851,7 @@ impl LinkSessionTable {
                             || ingress_session_id.is_some_and(|sid| {
                                 existing.inbound_session_id.is_some_and(|es| es != sid)
                             })))
-                        || seq_opt.is_some_and(|seq| seq < existing.inbound_wire_seq)
+                        || seq_stale
                     {
                         InboundEstablishAction::IgnoreStalePeer
                     } else {
@@ -1669,7 +1879,15 @@ impl LinkSessionTable {
                             existing.inbound_session_id = ingress_session_id;
                             existing.inbound_seq = self.next_lifecycle_seq();
                             if let Some(seq) = seq_opt {
-                                existing.inbound_wire_seq = existing.inbound_wire_seq.max(seq);
+                                if existing.inbound_wire_seq_nonce == peer_nonce {
+                                    existing.inbound_wire_seq = existing.inbound_wire_seq.max(seq);
+                                } else {
+                                    existing.inbound_wire_seq = seq;
+                                    existing.inbound_wire_seq_nonce = peer_nonce;
+                                }
+                            } else if existing.inbound_wire_seq_nonce != peer_nonce {
+                                existing.inbound_wire_seq = 0;
+                                existing.inbound_wire_seq_nonce = peer_nonce;
                             }
                             InboundEstablishAction::Proceed {
                                 became_inbound: prev_gen != Some(export_gen),
@@ -1689,7 +1907,7 @@ impl LinkSessionTable {
                     } else {
                         let inbound_seq = self.next_lifecycle_seq();
                         let (ins, hook_gen) = insert_edge_locked(
-                            &mut st,
+                            st,
                             key,
                             LinkEdgeEntry {
                                 local_header: local_header.clone(),
@@ -1698,6 +1916,7 @@ impl LinkSessionTable {
                                 inbound_session_id: ingress_session_id,
                                 inbound_seq,
                                 inbound_wire_seq: seq_opt.unwrap_or(0),
+                                inbound_wire_seq_nonce: peer_nonce,
                                 proxy: None,
                                 outbound_export_gen: None,
                                 outbound_gen: 0,
@@ -1720,7 +1939,18 @@ impl LinkSessionTable {
                 became_inbound,
                 need_hook_gen,
             } => (became_inbound, need_hook_gen),
-            InboundEstablishAction::DeliverPendingExit { reason, exit_seq } => {
+            InboundEstablishAction::DeliverPendingExit {
+                reason,
+                exit_seq,
+                detached_hook,
+                removed_outbound_pcb,
+            } => {
+                if let Some((hdr, att_id)) = detached_hook {
+                    hdr.detach_on_terminate(att_id);
+                }
+                if let Some((pcb, out_gen)) = removed_outbound_pcb {
+                    pcb.remove_link_if_gen(local_header.addr(), out_gen);
+                }
                 if exit_seq.is_some() {
                     local_header.push_linked_exit_pre_recorded(
                         exit_seq,
@@ -1917,9 +2147,12 @@ impl LinkSessionTable {
                         let st = &mut *st;
                         // Check lock-free reorder window strictly INSIDE `st` so
                         // `clear_reorder_tombstones_if_idle` can never race to leave
-                        // an orphaned tombstone (`W2R9-B2`).
+                        // an orphaned tombstone (`W2R9-B2`). Always record bounded-TTL
+                        // tombstones for routed frames (`peer_nonce.is_none()`) so
+                        // upstream `A <-> R` dedup is protected (`W2R10-B3`).
                         let track_tombstones = seq_opt.is_some()
-                            && sys.remote_manager().is_link_reorder_window_active();
+                            && (peer_nonce.is_none()
+                                || sys.remote_manager().is_link_reorder_window_active());
                         let r = match st.edges.entry(key) {
                             Entry::Vacant(_) => {
                                 if track_tombstones && let Some(seq) = seq_opt {
@@ -1935,9 +2168,9 @@ impl LinkSessionTable {
                                 None
                             }
                             Entry::Occupied(mut occ) => {
-                                // `W2R3-B6`, `W2R6-P1`, `W2R9-B2`: Single lookup validates
-                                // incarnation nonce, session id, AND monotonic `link_seq`
-                                // before mutating/removing.
+                                // `W2R3-B6`, `W2R6-P1`, `W2R9-B2`, `W2R10-B4`: Single lookup
+                                // validates incarnation nonce, session id, AND nonce-scoped
+                                // monotonic `link_seq` before mutating/removing.
                                 let existing = occ.get();
                                 let mut nonce_ok = !existing
                                     .inbound_nonce
@@ -1957,23 +2190,34 @@ impl LinkSessionTable {
                                         });
                                     upgraded_pcb = Some(pcb);
                                 }
-                                if !nonce_ok
-                                    || seq_opt.is_some_and(|seq| seq < existing.inbound_wire_seq)
-                                {
+                                let seq_stale = seq_opt.is_some_and(|seq| {
+                                    existing.inbound_wire_seq != 0
+                                        && existing.inbound_wire_seq_nonce == peer_nonce
+                                        && seq < existing.inbound_wire_seq
+                                });
+                                if !nonce_ok || seq_stale {
                                     None
                                 } else if !revoke_both {
                                     if occ.get().proxy.is_some() {
                                         // A 1-direction `LinkRemove(revoke_both = false)` cancels ONLY
                                         // the peer's earlier inbound half (even if already cleared),
                                         // preserving our active outbound link (`R2-BUG-06` / `R3-BUG-05`)
-                                        // and advancing `inbound_wire_seq` (`W2R9-B2`).
+                                        // and advancing `inbound_wire_seq` (`W2R9-B2`, `W2R10-B4`).
                                         let e = occ.get_mut();
                                         e.inbound_export_gen = None;
                                         e.inbound_nonce = None;
                                         e.inbound_session_id = None;
                                         e.inbound_seq = 0;
                                         if let Some(seq) = seq_opt {
-                                            e.inbound_wire_seq = e.inbound_wire_seq.max(seq);
+                                            if e.inbound_wire_seq_nonce == peer_nonce {
+                                                e.inbound_wire_seq = e.inbound_wire_seq.max(seq);
+                                            } else {
+                                                e.inbound_wire_seq = seq;
+                                                e.inbound_wire_seq_nonce = peer_nonce;
+                                            }
+                                        } else if e.inbound_wire_seq_nonce != peer_nonce {
+                                            e.inbound_wire_seq = 0;
+                                            e.inbound_wire_seq_nonce = peer_nonce;
                                         }
                                         if track_tombstones && let Some(seq) = seq_opt {
                                             st.record_reorder_tombstone(
@@ -2176,8 +2420,9 @@ impl LinkSessionTable {
                 || {
                     let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                     let st = &mut *st;
-                    let track_tombstones =
-                        seq_opt.is_some() && sys.remote_manager().is_link_reorder_window_active();
+                    let track_tombstones = seq_opt.is_some()
+                        && (peer_nonce.is_none()
+                            || sys.remote_manager().is_link_reorder_window_active());
                     let result = match st.edges.entry(key) {
                         Entry::Vacant(_) => {
                             if track_tombstones && let Some(seq) = seq_opt {
@@ -2193,9 +2438,9 @@ impl LinkSessionTable {
                             None
                         }
                         Entry::Occupied(mut occ) => {
-                            // `W2R3-B6`, `W2R6-P1`, `W2R9-B2`: Single lookup validates
-                            // incarnation nonce, session id, AND monotonic `link_seq`
-                            // before mutating/removing.
+                            // `W2R3-B6`, `W2R6-P1`, `W2R9-B2`, `W2R10-B4`: Single lookup
+                            // validates incarnation nonce, session id, AND nonce-scoped
+                            // monotonic `link_seq` before mutating/removing.
                             let existing = occ.get();
                             let mut nonce_ok = !existing
                                 .inbound_nonce
@@ -2214,9 +2459,12 @@ impl LinkSessionTable {
                                         });
                                 upgraded_pcb = Some(pcb);
                             }
-                            if !nonce_ok
-                                || seq_opt.is_some_and(|seq| seq < existing.inbound_wire_seq)
-                            {
+                            let seq_stale = seq_opt.is_some_and(|seq| {
+                                existing.inbound_wire_seq != 0
+                                    && existing.inbound_wire_seq_nonce == peer_nonce
+                                    && seq < existing.inbound_wire_seq
+                            });
+                            if !nonce_ok || seq_stale {
                                 None
                             } else if is_unpublish {
                                 // `W2-B9` & `W2R2-B18`: Discard stale `LinkExited(ActorUnpublished)`
@@ -2365,6 +2613,7 @@ impl LinkSessionTable {
     pub(crate) fn take_routed_inbound_for_peer(&self, peer_node: NodeId) -> RemovedPeerLinks {
         let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
+        st.clear_routed_reorder_tombstones_for_peer(&self.inner.tombstone_count, peer_node);
         let mut drop_proxies = Vec::new();
         let mut detach_hooks = Vec::new();
         let mut edges = Vec::new();
@@ -2400,6 +2649,8 @@ impl LinkSessionTable {
                     e_mut.inbound_nonce = None;
                     e_mut.inbound_session_id = None;
                     e_mut.inbound_seq = 0;
+                    e_mut.inbound_wire_seq = 0;
+                    e_mut.inbound_wire_seq_nonce = None;
                     true
                 } else {
                     let entry = occ.remove();
@@ -4139,6 +4390,7 @@ mod tests {
                         inbound_session_id: None,
                         inbound_seq: 0,
                         inbound_wire_seq: 0,
+                        inbound_wire_seq_nonce: None,
                         proxy: None,
                         outbound_export_gen: None,
                         outbound_gen: 0,
@@ -5404,6 +5656,7 @@ mod tests {
                             inbound_session_id: None,
                             inbound_seq: 0,
                             inbound_wire_seq: 0,
+                            inbound_wire_seq_nonce: None,
                             proxy: None,
                             outbound_export_gen: None,
                             outbound_gen: 0,
@@ -5473,6 +5726,7 @@ mod tests {
                             inbound_session_id: None,
                             inbound_seq: 0,
                             inbound_wire_seq: 0,
+                            inbound_wire_seq_nonce: None,
                             proxy: None,
                             outbound_export_gen: None,
                             outbound_gen: 0,
@@ -5997,6 +6251,7 @@ mod tests {
                         inbound_session_id: None,
                         inbound_seq: sessions_a.next_lifecycle_seq(),
                         inbound_wire_seq: 0,
+                        inbound_wire_seq_nonce: None,
                         proxy: None,
                         outbound_export_gen: None,
                         outbound_gen: 0,
@@ -6499,10 +6754,17 @@ mod tests {
             sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap(),
             sys_b.node_id()
         );
-        let conn1_b = sys_b
-            .remote_manager()
-            .get_connection(sys_a.node_id())
-            .unwrap();
+        let dl_c1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn1_b = loop {
+            if let Some(c) = sys_b.remote_manager().get_connection(sys_a.node_id()) {
+                break c;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_c1,
+                "timed out waiting for server conn1 on B"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
         assert_eq!(
             sys_b.connect(ConnectConfig::tcp(ep_a.addr)).await.unwrap(),
             sys_a.node_id()
@@ -6567,6 +6829,7 @@ mod tests {
             b1.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(11),
+            None,
         );
         assert_eq!(
             sessions_b.len(),
@@ -6595,6 +6858,7 @@ mod tests {
             b1.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(10),
+            None,
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(b1_exits.lock().unwrap().len(), 1);
@@ -6626,6 +6890,7 @@ mod tests {
             b2.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(21),
+            None,
         );
         assert_eq!(
             sessions_b.len(),
@@ -6645,6 +6910,7 @@ mod tests {
             b2.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(23),
+            None,
         );
         assert_eq!(sessions_b.len(), 1);
         assert_eq!(sessions_b.reorder_tombstone_len(), 1);
@@ -6661,6 +6927,7 @@ mod tests {
             b3.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(33),
+            None,
         );
         assert_eq!(sessions_b.len(), 2);
         sessions_b.handle_inbound_remove_with_seq(
@@ -6712,6 +6979,7 @@ mod tests {
             b3.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(41),
+            None,
         );
         {
             let st = sessions_b.inner.state.lock().unwrap();
@@ -6760,6 +7028,7 @@ mod tests {
             b2.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(50),
+            None,
         );
         assert_eq!(sessions_b.len(), 4);
 
@@ -6799,6 +7068,7 @@ mod tests {
             b2.addr().actor_id,
             ExportGeneration::INITIAL,
             Some(61),
+            None,
         );
         assert_eq!(sessions_b.len(), 4);
         drop(hs_guard);
@@ -6811,6 +7081,443 @@ mod tests {
 
         drop(proxy_a);
         sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
+    }
+
+    /// `W2R10-B3`, `W2R10-B4b`, `W2R10-B6`, `W2R10-B7b`:
+    /// 1. `W2R10-B3`: Routed link tombstones (`peer_nonce == None`) are recorded
+    ///    and preserved across idle `clear_reorder_tombstones_if_idle` so upstream
+    ///    `A <-> R` dedup is protected even when local node `B` is idle, and are
+    ///    cleaned by `take_routed_inbound_for_peer`.
+    /// 2. `W2R10-B4b`: Upgrading a routed inbound edge (`inbound_wire_seq = 50_000`)
+    ///    onto a direct peer (`peer_nonce = Some(n), link_seq = 1`) resets
+    ///    `inbound_wire_seq` & `inbound_wire_seq_nonce` (and `take_routed_inbound_for_peer`
+    ///    resets them on surviving `Connecting` outbound edges).
+    /// 3. `W2R10-B6`: L1a `DeliverPendingExit` atomically removes a concurrently
+    ///    installed outbound edge for the same key so `Exit(reason)` fires ONCE
+    ///    with zero duplicate delivery when the proxy later closes.
+    /// 4. `W2R10-B7b`: A closed retired `ConnectionHandle` passed as `ingress_conn`
+    ///    is rejected inside `link_sessions.state` even after tombstones are cleared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn w2r10_b3_b4_b6_b7_routed_tombstones_upgrade_seq_l1a_outbound_and_closed_ingress() {
+        use super::{LinkEdgeKey, LinkSessionTable};
+        use crate::{ActorAddr, ActorId, AdvertisedEndpoint, ConnectConfig, NodeId};
+
+        let mk_cfg = |nid: u64, nonce: u64| ActorSystemConfig {
+            node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+            allow_indirect_routing: true,
+            ..Default::default()
+        };
+        let sys_a = ActorSystem::new(mk_cfg(9303, 131)).unwrap();
+        let sys_r = ActorSystem::new(mk_cfg(9302, 132)).unwrap();
+        let sys_b = ActorSystem::new(mk_cfg(9301, 133)).unwrap();
+        let ep_a = sys_a
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_r = sys_r
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_b = sys_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        let b1_exits = Arc::new(Mutex::new(Vec::new()));
+        let b1 = sys_b
+            .spawn_ready(TrappingActor {
+                exits: Arc::clone(&b1_exits),
+            })
+            .await
+            .unwrap();
+        sys_b.publish(b1.clone(), ep_b).await.unwrap();
+
+        let b2_exits = Arc::new(Mutex::new(Vec::new()));
+        let b2 = sys_b
+            .spawn_ready(TrappingActor {
+                exits: Arc::clone(&b2_exits),
+            })
+            .await
+            .unwrap();
+        sys_b.publish_named("b2", b2.clone(), ep_b).await.unwrap();
+
+        let b3_exits = Arc::new(Mutex::new(Vec::new()));
+        let b3 = sys_b
+            .spawn_ready(TrappingActor {
+                exits: Arc::clone(&b3_exits),
+            })
+            .await
+            .unwrap();
+        sys_b.publish_named("b3", b3.clone(), ep_b).await.unwrap();
+
+        let a_exits = Arc::new(Mutex::new(Vec::new()));
+        let a_exported = sys_a
+            .spawn_ready(TrappingActor {
+                exits: Arc::clone(&a_exits),
+            })
+            .await
+            .unwrap();
+        sys_a.publish(a_exported.clone(), ep_a).await.unwrap();
+
+        // Connect `A -> R` and `R -> B`, configure static route `A <-> B` via `R`.
+        assert_eq!(
+            sys_a.connect(ConnectConfig::tcp(ep_r.addr)).await.unwrap(),
+            sys_r.node_id()
+        );
+        assert_eq!(
+            sys_r.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap(),
+            sys_b.node_id()
+        );
+        let dl_rb = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn_rb = loop {
+            if let Some(c) = sys_b.remote_manager().get_connection(sys_r.node_id()) {
+                break c;
+            }
+            assert!(tokio::time::Instant::now() < dl_rb);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        sys_a.add_route(sys_b.node_id(), sys_r.node_id()).unwrap();
+        sys_b.add_route(sys_a.node_id(), sys_r.node_id()).unwrap();
+
+        let mgr_b = sys_b.remote_manager();
+        let sessions_b = mgr_b.link_sessions();
+        let peer_a = sys_a.node_id();
+        let relay_ingress = Some((sys_r.node_id(), conn_rb.peer_nonce(), conn_rb.session_id()));
+
+        // Wait until B's local reorder window is completely idle (`false`).
+        let dl_idle = tokio::time::Instant::now() + Duration::from_secs(2);
+        while mgr_b.is_link_reorder_window_active() && tokio::time::Instant::now() < dl_idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!mgr_b.is_link_reorder_window_active());
+
+        // ── 1. `W2R10-B3`: Routed link tombstones work even while local B is idle!
+        let a_routed_1 = ActorId::new(2001);
+        let crash_routed = ExitReason::Failed(ActorError::with_message(
+            ErrorCode::InvalidArgument,
+            "w2r10-b3-routed-crash",
+        ));
+        sessions_b.handle_inbound_exited_with_seq(
+            &sys_b,
+            peer_a,
+            None,
+            relay_ingress,
+            None,
+            a_routed_1,
+            b1.addr().actor_id,
+            crash_routed.clone(),
+            None,
+            Some(12),
+        );
+        assert_eq!(
+            sessions_b.reorder_tombstone_len(),
+            1,
+            "W2R10-B3: routed LinkExited must record TTL tombstone even when B is idle"
+        );
+        // Idle cleanup MUST preserve unexpired routed tombstones!
+        sessions_b.clear_reorder_tombstones_if_idle(|| true);
+        assert_eq!(sessions_b.reorder_tombstone_len(), 1);
+
+        // Delayed routed `LinkEstablish(seq=11)` delivers `crash_routed` once & zero zombie edge.
+        sessions_b.handle_inbound_establish_with_seq(
+            &sys_b,
+            peer_a,
+            None,
+            relay_ingress,
+            None,
+            a_routed_1,
+            b1.addr().actor_id,
+            ExportGeneration::INITIAL,
+            Some(11),
+            None,
+        );
+        assert_eq!(sessions_b.len(), 0);
+        let dl_ex1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while b1_exits.lock().unwrap().is_empty() && tokio::time::Instant::now() < dl_ex1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(b1_exits.lock().unwrap().len(), 1);
+        assert_eq!(b1_exits.lock().unwrap()[0].reason, crash_routed);
+
+        // Routed `LinkRemove(seq=22)` while idle also catches delayed `LinkEstablish(seq=21)`.
+        let a_routed_2 = ActorId::new(2002);
+        sessions_b.handle_inbound_remove_with_seq(
+            &sys_b,
+            peer_a,
+            None,
+            relay_ingress,
+            None,
+            a_routed_2,
+            b1.addr().actor_id,
+            false,
+            Some(22),
+        );
+        assert_eq!(sessions_b.reorder_tombstone_len(), 2);
+        sessions_b.handle_inbound_establish_with_seq(
+            &sys_b,
+            peer_a,
+            None,
+            relay_ingress,
+            None,
+            a_routed_2,
+            b1.addr().actor_id,
+            ExportGeneration::INITIAL,
+            Some(21),
+            None,
+        );
+        assert_eq!(sessions_b.len(), 0);
+
+        // ── 2. `W2R10-B4b`: Routed(50_000) -> Direct(nonce, seq=1) resets `inbound_wire_seq`
+        //    AND `take_routed_inbound_for_peer` clears routed tombstones + resets seq on
+        //    surviving `Connecting` outbound edges.
+        let a_upgrade = ActorId::new(2003);
+        sessions_b.handle_inbound_establish_with_seq(
+            &sys_b,
+            peer_a,
+            None,
+            relay_ingress,
+            None,
+            a_upgrade,
+            b2.addr().actor_id,
+            ExportGeneration::INITIAL,
+            Some(50_000),
+            None,
+        );
+        assert_eq!(sessions_b.len(), 1);
+
+        // Also test `take_routed_inbound_for_peer` on a bidirectional edge with a live
+        // `Connecting` proxy for a separate target peer `peer_c`!
+        let peer_c = NodeId::new(9399);
+        let wire_c = crate::codec::WireActorRef {
+            addr: ActorAddr::new(peer_c, ActorId::new(3001)),
+            export_gen: ExportGeneration::INITIAL,
+            protocol_id: LinkProto::PROTOCOL_ID,
+            endpoint: AdvertisedEndpoint::tcp("127.0.0.1:1".parse().unwrap()),
+            advertised_host: None,
+        };
+        let (proxy_c, is_conn_c) = mgr_b
+            .proxy_registry()
+            .get_or_create_connecting_proxy::<LinkProto>(&sys_b, wire_c, |_, _, _| {
+                Ok(crate::id::VariantId::new(1))
+            })
+            .unwrap();
+        assert!(is_conn_c);
+        let pcb_c = mgr_b
+            .proxy_registry()
+            .get_existing(proxy_c.addr())
+            .expect("connecting proxy_c");
+        sessions_b.establish_outbound(&b2.local_weak_header(), &pcb_c);
+        {
+            let mut st = sessions_b.inner.state.lock().unwrap();
+            let k_c = LinkEdgeKey {
+                peer_node: peer_c,
+                remote_actor: ActorId::new(3001),
+                local_actor: b2.addr().actor_id,
+            };
+            let e = st.edges.get_mut(&k_c).unwrap();
+            e.inbound_export_gen = Some(ExportGeneration::INITIAL);
+            e.inbound_nonce = None;
+            e.inbound_wire_seq = 77_777;
+            e.inbound_wire_seq_nonce = None;
+            st.record_reorder_tombstone(
+                &sessions_b.inner.tombstone_count,
+                LinkEdgeKey {
+                    peer_node: peer_c,
+                    remote_actor: ActorId::new(3002),
+                    local_actor: b2.addr().actor_id,
+                },
+                None,
+                None,
+                88_888,
+                None,
+            );
+        }
+        let removed_c = sessions_b.take_routed_inbound_for_peer(peer_c);
+        LinkSessionTable::dispatch_peer_disconnected(removed_c);
+        {
+            let st = sessions_b.inner.state.lock().unwrap();
+            let k_c = LinkEdgeKey {
+                peer_node: peer_c,
+                remote_actor: ActorId::new(3001),
+                local_actor: b2.addr().actor_id,
+            };
+            let e = st
+                .edges
+                .get(&k_c)
+                .expect("Connecting outbound must survive");
+            assert!(!e.is_inbound());
+            assert_eq!(
+                e.inbound_wire_seq, 0,
+                "W2R10-B4b: take_routed_inbound_for_peer must reset inbound_wire_seq"
+            );
+            assert_eq!(e.inbound_wire_seq_nonce, None);
+            assert!(
+                !st.peer_tombstones.contains_key(&peer_c),
+                "W2R10-B3: take_routed_inbound_for_peer must clear routed tombstones for peer"
+            );
+        }
+        drop(proxy_c);
+        pcb_c.terminate(ExitReason::RemoteLinkUnreachable);
+        assert_eq!(sessions_b.len(), 1); // only `a_upgrade` remains
+
+        // Now establish direct connection `B -> A` and upgrade `a_upgrade` with fresh seq=1!
+        assert_eq!(
+            sys_b.connect(ConnectConfig::tcp(ep_a.addr)).await.unwrap(),
+            sys_a.node_id()
+        );
+        let conn_ba = mgr_b.get_connection(peer_a).unwrap();
+        let nonce_a = Some(conn_ba.peer_nonce());
+        let sid_ba = conn_ba.session_id();
+
+        sessions_b.handle_inbound_establish_with_seq(
+            &sys_b,
+            peer_a,
+            nonce_a,
+            None,
+            sid_ba,
+            a_upgrade,
+            b2.addr().actor_id,
+            ExportGeneration::INITIAL,
+            Some(1),
+            Some(conn_ba.as_ref()),
+        );
+        {
+            let st = sessions_b.inner.state.lock().unwrap();
+            let e = st
+                .edges
+                .get(&LinkEdgeKey {
+                    peer_node: peer_a,
+                    remote_actor: a_upgrade,
+                    local_actor: b2.addr().actor_id,
+                })
+                .expect("upgraded edge");
+            assert_eq!(e.inbound_wire_seq, 1);
+            assert_eq!(e.inbound_wire_seq_nonce, nonce_a);
+        }
+        // Direct `LinkRemove(seq=2)` cleanly removes the upgraded edge (not blocked by old 50_000!).
+        sessions_b.handle_inbound_remove_with_seq(
+            &sys_b,
+            peer_a,
+            nonce_a,
+            None,
+            sid_ba,
+            a_upgrade,
+            b2.addr().actor_id,
+            false,
+            Some(2),
+        );
+        assert_eq!(
+            sessions_b.len(),
+            0,
+            "W2R10-B4b: direct LinkRemove(2) after Routed(50_000)->Direct(1) upgrade must remove edge"
+        );
+
+        // ── 3. `W2R10-B6`: L1a `DeliverPendingExit` removes concurrently installed outbound edge!
+        let drain_id = mgr_b
+            .try_reserve_stream_drain_for_test(peer_a)
+            .expect("reserve drain slot");
+        let crash_b6 = ExitReason::Failed(ActorError::with_message(
+            ErrorCode::InvalidArgument,
+            "w2r10-b6-l1a-outbound-race",
+        ));
+        // Step A: `LinkExited(seq=12, crash_b6)` arrives on vacant edge -> creates L1a tombstone.
+        sessions_b.handle_inbound_exited_with_seq(
+            &sys_b,
+            peer_a,
+            nonce_a,
+            None,
+            sid_ba,
+            a_exported.addr().actor_id,
+            b3.addr().actor_id,
+            crash_b6.clone(),
+            None,
+            Some(12),
+        );
+        // Step B: Local `b3` concurrently installs an outbound edge to `a_exported`!
+        let proxy_a = sys_b
+            .remote_actor::<LinkProto>(ConnectConfig::tcp(ep_a.addr))
+            .await
+            .unwrap();
+        let pcb_a = mgr_b.proxy_registry().get_existing(proxy_a.addr()).unwrap();
+        sessions_b.establish_outbound(&b3.local_weak_header(), &pcb_a);
+        assert_eq!(sessions_b.len(), 1);
+        // Step C: Delayed `LinkEstablish(seq=11)` hits L1a tombstone -> MUST deliver `crash_b6`
+        // ONCE AND atomically remove the outbound edge so closing `pcb_a` emits ZERO duplicate!
+        sessions_b.handle_inbound_establish_with_seq(
+            &sys_b,
+            peer_a,
+            nonce_a,
+            None,
+            sid_ba,
+            a_exported.addr().actor_id,
+            b3.addr().actor_id,
+            ExportGeneration::INITIAL,
+            Some(11),
+            Some(conn_ba.as_ref()),
+        );
+        assert_eq!(
+            sessions_b.len(),
+            0,
+            "W2R10-B6: DeliverPendingExit must atomically remove concurrently installed outbound edge"
+        );
+        let dl_b3 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while b3_exits.lock().unwrap().is_empty() && tokio::time::Instant::now() < dl_b3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(b3_exits.lock().unwrap().len(), 1);
+        assert_eq!(b3_exits.lock().unwrap()[0].reason, crash_b6);
+
+        // Terminate `pcb_a`: because `DeliverPendingExit` already removed the outbound edge
+        // and cleaned `pcb_a`'s link entry, `b3` MUST NOT receive a second duplicate Exit!
+        pcb_a.terminate(ExitReason::RemoteLinkUnreachable);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            b3_exits.lock().unwrap().len(),
+            1,
+            "W2R10-B6: closing proxy after DeliverPendingExit must emit ZERO duplicate Exit"
+        );
+        drop(proxy_a);
+
+        // ── 4. `W2R10-B7b`: Closed retired `ConnectionHandle` rejected even after drain idle!
+        mgr_b.finish_stream_drain_for_test(peer_a, drain_id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let (c_sock, _s_sock) =
+            tokio::join!(tokio::net::TcpStream::connect(laddr), listener.accept());
+        let closed_retired = crate::remote::connection::ConnectionHandle::spawn(
+            sys_b.clone(),
+            peer_a,
+            conn_ba.peer_nonce(),
+            999_001,
+            false,
+            crate::remote::transport::TransportStream::Plain(c_sock.unwrap()),
+            crate::remote::frame::FrameDecoder::new(sys_b.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+        closed_retired.close();
+        assert!(closed_retired.is_closed());
+        sessions_b.handle_inbound_establish_with_seq(
+            &sys_b,
+            peer_a,
+            nonce_a,
+            None,
+            sid_ba,
+            ActorId::new(2099),
+            b2.addr().actor_id,
+            ExportGeneration::INITIAL,
+            Some(1),
+            Some(closed_retired.as_ref()),
+        );
+        assert_eq!(
+            sessions_b.len(),
+            0,
+            "W2R10-B7b: closed retired ingress_conn must never install an inbound link edge"
+        );
+
+        sys_a.shutdown().await.unwrap();
+        sys_r.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
     }
 }

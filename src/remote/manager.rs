@@ -714,11 +714,17 @@ impl NodeMonitorIndex {
         }
     }
 
-    fn insert(&mut self, id: NodeMonitorId, target_node: NodeId, deliver: NodeDownDeliveryFn) {
+    fn insert(
+        &mut self,
+        id: NodeMonitorId,
+        target_node: NodeId,
+        deliver: NodeDownDeliveryFn,
+    ) -> Option<NodeDownDeliveryFn> {
+        let mut replaced = None;
         if let Some(old_peer) = self.id_to_peer.insert(id, target_node)
             && let Some((bucket, peer_peak)) = self.by_peer.get_mut(&old_peer)
         {
-            bucket.remove(&id);
+            replaced = bucket.remove(&id);
             if bucket.is_empty() {
                 self.by_peer.remove(&old_peer);
             } else if *peer_peak > SPARSE_PEER_MONITOR_BUCKET_SHRINK_CAP
@@ -730,7 +736,9 @@ impl NodeMonitorIndex {
             }
         }
         let (bucket, peer_peak) = self.by_peer.entry(target_node).or_default();
-        bucket.insert(id, deliver);
+        if let Some(prev) = bucket.insert(id, deliver) {
+            replaced = Some(prev);
+        }
         if bucket.len() > *peer_peak {
             *peer_peak = bucket.len();
         }
@@ -740,12 +748,14 @@ impl NodeMonitorIndex {
         if self.by_peer.len() > self.peak_peers {
             self.peak_peers = self.by_peer.len();
         }
+        replaced
     }
 
-    fn remove(&mut self, id: NodeMonitorId) {
+    fn remove(&mut self, id: NodeMonitorId) -> Option<NodeDownDeliveryFn> {
+        let mut removed = None;
         if let Some(peer) = self.id_to_peer.remove(&id) {
             if let Some((bucket, peer_peak)) = self.by_peer.get_mut(&peer) {
-                bucket.remove(&id);
+                removed = bucket.remove(&id);
                 if bucket.is_empty() {
                     self.by_peer.remove(&peer);
                 } else if *peer_peak > SPARSE_PEER_MONITOR_BUCKET_SHRINK_CAP
@@ -758,6 +768,7 @@ impl NodeMonitorIndex {
             }
             self.maybe_shrink();
         }
+        removed
     }
 
     fn take_for_peer(&mut self, node_id: NodeId) -> Vec<NodeDownDeliveryFn> {
@@ -1053,7 +1064,9 @@ impl RemoteManager {
 
     #[cfg(test)]
     pub(crate) fn try_reserve_stream_drain_for_test(&self, peer: NodeId) -> Option<u64> {
-        self.try_reserve_stream_drain(peer)
+        let (id, keep_alive) = self.try_reserve_stream_drain_locked(peer);
+        drop(keep_alive);
+        id
     }
 
     #[cfg(test)]
@@ -1061,34 +1074,68 @@ impl RemoteManager {
         self.finish_stream_drain(peer, id);
     }
 
-    /// Registers a retired `ConnectionHandle` under `draining_conns[peer]` if
-    /// not shut down and below [`MAX_DRAINING_PER_PEER`] (`W2-B11`, `W2R2-B10`,
-    /// `W2R4-B8`).
+    /// Retains all live draining entries in `list`, keeping every retired
+    /// `ConnectionHandle` tracked until reader drain, writer finish, AND close
+    /// have all completed (`W2R5-B1`, `W2R10-B7`), while returning all upgraded
+    /// `Arc`s so callers drop them strictly outside `draining_conns` and `peers`
+    /// (`W2R10-B1`).
+    fn retain_live_draining_entries(
+        list: &mut Vec<DrainingEntry>,
+        drop_stream_id: Option<u64>,
+    ) -> Vec<Arc<ConnectionHandle>> {
+        let mut keep_alive = Vec::new();
+        list.retain(|entry| match entry {
+            DrainingEntry::StreamTask { id, .. } => drop_stream_id != Some(*id),
+            DrainingEntry::RetiredHandle { handle: w, .. } => match w.upgrade() {
+                Some(c) => {
+                    let live = !c.is_reader_drained() || !c.is_writer_finished() || !c.is_closed();
+                    keep_alive.push(c);
+                    live
+                }
+                None => false,
+            },
+        });
+        keep_alive
+    }
+
+    #[cfg(test)]
     fn try_track_retired_drain(
         &self,
         peer: NodeId,
         handle: &Arc<ConnectionHandle>,
     ) -> TrackRetiredDrain {
+        let (res, keep_alive) = self.try_track_retired_drain_locked(peer, handle);
+        drop(keep_alive);
+        res
+    }
+
+    #[cfg(test)]
+    fn try_reserve_stream_drain(&self, peer: NodeId) -> Option<u64> {
+        let (id, keep_alive) = self.try_reserve_stream_drain_locked(peer);
+        drop(keep_alive);
+        id
+    }
+
+    /// Registers a retired `ConnectionHandle` under `draining_conns[peer]` if
+    /// not shut down and below [`MAX_DRAINING_PER_PEER`] (`W2-B11`, `W2R2-B10`,
+    /// `W2R4-B8`). Returns upgraded handles to drop strictly outside locks (`W2R10-B1`).
+    fn try_track_retired_drain_locked(
+        &self,
+        peer: NodeId,
+        handle: &Arc<ConnectionHandle>,
+    ) -> (TrackRetiredDrain, Vec<Arc<ConnectionHandle>>) {
         let mut st = self
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if st.closed {
-            return TrackRetiredDrain::Shutdown;
+            return (TrackRetiredDrain::Shutdown, Vec::new());
         }
         let list = st.by_peer.entry(peer).or_default();
-        list.retain(|entry| match entry {
-            // `W2R5-B1`: Retain retired handles until `is_reader_drained()`
-            // (not merely `is_closed()`) so an active `OrderedOffloadRouter::drain_all()`
-            // can still be cancelled on disconnect / peer restart / shutdown!
-            DrainingEntry::RetiredHandle { handle: w, .. } => {
-                w.upgrade().is_some_and(|c| !c.is_reader_drained())
-            }
-            DrainingEntry::StreamTask { .. } => true,
-        });
+        let keep_alive = Self::retain_live_draining_entries(list, None);
         if list.len() >= MAX_DRAINING_PER_PEER {
             self.sync_active_draining_total(&st);
-            return TrackRetiredDrain::Capped;
+            return (TrackRetiredDrain::Capped, keep_alive);
         }
         let id = self.allocate_attempt_id();
         list.push(DrainingEntry::RetiredHandle {
@@ -1096,7 +1143,7 @@ impl RemoteManager {
             handle: Arc::downgrade(handle),
         });
         self.sync_active_draining_total(&st);
-        TrackRetiredDrain::Tracked(id)
+        (TrackRetiredDrain::Tracked(id), keep_alive)
     }
 
     fn finish_retired_drain(&self, peer: NodeId, id: u64) {
@@ -1122,32 +1169,28 @@ impl RemoteManager {
 
     /// Reserves a `UseExisting` stream-drain slot under `draining_conns[peer]`
     /// if not shut down and below [`MAX_DRAINING_PER_PEER`] (`W2-B11`, `W2R2-B10`).
-    fn try_reserve_stream_drain(&self, peer: NodeId) -> Option<u64> {
+    /// Returns upgraded handles to drop strictly outside locks (`W2R10-B1`).
+    fn try_reserve_stream_drain_locked(
+        &self,
+        peer: NodeId,
+    ) -> (Option<u64>, Vec<Arc<ConnectionHandle>>) {
         let mut st = self
             .draining_conns
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if st.closed {
-            return None;
+            return (None, Vec::new());
         }
         let list = st.by_peer.entry(peer).or_default();
-        list.retain(|entry| match entry {
-            // `W2R5-B1`: Retain retired handles until `is_reader_drained()`
-            // (not merely `is_closed()`) so an active `OrderedOffloadRouter::drain_all()`
-            // can still be cancelled on disconnect / peer restart / shutdown!
-            DrainingEntry::RetiredHandle { handle: w, .. } => {
-                w.upgrade().is_some_and(|c| !c.is_reader_drained())
-            }
-            DrainingEntry::StreamTask { .. } => true,
-        });
+        let keep_alive = Self::retain_live_draining_entries(list, None);
         if list.len() >= MAX_DRAINING_PER_PEER {
             self.sync_active_draining_total(&st);
-            return None;
+            return (None, keep_alive);
         }
         let id = self.allocate_attempt_id();
         list.push(DrainingEntry::StreamTask { id, abort: None });
         self.sync_active_draining_total(&st);
-        Some(id)
+        (Some(id), keep_alive)
     }
 
     fn attach_stream_drain_abort(&self, peer: NodeId, id: u64, abort: AbortHandle) -> bool {
@@ -1184,24 +1227,23 @@ impl RemoteManager {
     }
 
     fn finish_stream_drain(&self, peer: NodeId, id: u64) {
-        let total = {
+        let (total, keep_alive) = {
             let mut st = self
                 .draining_conns
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(list) = st.by_peer.get_mut(&peer) {
-                list.retain(|e| match e {
-                    DrainingEntry::StreamTask { id: eid, .. } => *eid != id,
-                    DrainingEntry::RetiredHandle { handle: w, .. } => {
-                        w.upgrade().is_some_and(|c| !c.is_reader_drained())
-                    }
-                });
+            let keep_alive = if let Some(list) = st.by_peer.get_mut(&peer) {
+                let ka = Self::retain_live_draining_entries(list, Some(id));
                 if list.is_empty() {
                     st.by_peer.remove(&peer);
                 }
-            }
-            self.sync_active_draining_total(&st)
+                ka
+            } else {
+                Vec::new()
+            };
+            (self.sync_active_draining_total(&st), keep_alive)
         };
+        drop(keep_alive);
         if total == 0 {
             self.maybe_clear_link_reorder_tombstones();
         }
@@ -1246,10 +1288,11 @@ impl RemoteManager {
         self.maybe_clear_link_reorder_tombstones();
     }
 
-    /// Immediately cancels offloads and closes every retired `ConnectionHandle`
-    /// while still holding `peers.write()` (`S1-1`, `W2R6-B2`) so no retired
-    /// reader can slip frames past teardown, returning upgraded `Arc`s so they
-    /// drop strictly outside `peers.write()`.
+    /// Immediately cancels offloads and atomically seals every retired
+    /// `ConnectionHandle` closed while still holding `peers.write()` (`S1-1`,
+    /// `W2R6-B2`, `W2R10-B1`) without invoking any `Waker::wake()` under lock.
+    /// Callers MUST invoke `notify_closed_waiters()` on every returned handle
+    /// and drop them strictly outside `peers.write()`.
     fn close_draining_handles_locked(entries: &[DrainingEntry]) -> Vec<Arc<ConnectionHandle>> {
         let mut keep_alive = Vec::new();
         for entry in entries {
@@ -1257,7 +1300,7 @@ impl RemoteManager {
                 && let Some(c) = w.upgrade()
             {
                 c.cancel_offloads();
-                c.close();
+                let _ = c.seal_closed_atomic();
                 keep_alive.push(c);
             }
         }
@@ -4222,8 +4265,6 @@ impl RemoteManager {
                     routed_ingress,
                     ingress_session_id,
                     || {
-                        let record_occupied_routed_tombstone =
-                            peer_nonce.is_none() && self.is_link_reorder_window_active();
                         self.export_table.remove_proxy_watcher_with_seq(
                             target,
                             export_gen,
@@ -4232,7 +4273,6 @@ impl RemoteManager {
                             ingress_relay,
                             ingress_install_seq,
                             watch_seq,
-                            record_occupied_routed_tombstone,
                         );
                     },
                 );
@@ -4286,6 +4326,7 @@ impl RemoteManager {
                     target_exported,
                     export_gen,
                     link_seq,
+                    conn_opt.map(Arc::as_ref),
                 );
             }
             WireFrame::LinkRemove {
@@ -5370,8 +5411,24 @@ impl RemoteManager {
             peer_attempt_id
         };
 
+        struct InstalledPhase1 {
+            decision: InstallDecision,
+            replaced_old: Option<Arc<ConnectionHandle>>,
+            aborted_old: Option<Arc<ConnectionHandle>>,
+            draining_keep_alive: Vec<Arc<ConnectionHandle>>,
+            pre_tracked_drain_id: Option<u64>,
+            routed_targets_to_promote: Vec<NodeId>,
+        }
+
         let mut pending_stream = Some((stream, decoder));
-        let (decision, mut replaced_old, pre_tracked_drain_id, routed_targets_to_promote) = loop {
+        let InstalledPhase1 {
+            decision,
+            mut replaced_old,
+            aborted_old,
+            draining_keep_alive,
+            pre_tracked_drain_id,
+            routed_targets_to_promote,
+        } = loop {
             // `R3-BUG-01`: Serialize concurrent reconnects while a prior task is
             // still running Phase-2 reader draining & `NodeDown` dispatch for `peer_node_id`!
             let active_reap = self
@@ -5407,7 +5464,7 @@ impl RemoteManager {
                 old_nonce: InstanceNonce,
                 old_active: Arc<ConnectionHandle>,
                 draining_entries: Vec<DrainingEntry>,
-                _closed_draining_handles: Vec<Arc<ConnectionHandle>>,
+                closed_draining_handles: Vec<Arc<ConnectionHandle>>,
                 teardown: Option<RoutedTargetTeardown>,
                 routed_teardowns: Vec<(NodeId, RoutedTargetTeardown)>,
                 // Declared LAST so `Phase1OldReap::drop` dispatches teardown
@@ -5415,7 +5472,18 @@ impl RemoteManager {
                 _guard: PeerReapGuard<'a>,
             }
             impl Phase1OldReap<'_> {
+                fn notify_sealed_handles(&mut self) {
+                    self.old_active.notify_closed_waiters();
+                    for c in std::mem::take(&mut self.closed_draining_handles) {
+                        c.notify_closed_waiters();
+                    }
+                }
+
                 fn dispatch_teardown(&mut self) {
+                    // `W2R10-B1`: Always wake closed waiters strictly outside
+                    // `peers.write()` even if the future was cancelled before
+                    // reaching `Phase1Action::ReapOld`.
+                    self.notify_sealed_handles();
                     let Some(td) = self.teardown.take() else {
                         return;
                     };
@@ -5469,14 +5537,7 @@ impl RemoteManager {
                 }
             }
             enum Phase1Action<'a> {
-                Installed(
-                    (
-                        InstallDecision,
-                        Option<Arc<ConnectionHandle>>,
-                        Option<u64>,
-                        Vec<NodeId>,
-                    ),
-                ),
+                Installed(InstalledPhase1),
                 WaitReap(Arc<tokio::sync::Notify>),
                 ReapOld(Box<Phase1OldReap<'a>>),
             }
@@ -5525,10 +5586,12 @@ impl RemoteManager {
 
                         let old_rec = peers.remove(&peer_node_id).unwrap();
                         let old_nonce = old_rec.peer_nonce;
-                        // `W2R6-B2` & `S1-1`: Close `old_rec.active` and all
-                        // retired draining handles BEFORE `take_for_peer_and_seal`
-                        // while still holding `peers.write()`!
-                        old_rec.active.close();
+                        // `W2R6-B2`, `S1-1`, `W2R10-B1`: Atomically seal
+                        // `old_rec.active` and all retired draining handles
+                        // closed BEFORE `take_for_peer_and_seal` while still
+                        // holding `peers.write()` (deferring waker notifications
+                        // until strictly outside `peers.write()`).
+                        let _ = old_rec.active.seal_closed_atomic();
                         let draining_entries = self.take_draining_for_peer(peer_node_id);
                         let closed_draining_handles =
                             Self::close_draining_handles_locked(&draining_entries);
@@ -5585,7 +5648,7 @@ impl RemoteManager {
                             old_nonce,
                             old_active: old_rec.active,
                             draining_entries,
-                            _closed_draining_handles: closed_draining_handles,
+                            closed_draining_handles,
                             teardown: Some(RoutedTargetTeardown {
                                 link_edges,
                                 proxies,
@@ -5610,7 +5673,10 @@ impl RemoteManager {
                     let (stream, decoder) = pending_stream
                         .take()
                         .expect("pending_stream consumed at most once");
-                    let (decision_in_lock, mut replaced_old_in_lock) = if let Some(existing) =
+                    let mut drain_id: Option<u64> = None;
+                    let mut aborted_old_in_lock: Option<Arc<ConnectionHandle>> = None;
+                    let mut draining_keep_alive: Vec<Arc<ConnectionHandle>> = Vec::new();
+                    let (decision_in_lock, replaced_old_in_lock) = if let Some(existing) =
                         peers.get(&peer_node_id)
                     {
                         // `W2R6-B1` guarantees `existing` here has the same `peer_nonce`
@@ -5657,6 +5723,10 @@ impl RemoteManager {
                             // delivers any frames already pipelined by the peer instead of
                             // sending TCP RST. Inherit `existing.session_id` (`W2R5-B8`).
                             let existing_session_id = existing.session_id;
+                            let (id, keep_alive) =
+                                self.try_reserve_stream_drain_locked(peer_node_id);
+                            drain_id = id;
+                            draining_keep_alive = keep_alive;
                             let deferred_stream = Some((stream, decoder));
                             (
                                 InstallDecision::UseExisting(
@@ -5667,6 +5737,37 @@ impl RemoteManager {
                                 None,
                             )
                         } else {
+                            // `W2R3-B12`, `W2R4-B8`, `W2R10-B1`, `W2R10-B2`: Register
+                            // `existing.active` under `draining_conns` and atomically
+                            // seal it retired (or closed on `Capped`/`Shutdown`)
+                            // STRICTLY BEFORE `spawn_connection_handle` starts `C_new`'s
+                            // reader loop so an early `Ping(0)->Pong(0)->peer FIN` on
+                            // `old_handle` can NEVER observe `!is_writes_retired()`!
+                            // Because `peers.write()` stays held across both the seal
+                            // and `peers.insert(C_new)`, any concurrent sender observing
+                            // `WRITES_RETIRED` blocks on `peers.read()` until `C_new` is
+                            // visible!
+                            let (track_res, keep_alive) =
+                                self.try_track_retired_drain_locked(peer_node_id, &existing.active);
+                            draining_keep_alive = keep_alive;
+                            let old_aborted = match track_res {
+                                TrackRetiredDrain::Tracked(id) => {
+                                    let _ = existing.active.seal_retired_deferred_fin_atomic();
+                                    drain_id = Some(id);
+                                    false
+                                }
+                                TrackRetiredDrain::Capped => {
+                                    let _ = existing.active.seal_retired_deferred_fin_atomic();
+                                    existing.active.cancel_offloads();
+                                    let _ = existing.active.seal_closed_atomic();
+                                    true
+                                }
+                                TrackRetiredDrain::Shutdown => {
+                                    existing.active.cancel_offloads();
+                                    let _ = existing.active.seal_closed_atomic();
+                                    true
+                                }
+                            };
                             // New connection wins -> allocate monotonic `install_seq`
                             // strictly BEFORE spawning `run_reader_loop` (`W2R9-B1`) while
                             // preserving `session_id` across same-nonce dedup (`W2R5-B8`)!
@@ -5756,7 +5857,12 @@ impl RemoteManager {
                                     registered_hosts: Mutex::new(prev_hosts),
                                 },
                             );
-                            (InstallDecision::Accepted(handle), old_active)
+                            if old_aborted {
+                                aborted_old_in_lock = old_active;
+                                (InstallDecision::Accepted(handle), None)
+                            } else {
+                                (InstallDecision::Accepted(handle), old_active)
+                            }
                         }
                     } else {
                         let fresh_session_id = self.allocate_attempt_id();
@@ -5820,42 +5926,6 @@ impl RemoteManager {
                         }
                     }
 
-                    // `W2R3-B12` & `W2R4-B8`: Register retired-handle / `UseExisting`
-                    // stream drains ATOMICALLY inside `peers.write()` (leaf lock
-                    // `draining_conns`) so a subsequent `on_connection_closed`
-                    // + same-`InstanceNonce` reconnect can NEVER miss them. If
-                    // capped or already shut down, retire/cancel/close `old_handle`
-                    // immediately inside `peers.write()` so it is never left
-                    // untracked across the lock release!
-                    let drain_id = match (&decision_in_lock, &replaced_old_in_lock) {
-                        (InstallDecision::Accepted(_), Some(old_handle)) => {
-                            match self.try_track_retired_drain(peer_node_id, old_handle) {
-                                TrackRetiredDrain::Tracked(id) => Some(id),
-                                TrackRetiredDrain::Capped => {
-                                    // Same incarnation `h` is already installed in `peers`;
-                                    // mark writes retired before closing so concurrent
-                                    // senders reroute cleanly onto `h`, and cancel offloads
-                                    // so aborted drain cannot stall or leak late frames.
-                                    old_handle.retire_writes();
-                                    old_handle.cancel_offloads();
-                                    old_handle.close();
-                                    replaced_old_in_lock = None;
-                                    None
-                                }
-                                TrackRetiredDrain::Shutdown => {
-                                    old_handle.cancel_offloads();
-                                    old_handle.close();
-                                    replaced_old_in_lock = None;
-                                    None
-                                }
-                            }
-                        }
-                        (InstallDecision::UseExisting(_, Some(_), _), _) => {
-                            self.try_reserve_stream_drain(peer_node_id)
-                        }
-                        _ => None,
-                    };
-
                     // `W2R4-B5` & `W2R3-B14`: Whenever a direct connection installs
                     // for `peer_node_id`, clear ANY pending direct lazy-dial slot
                     // for `peer_node_id` itself under canonical lock order
@@ -5887,12 +5957,14 @@ impl RemoteManager {
                         }
                     }
 
-                    Phase1Action::Installed((
-                        decision_in_lock,
-                        replaced_old_in_lock,
-                        drain_id,
-                        routed_targets,
-                    ))
+                    Phase1Action::Installed(InstalledPhase1 {
+                        decision: decision_in_lock,
+                        replaced_old: replaced_old_in_lock,
+                        aborted_old: aborted_old_in_lock,
+                        draining_keep_alive,
+                        pre_tracked_drain_id: drain_id,
+                        routed_targets_to_promote: routed_targets,
+                    })
                 }
             };
 
@@ -5913,12 +5985,14 @@ impl RemoteManager {
                     }
                 }
                 Phase1Action::ReapOld(mut reap_box) => {
-                    // Phase 2 (`R2-BUG-02` + `R3-BUG-01`): stop & drain the old
-                    // incarnation's reader and dispatch all old-incarnation failure
-                    // notifications strictly outside `self.peers`. If cancelled
-                    // during `wait_reader_drained.await`, `Phase1OldReap::drop`
-                    // guarantees teardown still dispatches before `_guard` drops!
-                    reap_box.old_active.close();
+                    // Phase 2 (`R2-BUG-02` + `R3-BUG-01` + `W2R10-B1`): wake
+                    // writers & parked wakers strictly outside `self.peers`,
+                    // wait for the old incarnation's reader to drain, and
+                    // dispatch all old-incarnation failure notifications. If
+                    // cancelled during `wait_reader_drained.await`,
+                    // `Phase1OldReap::drop` guarantees wakeup + teardown still
+                    // dispatch before `_guard` drops!
+                    reap_box.notify_sealed_handles();
                     reap_box
                         .old_active
                         .wait_reader_drained(Duration::from_millis(500))
@@ -5927,6 +6001,12 @@ impl RemoteManager {
                 }
             }
         };
+
+        drop(draining_keep_alive);
+        if let Some(aborted) = aborted_old {
+            aborted.notify_closed_waiters();
+            drop(aborted);
+        }
 
         match decision {
             InstallDecision::Accepted(h) => {
@@ -5966,6 +6046,14 @@ impl RemoteManager {
                         finished: false,
                     })
                 });
+                if let Some(ref dg) = drain_guard {
+                    // `W2R10-B1` & `W2R10-B2`: `WRITES_RETIRED` was atomically
+                    // sealed inside `peers.write()`; wake writer + parked
+                    // senders strictly outside locks BEFORE proxy promotion so
+                    // queued frames start flushing immediately and an early
+                    // peer FIN never aborts `old_handle`!
+                    dg.handle.notify_retired_waiters();
+                }
 
                 // Promote existing Ready / Connecting / Routed proxies onto `h` BEFORE
                 // retiring `old_handle` so concurrent senders never hit a gap!
@@ -6007,12 +6095,10 @@ impl RemoteManager {
                         drain_guard.mark_finished();
                         drop(drain_guard);
                     } else {
-                        // `W2R7-B1`: Stop new writes and flush queued frames immediately,
-                        // but defer TCP FIN / TLS `close_notify` on `old_handle` until
-                        // `h` confirms the peer has installed `h` (or `old_handle` sees
-                        // peer EOF / bounded grace), preventing asymmetric `ReapOld`
-                        // teardown during normal dedup / TLS upgrade!
-                        drain_guard.handle.retire_writes_deferred_fin();
+                        // `W2R7-B1` & `W2R10-B2`: `old_handle` was already
+                        // sealed retired (deferred FIN) inside `peers.write()`
+                        // and its writer/waiters notified immediately outside
+                        // locks; spawn the background deferred-FIN drain task.
                         let winner_h = Arc::clone(&h);
                         let grace = Duration::from_secs(2).min(sys.config().raf_handshake_timeout);
                         sys.handle().spawn(async move {
@@ -6338,6 +6424,7 @@ impl RemoteManager {
 
                 Some((
                     reap_guard,
+                    removed_rec.active,
                     closed_nonce,
                     draining_entries,
                     closed_draining_handles,
@@ -6356,6 +6443,7 @@ impl RemoteManager {
 
         if let Some((
             _reap_guard,
+            removed_active,
             closed_nonce,
             draining_entries,
             closed_draining_handles,
@@ -6367,7 +6455,12 @@ impl RemoteManager {
             routed_teardowns,
         )) = snapshot
         {
-            drop(closed_draining_handles);
+            // `W2R10-B1`: Drop `removed_active` and wake all atomically-sealed
+            // retired draining handles strictly outside `peers.write()`!
+            drop(removed_active);
+            for c in closed_draining_handles {
+                c.notify_closed_waiters();
+            }
             // `W2-B11` & `W2R3-B12`: Abort all draining handles/tasks atomically
             // snapshotted under `peers.write()` strictly outside locks.
             if !draining_entries.is_empty() {
@@ -6448,7 +6541,7 @@ impl RemoteManager {
             return;
         }
 
-        let is_live_or_connecting = {
+        let outcome = {
             let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
             let connecting = self
                 .connecting_nodes
@@ -6465,24 +6558,28 @@ impl RemoteManager {
                 || routed_live;
             if live {
                 let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-                mons.insert(id, target_node, deliver);
-                return;
+                Ok(mons.insert(id, target_node, deliver))
+            } else {
+                Err(deliver)
             }
-            false
         };
 
-        if !is_live_or_connecting {
-            deliver(NodeDown {
+        match outcome {
+            Ok(replaced) => drop(replaced),
+            Err(deliver) => deliver(NodeDown {
                 node_id: target_node,
                 error: ActorError::new(ErrorCode::NoRouteToReceivingNode),
-            });
+            }),
         }
     }
 
     /// Cancels a previously registered node monitor.
     pub(crate) fn demonitor_node(&self, id: NodeMonitorId) {
-        let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-        mons.remove(id);
+        let removed = {
+            let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
+            mons.remove(id)
+        };
+        drop(removed);
     }
 
     fn take_node_monitors_for_peer(&self, node_id: NodeId) -> Vec<NodeDownDeliveryFn> {
@@ -11317,10 +11414,19 @@ mod tests {
                 sys_b.connect(ConnectConfig::tcp(ep_a.addr)).await.unwrap(),
                 sys_a.node_id()
             );
-            let conn_ab_new = sys_a
-                .remote_manager()
-                .get_connection(sys_b.node_id())
-                .unwrap();
+            let dl_ab = tokio::time::Instant::now() + Duration::from_secs(2);
+            let conn_ab_new = loop {
+                if let Some(c) = sys_a.remote_manager().get_connection(sys_b.node_id())
+                    && c.attempt_id() != conn_ab_old.attempt_id()
+                {
+                    break c;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl_ab,
+                    "timed out waiting for promoted conn_ab_new on A"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
             let conn_ba_new = sys_b
                 .remote_manager()
                 .get_connection(sys_a.node_id())
@@ -11658,10 +11764,17 @@ mod tests {
         let b_id = b_actor.addr().actor_id;
 
         let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
-        let conn1_b = sys_b
-            .remote_manager()
-            .get_connection(sys_a.node_id())
-            .expect("initial conn1 on B");
+        let dl_c1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn1_b = loop {
+            if let Some(c) = sys_b.remote_manager().get_connection(sys_a.node_id()) {
+                break c;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_c1,
+                "timed out waiting for initial conn1 on B"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
         let seq1 = conn1_b.install_seq();
         let sid_b = conn1_b.session_id();
         let peer_nonce_a = conn1_b.peer_nonce();
@@ -11918,10 +12031,17 @@ mod tests {
             .remote_manager()
             .get_connection(sys_b.node_id())
             .expect("conn1 on A");
-        let conn1_b = sys_b
-            .remote_manager()
-            .get_connection(sys_a.node_id())
-            .expect("conn1 on B");
+        let dl_c1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn1_b = loop {
+            if let Some(c) = sys_b.remote_manager().get_connection(sys_a.node_id()) {
+                break c;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_c1,
+                "timed out waiting for conn1 on B"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
         assert!(conn1_a.install_seq() >= 1);
         assert!(conn1_b.install_seq() >= 1);
 
@@ -12075,10 +12195,17 @@ mod tests {
             sys_r.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap(),
             sys_b.node_id()
         );
-        let conn_rb_1 = sys_b
-            .remote_manager()
-            .get_connection(sys_r.node_id())
-            .unwrap();
+        let dl_rb = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn_rb_1 = loop {
+            if let Some(c) = sys_b.remote_manager().get_connection(sys_r.node_id()) {
+                break c;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl_rb,
+                "timed out waiting for conn_rb_1 on B"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
         assert_eq!(
             sys_b.connect(ConnectConfig::tcp(ep_r.addr)).await.unwrap(),
             sys_r.node_id()
@@ -12344,5 +12471,291 @@ mod tests {
         sys_a.shutdown().await.unwrap();
         sys_r.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
+    }
+
+    /// `W2R10-B1`, `W2R10-B2`, `W2R10-B7a`:
+    /// 1. `W2R10-B1`: Re-entrant custom `Waker::wake()` acquiring `peers.read()`
+    ///    and `node_monitors.lock()` MUST NOT deadlock during `on_connection_closed`
+    ///    or `Phase1OldReap`, and `demonitor_node()` dropping a `NodeDownDeliveryFn`
+    ///    that re-entrantly calls `demonitor_node()` MUST NOT deadlock.
+    /// 2. `W2R10-B2`: `PromoteNew` atomically seals `old_handle` retired inside
+    ///    `peers.write()` so an early peer FIN never triggers `close()` or aborts
+    ///    flushing writes.
+    /// 3. `W2R10-B7a`: `draining_conns` retains a retired `ConnectionHandle` after
+    ///    peer EOF (`is_reader_drained() == true`) while its writer is still
+    ///    flushing (`!is_writer_finished() && !is_closed()`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn w2r10_b1_b2_b7_lock_safe_waker_early_fin_and_draining_retention() {
+        use crate::actor::lifecycle::allocate_node_monitor_id;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::io::AsyncWriteExt as _;
+
+        struct ReentrantWaker {
+            mgr: Arc<super::RemoteManager>,
+            peer: NodeId,
+            other_mon: crate::id::NodeMonitorId,
+            wakes: AtomicUsize,
+        }
+        impl std::task::Wake for ReentrantWaker {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let _ = self.mgr.get_connection(self.peer);
+                self.mgr.demonitor_node(self.other_mon);
+                self.wakes.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let mk_cfg = |nid: u64, nonce: u64| ActorSystemConfig {
+            node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+            ..Default::default()
+        };
+        let sys_a = ActorSystem::new(mk_cfg(9402, 141)).unwrap();
+        let sys_b1 = ActorSystem::new(mk_cfg(9401, 142)).unwrap();
+        let ep_a = sys_a
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_b1 = sys_b1
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sys_a.connect(ConnectConfig::tcp(ep_b1.addr)).await.unwrap(),
+            sys_b1.node_id()
+        );
+        let conn_ab_1 = sys_a
+            .remote_manager()
+            .get_connection(sys_b1.node_id())
+            .expect("conn_ab_1");
+
+        // ── 1a. `W2R10-B1`: `demonitor_node` drops `NodeDownDeliveryFn` outside `node_monitors.lock()`.
+        struct DropDemonitor {
+            mgr: Arc<super::RemoteManager>,
+            other_mon: crate::id::NodeMonitorId,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropDemonitor {
+            fn drop(&mut self) {
+                self.mgr.demonitor_node(self.other_mon);
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        let mon_1 = allocate_node_monitor_id();
+        let mon_2 = allocate_node_monitor_id();
+        let mon_dropped = Arc::new(AtomicBool::new(false));
+        let drop_guard = DropDemonitor {
+            mgr: Arc::clone(sys_a.remote_manager()),
+            other_mon: mon_2,
+            dropped: Arc::clone(&mon_dropped),
+        };
+        sys_a.register_node_monitor(
+            mon_1,
+            sys_b1.node_id(),
+            Box::new(move |_| {
+                let _keep = &drop_guard;
+            }),
+        );
+        sys_a.remote_manager().demonitor_node(mon_1);
+        assert!(
+            mon_dropped.load(Ordering::Acquire),
+            "W2R10-B1: demonitor_node must drop delivery callback strictly outside node_monitors lock"
+        );
+
+        // ── 1b. `W2R10-B1`: `on_connection_closed` wakes retired draining handle outside `peers.write()`.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let laddr1 = listener1.local_addr().unwrap();
+        let (c1, _s1) = tokio::join!(tokio::net::TcpStream::connect(laddr1), listener1.accept());
+        let h_retired = crate::remote::connection::ConnectionHandle::spawn(
+            sys_a.clone(),
+            sys_b1.node_id(),
+            conn_ab_1.peer_nonce(),
+            777_001,
+            true,
+            crate::remote::transport::TransportStream::Plain(c1.unwrap()),
+            FrameDecoder::new(sys_a.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+        assert!(matches!(
+            sys_a
+                .remote_manager()
+                .try_track_retired_drain(sys_b1.node_id(), &h_retired),
+            super::TrackRetiredDrain::Tracked(_)
+        ));
+        let rw1 = Arc::new(ReentrantWaker {
+            mgr: Arc::clone(sys_a.remote_manager()),
+            peer: sys_b1.node_id(),
+            other_mon: allocate_node_monitor_id(),
+            wakes: AtomicUsize::new(0),
+        });
+        {
+            let guard = h_retired.write_space_slot().enter_async();
+            let mut wait_fut = Box::pin(guard.notified());
+            let waker = std::task::Waker::from(Arc::clone(&rw1));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(matches!(
+                std::future::Future::poll(wait_fut.as_mut(), &mut cx),
+                std::task::Poll::Pending
+            ));
+            sys_a.remote_manager().on_connection_closed_for_test(
+                &sys_a,
+                sys_b1.node_id(),
+                conn_ab_1.attempt_id(),
+                ActorError::new(ErrorCode::RemoteLinkUnreachable),
+            );
+        }
+        assert!(
+            rw1.wakes.load(Ordering::Acquire) >= 1 && h_retired.is_closed(),
+            "W2R10-B1: on_connection_closed must wake retired draining waiters strictly outside peers.write()"
+        );
+
+        // ── 1c. `W2R10-B1`: `Phase1OldReap` wakes `old_active` waiters strictly outside `peers.write()`.
+        assert_eq!(
+            sys_a.connect(ConnectConfig::tcp(ep_b1.addr)).await.unwrap(),
+            sys_b1.node_id()
+        );
+        let conn_reap_old = sys_a
+            .remote_manager()
+            .get_connection(sys_b1.node_id())
+            .expect("conn_reap_old");
+        // Retire `conn_reap_old` so reconnecting to restarted `sys_b2` (same NodeId,
+        // new InstanceNonce) triggers `Phase1Action::ReapOld` while `rw2` is parked!
+        conn_reap_old.retire_writes_deferred_fin();
+
+        let sys_b2 = ActorSystem::new(mk_cfg(9401, 242)).unwrap();
+        let ep_b2 = sys_b2
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let rw2 = Arc::new(ReentrantWaker {
+            mgr: Arc::clone(sys_a.remote_manager()),
+            peer: sys_b1.node_id(),
+            other_mon: allocate_node_monitor_id(),
+            wakes: AtomicUsize::new(0),
+        });
+        {
+            let guard = conn_reap_old.write_space_slot().enter_async();
+            let mut wait_fut = Box::pin(guard.notified());
+            let waker = std::task::Waker::from(Arc::clone(&rw2));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(matches!(
+                std::future::Future::poll(wait_fut.as_mut(), &mut cx),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(
+                sys_a.connect(ConnectConfig::tcp(ep_b2.addr)).await.unwrap(),
+                sys_b2.node_id()
+            );
+        }
+        assert!(
+            rw2.wakes.load(Ordering::Acquire) >= 1 && conn_reap_old.is_closed(),
+            "W2R10-B1: Phase1OldReap must wake old_active waiters strictly outside peers.write()"
+        );
+
+        // ── 2. `W2R10-B2`: `PromoteNew` seals `old_handle` retired atomically inside `peers.write()`.
+        let conn_before_promote_a = sys_a
+            .remote_manager()
+            .get_connection(sys_b2.node_id())
+            .expect("conn before PromoteNew on A");
+        let dl_b2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let conn_before_promote_b = loop {
+            if let Some(c) = sys_b2.remote_manager().get_connection(sys_a.node_id()) {
+                break c;
+            }
+            assert!(tokio::time::Instant::now() < dl_b2);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(!conn_before_promote_a.is_writes_retired());
+        assert!(!conn_before_promote_b.is_writes_retired());
+        assert_eq!(
+            sys_b2.connect(ConnectConfig::tcp(ep_a.addr)).await.unwrap(),
+            sys_a.node_id()
+        );
+        let dl_prom = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < dl_prom {
+            if let Some(cur) = sys_a.remote_manager().get_connection(sys_b2.node_id())
+                && cur.attempt_id() != conn_before_promote_a.attempt_id()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            conn_before_promote_a.is_writes_retired(),
+            "W2R10-B2: PromoteNew must seal old_handle writes retired atomically inside peers.write()"
+        );
+        assert!(conn_before_promote_b.is_writes_retired());
+
+        // ── 3. `W2R10-B7a`: `draining_conns` retains retired handle when `is_reader_drained()`
+        //    is true (peer EOF arrived first) while writer is still flushing (`!is_writer_finished()`).
+        let peer_b7 = NodeId::new(9499);
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let laddr2 = listener2.local_addr().unwrap();
+        let (c2_res, s2_res) =
+            tokio::join!(tokio::net::TcpStream::connect(laddr2), listener2.accept());
+        let c2 = c2_res.unwrap();
+        let (s2, _) = s2_res.unwrap();
+        let (_s2_read, mut s2_write) = s2.into_split();
+        let h_b7 = crate::remote::connection::ConnectionHandle::spawn(
+            sys_a.clone(),
+            peer_b7,
+            InstanceNonce::new(777),
+            777_002,
+            true,
+            crate::remote::transport::TransportStream::Plain(c2),
+            FrameDecoder::new(sys_a.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+        // Seal retired (deferred FIN) BEFORE peer sends FIN, so `ReaderExitGuard`
+        // skips `close()` while writer waits on deferred FIN release!
+        assert!(h_b7.seal_retired_deferred_fin_atomic());
+        h_b7.notify_retired_waiters();
+        s2_write.shutdown().await.unwrap();
+        let dl_eof = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !h_b7.is_reader_drained() && tokio::time::Instant::now() < dl_eof {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(h_b7.is_reader_drained());
+        assert!(!h_b7.is_writer_finished());
+        assert!(!h_b7.is_closed());
+
+        assert!(matches!(
+            sys_a
+                .remote_manager()
+                .try_track_retired_drain(peer_b7, &h_b7),
+            super::TrackRetiredDrain::Tracked(_)
+        ));
+        // Wait for any earlier PromoteNew drain to finish so ONLY `peer_b7` is tracked.
+        let dl_other = tokio::time::Instant::now() + Duration::from_secs(3);
+        while sys_a
+            .remote_manager()
+            .active_draining_total
+            .load(Ordering::SeqCst)
+            > 1
+            && tokio::time::Instant::now() < dl_other
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Trigger `retain_live_draining_entries` via `try_reserve_stream_drain` + `finish_stream_drain`.
+        let sid_b7 = sys_a
+            .remote_manager()
+            .try_reserve_stream_drain(peer_b7)
+            .expect("reserve stream drain");
+        sys_a.remote_manager().finish_stream_drain(peer_b7, sid_b7);
+        assert!(
+            sys_a.remote_manager().is_link_reorder_window_active(),
+            "W2R10-B7a: draining_conns must retain retired handle after reader EOF while writer is unfinished"
+        );
+        sys_a.remote_manager().abort_draining_for_peer(peer_b7);
+        assert!(h_b7.is_closed());
+        assert!(!sys_a.remote_manager().is_link_reorder_window_active());
+
+        sys_a.shutdown().await.unwrap();
+        sys_b1.shutdown().await.unwrap();
+        sys_b2.shutdown().await.unwrap();
     }
 }

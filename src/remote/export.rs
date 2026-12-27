@@ -327,32 +327,110 @@ type HotExportShard = CachePadded<RwLock<HashMap<ActorId, HotExportEntry>>>;
 /// Dedicated leaf-lock watcher index separating `ProxyWatch`/`ProxyUnwatch`
 /// and peer-disconnect cleanup (`O(K_peer)`) from `ExportTable::state` and hot
 /// inbound dispatch (`P2`), tracking per-watcher `Option<InstanceNonce>` so
-type PeerWatcherMap = HashMap<NodeId, (Option<crate::id::InstanceNonce>, u64)>;
+/// Maximum transient routed `ProxyUnwatch` watermarks kept to reject delayed
+/// lower-`watch_seq` `ProxyWatch` frames across relay dedup/TLS upgrade (`W2R9-B4`).
+const MAX_ROUTED_UNWATCH_WATERMARKS: usize = 4096;
+/// TTL for transient routed `ProxyUnwatch` watermarks (strictly exceeding the
+/// 2s connection drain grace while bounding retention across routed peer restarts).
+const ROUTED_UNWATCH_WATERMARK_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct WatcherEntry {
+    peer_nonce: Option<crate::id::InstanceNonce>,
+    /// Immediate relay hop that delivered a routed watcher (`None` for direct peers).
+    ingress_relay: Option<NodeId>,
+    install_seq: u64,
+    /// Highest client-assigned `watch_seq` (`W2R9-B4`, `0` when unset/legacy).
+    watch_seq: u64,
+}
+
+type PeerWatcherMap = HashMap<NodeId, WatcherEntry>;
 
 /// Tracks remote peers watching exported actors (`ProxyWatch`/`ProxyUnwatch`),
-/// pinning each watcher entry to `(Option<InstanceNonce>, u64 /* install_seq */)`
+/// pinning each watcher entry to `(peer_nonce, ingress_relay, install_seq, watch_seq)`
 /// so post-insert disconnect rollbacks, stale incarnation `ProxyUnwatch` frames,
-/// and cross-socket same-session dedup/TLS-upgrade reordering never disturb a
-/// newer live peer watcher (`W2R2-B15`, `W2R8-B1`).
+/// and cross-socket same-session dedup/TLS-upgrade reordering (both direct AND
+/// routed!) never disturb a newer live peer watcher or leak zombie watchers
+/// (`W2R2-B15`, `W2R8-B1`, `W2R9-B4`).
 #[derive(Default)]
 struct WatcherIndex {
     by_actor: HashMap<ActorId, (ExportGeneration, PeerWatcherMap)>,
     by_peer: HashMap<NodeId, HashSet<ActorId>>,
+    /// Transient watermarks recorded on routed `ProxyUnwatch` (`Vacant` or during
+    /// an active drain/handshake window) to drop delayed lower-`watch_seq` routed
+    /// `ProxyWatch` frames across `R <-> B` or `A <-> R` dedup/TLS upgrades (`W2R9-B4`).
+    routed_unwatch_watermarks:
+        HashMap<(NodeId, ActorId, ExportGeneration), (u64, std::time::Instant)>,
 }
 
 impl WatcherIndex {
+    fn record_routed_unwatch_watermark(
+        &mut self,
+        peer: NodeId,
+        actor_id: ActorId,
+        export_gen: ExportGeneration,
+        watch_seq: u64,
+    ) {
+        if watch_seq == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let expires_at = now + ROUTED_UNWATCH_WATERMARK_TTL;
+        let key = (peer, actor_id, export_gen);
+        if let Some((cur_seq, cur_exp)) = self.routed_unwatch_watermarks.get_mut(&key) {
+            if now >= *cur_exp || watch_seq >= *cur_seq {
+                *cur_seq = watch_seq;
+                *cur_exp = expires_at;
+            }
+            return;
+        }
+        if self.routed_unwatch_watermarks.len() >= MAX_ROUTED_UNWATCH_WATERMARKS {
+            self.routed_unwatch_watermarks
+                .retain(|_, (_, exp)| now < *exp);
+            if self.routed_unwatch_watermarks.len() >= MAX_ROUTED_UNWATCH_WATERMARKS {
+                return;
+            }
+        }
+        self.routed_unwatch_watermarks
+            .insert(key, (watch_seq, expires_at));
+    }
+
     /// Returns `true` if the watcher entry was inserted/updated, or `false` if
-    /// an active watcher for `peer` already exists with a different concrete
-    /// `InstanceNonce` or a strictly newer same-incarnation `install_seq`
-    /// (`W2R2-B15`, `W2R8-B1`).
+    /// rejected as a stale incarnation, stale `install_seq`, or stale `watch_seq`
+    /// (`W2R2-B15`, `W2R8-B1`, `W2R9-B4`).
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         actor_id: ActorId,
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        ingress_relay: Option<NodeId>,
         install_seq: u64,
+        watch_seq: Option<u64>,
     ) -> bool {
+        let ws_opt = watch_seq.filter(|&s| s != 0);
+        // `W2R9-B4`: Reject delayed routed `ProxyWatch` superseded by an
+        // earlier-arriving higher-`watch_seq` routed `ProxyUnwatch`.
+        if peer_nonce.is_none() && !self.routed_unwatch_watermarks.is_empty() {
+            let wm_key = (peer, actor_id, export_gen);
+            if let Some(&(wm_seq, expires_at)) = self.routed_unwatch_watermarks.get(&wm_key) {
+                let now = std::time::Instant::now();
+                if now >= expires_at {
+                    self.routed_unwatch_watermarks.remove(&wm_key);
+                } else if let Some(ws) = ws_opt {
+                    if ws < wm_seq {
+                        return false;
+                    }
+                    self.routed_unwatch_watermarks.remove(&wm_key);
+                }
+            }
+        } else if peer_nonce.is_some() && !self.routed_unwatch_watermarks.is_empty() {
+            // Direct upgrade supersedes any earlier routed watermark for this key.
+            self.routed_unwatch_watermarks
+                .remove(&(peer, actor_id, export_gen));
+        }
+
         let entry = self
             .by_actor
             .entry(actor_id)
@@ -368,55 +446,131 @@ impl WatcherIndex {
             }
             entry.0 = export_gen;
         }
-        let next_seq = if let Some(&(existing_nonce, existing_seq)) = entry.1.get(&peer) {
-            if existing_nonce.is_some() && existing_nonce != peer_nonce {
+        let next_entry = if let Some(&cur) = entry.1.get(&peer) {
+            if cur.peer_nonce.is_some() && cur.peer_nonce != peer_nonce {
                 return false;
             }
-            if peer_nonce.is_some() && existing_nonce == peer_nonce {
-                if install_seq < existing_seq {
+            if peer_nonce.is_some() && cur.peer_nonce == peer_nonce {
+                if install_seq < cur.install_seq {
                     return false;
                 }
-                existing_seq.max(install_seq)
+                if ws_opt.is_some_and(|ws| cur.watch_seq != 0 && ws < cur.watch_seq) {
+                    return false;
+                }
+                WatcherEntry {
+                    peer_nonce,
+                    ingress_relay: None,
+                    install_seq: cur.install_seq.max(install_seq),
+                    watch_seq: ws_opt.map_or(cur.watch_seq, |ws| cur.watch_seq.max(ws)),
+                }
+            } else if peer_nonce.is_none() && cur.peer_nonce.is_none() {
+                // `W2R9-B4`: Routed watcher monotonicity by client `watch_seq`
+                // (or relay-scoped `install_seq` for legacy peers without `WATCH_HAS_SEQ`).
+                if ws_opt.is_some_and(|ws| cur.watch_seq != 0 && ws < cur.watch_seq) {
+                    return false;
+                }
+                if ws_opt.is_none()
+                    && cur.watch_seq == 0
+                    && ingress_relay == cur.ingress_relay
+                    && install_seq < cur.install_seq
+                {
+                    return false;
+                }
+                let next_install_seq = if ingress_relay == cur.ingress_relay {
+                    cur.install_seq.max(install_seq)
+                } else {
+                    install_seq
+                };
+                WatcherEntry {
+                    peer_nonce: None,
+                    ingress_relay,
+                    install_seq: next_install_seq,
+                    watch_seq: ws_opt.map_or(cur.watch_seq, |ws| cur.watch_seq.max(ws)),
+                }
             } else {
-                install_seq
+                // Routed (`None`) -> Direct (`Some(n)`) upgrade.
+                WatcherEntry {
+                    peer_nonce,
+                    ingress_relay: None,
+                    install_seq,
+                    watch_seq: ws_opt.map_or(cur.watch_seq, |ws| cur.watch_seq.max(ws)),
+                }
             }
         } else {
-            install_seq
+            WatcherEntry {
+                peer_nonce,
+                ingress_relay: if peer_nonce.is_none() {
+                    ingress_relay
+                } else {
+                    None
+                },
+                install_seq,
+                watch_seq: ws_opt.unwrap_or(0),
+            }
         };
-        let inserted_new = entry.1.insert(peer, (peer_nonce, next_seq)).is_none();
+        let inserted_new = entry.1.insert(peer, next_entry).is_none();
         if inserted_new {
             self.by_peer.entry(peer).or_default().insert(actor_id);
         }
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remove(
         &mut self,
         actor_id: ActorId,
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        ingress_relay: Option<NodeId>,
         install_seq: u64,
+        watch_seq: Option<u64>,
+        record_occupied_routed_tombstone: bool,
     ) {
+        let ws_opt = watch_seq.filter(|&s| s != 0);
+        let mut found_matching_peer = false;
+        let mut removed_matching_peer = false;
         let remove_actor = if let Some((stored_gen, peers)) = self.by_actor.get_mut(&actor_id)
             && *stored_gen == export_gen
         {
-            let allowed = peers.get(&peer).is_some_and(|&(stored_nonce, stored_seq)| {
-                match (peer_nonce, stored_nonce) {
-                    // `W2R8-B1`: A delayed `ProxyUnwatch` from a superseded
-                    // older socket (`install_seq < stored_seq`) must never
-                    // strip a watcher installed/renewed by a newer winning socket.
-                    (Some(req_n), Some(cur_n)) => req_n == cur_n && install_seq >= stored_seq,
+            let allowed = if let Some(&cur) = peers.get(&peer) {
+                found_matching_peer = true;
+                match (peer_nonce, cur.peer_nonce) {
+                    // `W2R8-B1` & `W2R9-B4`: Delayed `ProxyUnwatch` from a
+                    // superseded older socket (`install_seq < cur.install_seq`)
+                    // or older `watch_seq` must never strip a newer watcher.
+                    (Some(req_n), Some(cur_n)) => {
+                        req_n == cur_n
+                            && install_seq >= cur.install_seq
+                            && ws_opt.is_none_or(|ws| ws >= cur.watch_seq)
+                    }
                     // `W2R3-B2`: A delayed unbound/routed `ProxyUnwatch(None)`
                     // must never strip a concrete-nonce direct watcher.
                     (None, Some(_)) => false,
-                    _ => true,
+                    // `W2R9-B4`: Routed-to-routed unwatch enforces monotonic
+                    // `watch_seq` across BOTH `A <-> R` and `R <-> B` dedup/TLS
+                    // upgrades, falling back to relay-scoped `install_seq` for
+                    // legacy peers omitting `WATCH_HAS_SEQ`.
+                    (None, None) => {
+                        if let Some(ws) = ws_opt
+                            && cur.watch_seq != 0
+                        {
+                            ws >= cur.watch_seq
+                        } else {
+                            ingress_relay != cur.ingress_relay || install_seq >= cur.install_seq
+                        }
+                    }
+                    // Direct `ProxyUnwatch` cleaning an un-upgraded routed watcher.
+                    (Some(_), None) => ws_opt.is_none_or(|ws| ws >= cur.watch_seq),
                 }
-            });
+            } else {
+                false
+            };
             if allowed
                 && peers.remove(&peer).is_some()
                 && let Some(actors) = self.by_peer.get_mut(&peer)
             {
+                removed_matching_peer = true;
                 actors.remove(&actor_id);
                 if actors.is_empty() {
                     self.by_peer.remove(&peer);
@@ -428,6 +582,17 @@ impl WatcherIndex {
         };
         if remove_actor {
             self.by_actor.remove(&actor_id);
+        }
+        // `W2R9-B4`: Record transient routed unwatch watermark when a routed
+        // `ProxyUnwatch` with `watch_seq` arrived ahead of a delayed `ProxyWatch`
+        // (`!found_matching_peer`) OR removed an entry during an active drain/handshake
+        // window, blocking delayed lower-`watch_seq` `ProxyWatch` from leaking a
+        // zombie watcher on both `R <-> B` and `A <-> R` dedup/TLS upgrades.
+        if peer_nonce.is_none()
+            && let Some(ws) = ws_opt
+            && (!found_matching_peer || (removed_matching_peer && record_occupied_routed_tombstone))
+        {
+            self.record_routed_unwatch_watermark(peer, actor_id, export_gen, ws);
         }
     }
 
@@ -447,7 +612,7 @@ impl WatcherIndex {
             && *stored_gen == export_gen
             && peers
                 .get(&peer)
-                .is_some_and(|&(stored_nonce, _)| stored_nonce == expected_nonce)
+                .is_some_and(|cur| cur.peer_nonce == expected_nonce)
         {
             if peers.remove(&peer).is_some()
                 && let Some(actors) = self.by_peer.get_mut(&peer)
@@ -467,6 +632,10 @@ impl WatcherIndex {
     }
 
     fn take_for_actor(&mut self, actor_id: ActorId) -> Vec<NodeId> {
+        if !self.routed_unwatch_watermarks.is_empty() {
+            self.routed_unwatch_watermarks
+                .retain(|&(_, a, _), _| a != actor_id);
+        }
         let Some((_, peers)) = self.by_actor.remove(&actor_id) else {
             return Vec::new();
         };
@@ -484,6 +653,10 @@ impl WatcherIndex {
     }
 
     fn remove_all_for_peer(&mut self, peer: NodeId) {
+        if !self.routed_unwatch_watermarks.is_empty() {
+            self.routed_unwatch_watermarks
+                .retain(|&(p, _, _), _| p != peer);
+        }
         let Some(actors) = self.by_peer.remove(&peer) else {
             return;
         };
@@ -512,6 +685,10 @@ impl WatcherIndex {
     fn clear(&mut self) {
         self.by_actor.clear();
         self.by_peer.clear();
+        self.routed_unwatch_watermarks.clear();
+        if self.routed_unwatch_watermarks.capacity() > 64 {
+            self.routed_unwatch_watermarks.shrink_to_fit();
+        }
     }
 }
 
@@ -1743,14 +1920,18 @@ impl ExportTable {
     /// Acquires `state.read()` -> `watchers.lock()` (no global write lock on
     /// `ExportTable::state`, `P2`). Returns `Ok(true)` if inserted/updated,
     /// Registers a remote peer node's `ProxyWatch` subscription pinned to
-    /// `(export_gen, peer_nonce, install_seq)` (`W2R2-B15`, `W2R8-B1`).
+    /// `(export_gen, peer_nonce, ingress_relay, install_seq, watch_seq)`
+    /// (`W2R2-B15`, `W2R8-B1`, `W2R9-B4`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_proxy_watcher_with_seq(
         &self,
         actor_id: ActorId,
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        ingress_relay: Option<NodeId>,
         install_seq: u64,
+        watch_seq: Option<u64>,
     ) -> Result<bool, ErrorCode> {
         let st = self.state.read().unwrap_or_else(|p| p.into_inner());
         let Some(rec) = st.records.get(&actor_id) else {
@@ -1767,7 +1948,15 @@ impl ExportTable {
             .watchers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(actor_id, export_gen, peer, peer_nonce, install_seq);
+            .insert(
+                actor_id,
+                export_gen,
+                peer,
+                peer_nonce,
+                ingress_relay,
+                install_seq,
+                watch_seq,
+            );
         Ok(inserted)
     }
 
@@ -1782,7 +1971,7 @@ impl ExportTable {
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
     ) -> Result<bool, ErrorCode> {
-        self.add_proxy_watcher_with_seq(actor_id, export_gen, peer, peer_nonce, 0)
+        self.add_proxy_watcher_with_seq(actor_id, export_gen, peer, peer_nonce, None, 0, None)
     }
 
     #[cfg(test)]
@@ -1803,20 +1992,33 @@ impl ExportTable {
 
     /// Removes a remote peer node's `ProxyWatch` registration (`ProxyUnwatch`)
     /// only when the current record still matches `export_gen`, does not belong
-    /// to a different live `InstanceNonce`, and (for direct peers) has
-    /// `install_seq >= stored_install_seq` (`P2`, `W2R2-B15`, `W2R8-B1`).
+    /// to a different live `InstanceNonce`, and passes monotonic `install_seq` /
+    /// `watch_seq` checks (`P2`, `W2R2-B15`, `W2R8-B1`, `W2R9-B4`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn remove_proxy_watcher_with_seq(
         &self,
         actor_id: ActorId,
         export_gen: ExportGeneration,
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
+        ingress_relay: Option<NodeId>,
         install_seq: u64,
+        watch_seq: Option<u64>,
+        record_occupied_routed_tombstone: bool,
     ) {
         self.watchers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(actor_id, export_gen, peer, peer_nonce, install_seq);
+            .remove(
+                actor_id,
+                export_gen,
+                peer,
+                peer_nonce,
+                ingress_relay,
+                install_seq,
+                watch_seq,
+                record_occupied_routed_tombstone,
+            );
     }
 
     #[cfg(test)]
@@ -1827,7 +2029,18 @@ impl ExportTable {
         peer: NodeId,
         peer_nonce: Option<crate::id::InstanceNonce>,
     ) {
-        self.remove_proxy_watcher_with_seq(actor_id, export_gen, peer, peer_nonce, 0);
+        self.remove_proxy_watcher_with_seq(
+            actor_id, export_gen, peer, peer_nonce, None, 0, None, false,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn routed_unwatch_watermark_len(&self) -> usize {
+        self.watchers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .routed_unwatch_watermarks
+            .len()
     }
 
     /// Post-insert disconnect rollback for `ProxyWatch` (`W2R2-B15`), removing

@@ -402,7 +402,11 @@ impl<'a> DeferredControl<'a> {
         Self {
             counter: &registry.pending_deferred_watches,
             expected_session,
-            frame: WireFrame::ProxyWatch { target, export_gen },
+            frame: WireFrame::ProxyWatch {
+                target,
+                export_gen,
+                watch_seq: None,
+            },
         }
     }
 
@@ -419,7 +423,11 @@ impl<'a> DeferredControl<'a> {
         Self {
             counter: &registry.pending_deferred_unwatches,
             expected_session,
-            frame: WireFrame::ProxyUnwatch { target, export_gen },
+            frame: WireFrame::ProxyUnwatch {
+                target,
+                export_gen,
+                watch_seq: None,
+            },
         }
     }
 }
@@ -638,6 +646,7 @@ impl ProxyControlBlock {
                     let frame = WireFrame::ProxyWatch {
                         target: self.addr.actor_id,
                         export_gen: self.export_gen,
+                        watch_seq: Some(registry.next_watch_seq()),
                     };
                     if conn.send_control_frame(&frame).is_err() && conn.is_writes_retired() {
                         return Some(DeferredControl::watch(
@@ -673,7 +682,7 @@ impl ProxyControlBlock {
     /// suppressed, and `false` if sending a live `ProxyWatch` failed.
     #[inline]
     fn dispatch_deferred_control(&self, ctrl: Option<DeferredControl<'_>>) -> bool {
-        let Some(ctrl) = ctrl else {
+        let Some(mut ctrl) = ctrl else {
             return true;
         };
         let registry = self.system.remote_manager().proxy_registry();
@@ -690,7 +699,10 @@ impl ProxyControlBlock {
             if st.unwatch_sent || matches!(st.conn, ProxyConnState::Closed(_)) {
                 return true;
             }
-        } else if let WireFrame::ProxyUnwatch { target, export_gen } = &ctrl.frame {
+        } else if let WireFrame::ProxyUnwatch {
+            target, export_gen, ..
+        } = &ctrl.frame
+        {
             // `GLM-BUG-19` & `W2R3-B5`: Suppress a deferred `ProxyUnwatch` if a
             // newer non-closed proxy for the same `(addr, export_gen)` already
             // emitted `ProxyWatch` (`st.watch_sent == true`, including a
@@ -706,6 +718,15 @@ impl ProxyControlBlock {
                     return true;
                 }
             }
+        }
+        // `W2R9-B4`: Stamp monotonic `watch_seq` strictly under `deferred_watch_order`
+        // right before wire transmission so routed and direct watch/unwatch frames
+        // carry exact wire-emission order across every hop.
+        match &mut ctrl.frame {
+            WireFrame::ProxyWatch { watch_seq, .. } | WireFrame::ProxyUnwatch { watch_seq, .. } => {
+                *watch_seq = Some(registry.next_watch_seq());
+            }
+            _ => {}
         }
         let (expected_nonce, expected_sid) = match ctrl.expected_session {
             Some((n, sid)) => (Some(n), sid),
@@ -2231,6 +2252,7 @@ impl ProxyControlBlock {
                             local_actor,
                             target_exported,
                             revoke_both,
+                            ..
                         } => {
                             // `W2R2-B4`: Never silently drop `LinkRemove` at the
                             // `LinkEstablish` admission cap. First try to cancel a
@@ -2875,6 +2897,7 @@ impl ProxyControlBlock {
                         let frame = WireFrame::ProxyUnwatch {
                             target: self.addr.actor_id,
                             export_gen: self.export_gen,
+                            watch_seq: Some(registry.next_watch_seq()),
                         };
                         // `W2R2-B7`: If any deferred `ProxyWatch` is in flight,
                         // serialize `ProxyUnwatch` through `deferred_watch_order`
@@ -4153,6 +4176,10 @@ impl ProxyTable {
 /// (SPEC §10.2).
 pub(crate) struct ProxyRegistry {
     next_proxy_gen: AtomicU64,
+    /// Monotonic client-side sequence stamped on emitted `ProxyWatch`/`ProxyUnwatch`
+    /// frames (`W2R9-B4`) so routed and direct subscriptions stay strictly monotonic
+    /// across any hop's same-session dedup or TLS upgrade.
+    next_watch_seq: AtomicU64,
     proxies: Mutex<ProxyTable>,
     /// Count of in-flight deferred `ProxyUnwatch` frames awaiting wire dispatch
     /// outside `self.proxies` (`GLM-BUG-19`; `0` in steady state).
@@ -4174,12 +4201,18 @@ impl ProxyRegistry {
     pub(crate) fn new() -> Self {
         Self {
             next_proxy_gen: AtomicU64::new(1),
+            next_watch_seq: AtomicU64::new(1),
             proxies: Mutex::new(ProxyTable::default()),
             pending_deferred_unwatches: AtomicUsize::new(0),
             pending_deferred_watches: AtomicUsize::new(0),
             deferred_watch_order: Mutex::new(()),
             connecting_quotas: Mutex::new(ConnectingQuotasTable::default()),
         }
+    }
+
+    #[inline]
+    fn next_watch_seq(&self) -> u64 {
+        self.next_watch_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns the number of currently tracked active remote proxies.
@@ -4494,6 +4527,7 @@ impl ProxyRegistry {
                 let frame = WireFrame::ProxyWatch {
                     target: wire_addr.actor_id,
                     export_gen: wire_export_gen,
+                    watch_seq: Some(self.next_watch_seq()),
                 };
                 if self.pending_deferred_unwatches.load(Ordering::SeqCst) > 0
                     || (active_conn.send_control_frame(&frame).is_err()
@@ -5034,6 +5068,7 @@ impl ProxyRegistry {
                             let watch_frame = WireFrame::ProxyWatch {
                                 target: pcb.addr().actor_id,
                                 export_gen: pcb.export_gen(),
+                                watch_seq: Some(self.next_watch_seq()),
                             };
                             match wrap_control_for_routed(&watch_frame) {
                                 Ok(outbound) => {
@@ -5075,6 +5110,7 @@ impl ProxyRegistry {
                                             target_actor,
                                             ref reason,
                                             export_gen,
+                                            link_seq,
                                         } = ctrl
                                             && let Some(stripped) = reason.stripped_diagnostic()
                                         {
@@ -5083,6 +5119,7 @@ impl ProxyRegistry {
                                                 target_actor,
                                                 reason: stripped,
                                                 export_gen,
+                                                link_seq,
                                             };
                                             if let Ok(outbound) = wrap_control_for_routed(&compact)
                                                 && relay_conn
@@ -5598,6 +5635,7 @@ impl ProxyRegistry {
                                     let frame = WireFrame::ProxyWatch {
                                         target: pcb.addr().actor_id,
                                         export_gen: pcb.export_gen(),
+                                        watch_seq: Some(self.next_watch_seq()),
                                     };
                                     if conn.send_control_frame(&frame).is_ok() {
                                         watch_flushed = true;
@@ -5624,6 +5662,7 @@ impl ProxyRegistry {
                                                 target_actor,
                                                 ref reason,
                                                 export_gen,
+                                                link_seq,
                                             } = ctrl
                                                 && let Some(stripped) = reason.stripped_diagnostic()
                                             {
@@ -5632,6 +5671,7 @@ impl ProxyRegistry {
                                                     target_actor,
                                                     reason: stripped,
                                                     export_gen,
+                                                    link_seq,
                                                 };
                                                 if conn.send_control_frame(&compact).is_err()
                                                     && conn.is_writes_disabled()
@@ -5754,6 +5794,7 @@ impl ProxyRegistry {
                                     let frame = WireFrame::ProxyWatch {
                                         target: pcb.addr().actor_id,
                                         export_gen: pcb.export_gen(),
+                                        watch_seq: Some(self.next_watch_seq()),
                                     };
                                     // `W2R3-B4`: Serialize rerouted `ProxyWatch` via
                                     // `DeferredControl::watch` so it can NEVER overtake
@@ -5794,6 +5835,7 @@ impl ProxyRegistry {
                                     let frame = WireFrame::ProxyWatch {
                                         target: pcb.addr().actor_id,
                                         export_gen: pcb.export_gen(),
+                                        watch_seq: Some(self.next_watch_seq()),
                                     };
                                     if conn.send_control_frame(&frame).is_err()
                                         && conn.is_writes_retired()
@@ -7067,18 +7109,18 @@ mod tests {
                 let (cli, _srv) =
                     tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
                 let max_frame = sys.config().max_frame_size;
-                let conn = ConnectionHandle::spawn(
+                let conn = ConnectionHandle::spawn_with_install_seq(
                     sys,
                     peer_node,
                     peer_nonce,
                     attempt_id,
+                    seq,
                     true,
                     TransportStream::Plain(cli.unwrap()),
                     FrameDecoder::new(max_frame),
                     Arc::new(|_, _| {}),
                     Arc::new(|_, _, _| {}),
                 );
-                conn.set_install_seq(seq);
                 (conn, _srv.unwrap().0)
             }
         };
@@ -7812,10 +7854,11 @@ mod tests {
             let _stalled_srv = srv_res.unwrap().0;
 
             let peer_node = NodeId::new(202);
-            let conn = ConnectionHandle::spawn(
+            let conn = ConnectionHandle::spawn_with_install_seq(
                 sys.clone(),
                 peer_node,
                 InstanceNonce::new(2020),
+                1,
                 1,
                 true,
                 TransportStream::Plain(cli_res.unwrap()),
@@ -7823,7 +7866,6 @@ mod tests {
                 Arc::new(|_, _| {}),
                 Arc::new(|_, _, _| {}),
             );
-            conn.set_install_seq(1);
 
             // Saturate kernel send/recv buffers AND the 1-frame business queue.
             let big = Bytes::from(vec![0x11u8; 256 * 1024]);
@@ -8011,18 +8053,18 @@ mod tests {
                     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let a = l.local_addr().unwrap();
                     let (c, srv) = tokio::join!(tokio::net::TcpStream::connect(a), l.accept());
-                    let h = ConnectionHandle::spawn(
+                    let h = ConnectionHandle::spawn_with_install_seq(
                         s.clone(),
                         peer_node,
                         InstanceNonce::new(2120),
                         attempt,
+                        seq,
                         true,
                         TransportStream::Plain(c.unwrap()),
                         FrameDecoder::new(s.config().max_frame_size),
                         Arc::new(|_, _| {}),
                         Arc::new(|_, _, _| {}),
                     );
-                    h.set_install_seq(seq);
                     (h, srv.unwrap().0)
                 }
             };
@@ -8420,6 +8462,7 @@ mod tests {
                         local_actor: ActorId::new(1000 + i as u64),
                         target_exported: ActorId::new(42),
                         export_gen: ExportGeneration::INITIAL,
+                        link_seq: None,
                     }),
                     "LinkEstablish {i} below cap must succeed"
                 );
@@ -8430,6 +8473,7 @@ mod tests {
                     local_actor: ActorId::new(999_999),
                     target_exported: ActorId::new(42),
                     export_gen: ExportGeneration::INITIAL,
+                    link_seq: None,
                 }),
                 "W2R2-B4: LinkEstablish above cap must still be bounded"
             );
@@ -8438,12 +8482,14 @@ mod tests {
                 local_actor: ActorId::new(1000),
                 target_exported: ActorId::new(42),
                 revoke_both: false,
+                link_seq: None,
             }));
             // Refill to exact cap so we test `revoke_both = true` and `LinkExited` AT cap.
             assert!(pcb.send_control_frame(WireFrame::LinkEstablish {
                 local_actor: ActorId::new(888_888),
                 target_exported: ActorId::new(42),
                 export_gen: ExportGeneration::INITIAL,
+                link_seq: None,
             }));
             // `LinkRemove(revoke_both = true)` replaces in place at cap -> succeeds!
             assert!(
@@ -8451,6 +8497,7 @@ mod tests {
                     local_actor: ActorId::new(1001),
                     target_exported: ActorId::new(42),
                     revoke_both: true,
+                    link_seq: None,
                 }),
                 "W2R2-B4: LinkRemove(revoke_both=true) at cap must succeed"
             );
@@ -8461,6 +8508,7 @@ mod tests {
                     target_actor: ActorId::new(42),
                     reason: ExitReason::Kill,
                     export_gen: None,
+                    link_seq: None,
                 }),
                 "W2R2-B4: LinkExited at cap must succeed"
             );
@@ -9353,6 +9401,7 @@ mod tests {
                     &WireFrame::ProxyUnwatch {
                         target: c_addr.actor_id,
                         export_gen: ExportGeneration::INITIAL,
+                        watch_seq: None,
                     },
                 )
                 .unwrap();
@@ -9721,6 +9770,7 @@ mod tests {
             local_actor: fake_local_a,
             target_exported: c2.addr().actor_id,
             export_gen: ExportGeneration::INITIAL,
+            link_seq: None,
         }));
         assert!(pcb_c2.send_control_frame(WireFrame::LinkExited {
             source_actor: fake_local_a,
@@ -9730,6 +9780,7 @@ mod tests {
                 "X".repeat(1024),
             )),
             export_gen: None,
+            link_seq: None,
         }));
 
         reg_a.promote_connecting_to_routed_for_peer(&sys_a, sys_c.node_id());
@@ -9827,6 +9878,7 @@ mod tests {
             local_actor: fake_local_direct,
             target_exported: c1.addr().actor_id,
             export_gen: ExportGeneration::INITIAL,
+            link_seq: None,
         }));
         assert!(pcb_c1.send_control_frame(WireFrame::LinkExited {
             source_actor: fake_local_direct,
@@ -9836,6 +9888,7 @@ mod tests {
                 "D".repeat(1024),
             )),
             export_gen: None,
+            link_seq: None,
         }));
 
         // Establish direct TCP A <-> C (promoting both `proxy_c2` Routed->Ready and
@@ -9920,6 +9973,7 @@ mod tests {
                 .send_control_frame(&WireFrame::ProxyUnwatch {
                     target: c3.addr().actor_id,
                     export_gen: ExportGeneration::INITIAL,
+                    watch_seq: None,
                 })
                 .unwrap();
             drop(order_guard);

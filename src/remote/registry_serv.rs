@@ -370,6 +370,7 @@ impl RegistryServ {
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        ingress_session_id: Option<u64>,
         req: RequestFrame,
     ) {
         let response_frame = match Self::execute_request(sys, &req) {
@@ -389,10 +390,13 @@ impl RegistryServ {
             }),
         };
 
-        let _ = sys.remote_manager().send_control_frame_or_routed(
+        // `W2R7-B7`: Enforce session_id isolation on RegistryServ replies so a
+        // disconnect + same-InstanceNonce reconnect cannot receive stale S1 replies.
+        let _ = sys.remote_manager().send_control_frame_or_routed_session(
             sys,
             peer,
             peer_nonce,
+            ingress_session_id,
             &response_frame,
         );
     }

@@ -1584,10 +1584,14 @@ impl SpawnServ {
                 // `SpawnServ` matches our exact `(peer, Some(nonce), spawn_id)`
                 // key regardless of whether a direct link opened mid-flight (`R08`).
                 let primary_res = if !self.sent_routed {
-                    self.mgr.send_control_frame_or_routed(
+                    // `W2R7-B7`: Scope direct cancel frames to the exact `session_id`
+                    // so a stale S1 drop after disconnect + same-nonce reconnect never
+                    // plants a Cancelled tombstone onto S2.
+                    self.mgr.send_control_frame_or_routed_session(
                         self.sys,
                         self.peer_node_id,
                         self.peer_nonce,
+                        self.fallback_conn.and_then(|c| c.session_id()),
                         &direct_frame,
                     )
                 } else if self

@@ -2723,7 +2723,7 @@ impl ProxyControlBlock {
     /// Permanently terminates this proxy due to a confirmed remote actor death
     /// (`WireFrame::ProxyDown`), tearing down matching-incarnation inbound link
     /// edges atomically (`W2R4-B2`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn terminate_remote_down(&self, reason: ExitReason) {
         self.terminate_inner(reason, ProxyCloseKind::RemoteDeath);
     }
@@ -2731,6 +2731,7 @@ impl ProxyControlBlock {
     /// Permanently terminates this proxy due to an export revocation
     /// (`ActorUnpublished` frame or newer-`ExportGeneration` eviction),
     /// preserving any active inbound link edge on the local actor (`W2R2-B5`, `W2R4-B2`).
+    #[cfg(test)]
     pub(crate) fn terminate_unpublished(&self) {
         self.terminate_inner(
             ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
@@ -2742,6 +2743,7 @@ impl ProxyControlBlock {
     /// disconnect, route removal, lazy-connect failure, GC, or shutdown),
     /// delivering `Down`/`Exit` to all local monitors/links and waking any
     /// backpressured senders (`W2-B3`, `W2R4-B2`).
+    #[cfg(test)]
     pub(crate) fn terminate(&self, reason: ExitReason) {
         self.terminate_inner(reason, ProxyCloseKind::TransportOrLocal);
     }
@@ -2826,6 +2828,7 @@ impl ProxyControlBlock {
         }
     }
 
+    #[cfg(test)]
     fn terminate_inner(&self, reason: ExitReason, close_kind: ProxyCloseKind) {
         let sealed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -4308,7 +4311,7 @@ impl ProxyRegistry {
         &self,
         sys: &ActorSystem,
         wire: WireActorRef,
-        conn: Arc<ConnectionHandle>,
+        mut conn: Arc<ConnectionHandle>,
         encode_fn: ProtocolEncodeFn<P>,
     ) -> Result<ActorRef<P>, ActorError> {
         if wire.protocol_id != P::PROTOCOL_ID {
@@ -4326,8 +4329,50 @@ impl ProxyRegistry {
 
         let wire_addr = wire.addr;
         let wire_export_gen = wire.export_gen;
-        let (pcb, evicted, is_stale_closed, needs_promote, deferred_watch) = {
+
+        let make_closed_ref =
+            |wire_ref: WireActorRef, peer_nonce: InstanceNonce, sid: Option<u64>| {
+                let closed =
+                    self.allocate_closed_pcb::<P>(sys, wire_ref, ExitReason::RemoteLinkUnreachable);
+                let _ = closed.bound_session.set((peer_nonce, sid));
+                ActorRef::from_remote(RemoteProxyRef::from_owned_ref(closed, encode_fn))
+            };
+
+        struct ReadyProxyMutation<'a> {
+            pcb: Arc<ProxyControlBlock>,
+            evicted: Option<(Arc<ProxyControlBlock>, SealedProxyTermination)>,
+            is_stale_closed: bool,
+            needs_promote: bool,
+            deferred_watch: Option<DeferredControl<'a>>,
+            effective_conn: Arc<ConnectionHandle>,
+        }
+
+        // Shared locked table mutation (called either inside `peers.read()` for
+        // session-tagged production handles or directly for standalone unit-test
+        // handles without a `RemoteManager::peers` entry). Never drops evicted
+        // `ProxyControlBlock`s, callbacks, or `ConnectionHandle`s while holding
+        // locks (`W2R7-B2`, `W2R7-B6`).
+        let mutate_proxies_locked = |active_conn: &Arc<ConnectionHandle>,
+                                     wire_arg: WireActorRef|
+         -> Result<ReadyProxyMutation<'_>, ActorError> {
             let mut map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+            // Re-check closure inside `self.proxies` for standalone handles so a
+            // racing close can NEVER evict a live newer proxy or publish dead state.
+            if active_conn.is_closed() {
+                let closed =
+                    self.allocate_closed_pcb::<P>(sys, wire_arg, ExitReason::RemoteLinkUnreachable);
+                let _ = closed
+                    .bound_session
+                    .set((active_conn.peer_nonce(), active_conn.session_id()));
+                return Ok(ReadyProxyMutation {
+                    pcb: closed,
+                    evicted: None,
+                    is_stale_closed: true,
+                    needs_promote: false,
+                    deferred_watch: None,
+                    effective_conn: Arc::clone(active_conn),
+                });
+            }
             let (pcb, send_watch, evicted, stale_closed, needs_promote, existing_deferred) =
                 if let Some(existing) = map.get(&wire_addr) {
                     let mut st = existing.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -4335,26 +4380,30 @@ impl ProxyRegistry {
                     if alive {
                         let same_incarnation =
                             existing.bound_peer_session().is_none_or(|(n, sid)| {
-                                n == conn.peer_nonce()
-                                    && sid
-                                        .is_none_or(|s| conn.session_id().is_none_or(|cs| s == cs))
+                                n == active_conn.peer_nonce()
+                                    && sid.is_none_or(|s| {
+                                        active_conn.session_id().is_none_or(|cs| s == cs)
+                                    })
                             });
                         if !same_incarnation {
                             // Peer restarted under the same NodeId with a new
-                            // InstanceNonce or reconnected after disconnect (`R2-BUG-02`, `W2R6-B4`):
-                            // evict old session's proxy instead of reusing or rejecting fresh refs.
+                            // InstanceNonce or reconnected after disconnect (`R2-BUG-02`,
+                            // `W2R6-B4`, `W2R7-B6`): atomically seal `old` inside
+                            // `self.proxies -> existing.state` before evicting!
                             let old = Arc::clone(existing);
+                            let sealed = existing.seal_closed_locked(
+                                &mut st,
+                                ExitReason::RemoteLinkUnreachable,
+                                ProxyCloseKind::TransportOrLocal,
+                            );
                             drop(st);
-                            let fresh = self.allocate_ready_pcb::<P>(sys, wire, Arc::clone(&conn));
+                            let fresh = self.allocate_ready_pcb::<P>(
+                                sys,
+                                wire_arg,
+                                Arc::clone(active_conn),
+                            );
                             map.insert(wire_addr, Arc::clone(&fresh));
-                            (
-                                fresh,
-                                true,
-                                Some((old, ExitReason::RemoteLinkUnreachable, false)),
-                                false,
-                                false,
-                                None,
-                            )
+                            (fresh, true, sealed.map(|s| (old, s)), false, false, None)
                         } else {
                             let gen_delta = wire_export_gen
                                 .as_u32()
@@ -4372,9 +4421,9 @@ impl ProxyRegistry {
                                         true
                                     }
                                     ProxyConnState::Ready(old_conn) => {
-                                        old_conn.peer_nonce() == conn.peer_nonce()
-                                            && old_conn.session_id() == conn.session_id()
-                                            && conn.install_seq() > old_conn.install_seq()
+                                        old_conn.peer_nonce() == active_conn.peer_nonce()
+                                            && old_conn.session_id() == active_conn.session_id()
+                                            && active_conn.install_seq() > old_conn.install_seq()
                                     }
                                     ProxyConnState::Closed(_) => false,
                                 };
@@ -4394,116 +4443,181 @@ impl ProxyRegistry {
                                 drop(st);
                                 let closed = self.allocate_closed_pcb::<P>(
                                     sys,
-                                    wire,
+                                    wire_arg,
                                     ExitReason::Failed(ActorError::new(
                                         ErrorCode::ActorUnpublished,
                                     )),
                                 );
                                 (closed, false, None, true, false, None)
                             } else {
-                                // Newer ExportGeneration supersedes the older live proxy.
+                                // Newer ExportGeneration supersedes the older live proxy:
+                                // atomically seal `old` inside locks (`W2R7-B6`).
                                 let old = Arc::clone(existing);
-                                drop(st);
-                                let fresh =
-                                    self.allocate_ready_pcb::<P>(sys, wire, Arc::clone(&conn));
-                                map.insert(wire_addr, Arc::clone(&fresh));
-                                (
-                                    fresh,
-                                    true,
-                                    Some((
-                                        old,
-                                        ExitReason::Failed(ActorError::new(
-                                            ErrorCode::ActorUnpublished,
-                                        )),
-                                        true,
+                                let sealed = existing.seal_closed_locked(
+                                    &mut st,
+                                    ExitReason::Failed(ActorError::new(
+                                        ErrorCode::ActorUnpublished,
                                     )),
-                                    false,
-                                    false,
-                                    None,
-                                )
+                                    ProxyCloseKind::Unpublished,
+                                );
+                                drop(st);
+                                let fresh = self.allocate_ready_pcb::<P>(
+                                    sys,
+                                    wire_arg,
+                                    Arc::clone(active_conn),
+                                );
+                                map.insert(wire_addr, Arc::clone(&fresh));
+                                (fresh, true, sealed.map(|s| (old, s)), false, false, None)
                             }
                         }
                     } else {
                         drop(st);
-                        let fresh = self.allocate_ready_pcb::<P>(sys, wire, Arc::clone(&conn));
+                        let fresh =
+                            self.allocate_ready_pcb::<P>(sys, wire_arg, Arc::clone(active_conn));
                         map.insert(wire_addr, Arc::clone(&fresh));
                         (fresh, true, None, false, false, None)
                     }
                 } else {
-                    let fresh = self.allocate_ready_pcb::<P>(sys, wire, Arc::clone(&conn));
+                    let fresh =
+                        self.allocate_ready_pcb::<P>(sys, wire_arg, Arc::clone(active_conn));
                     map.insert(wire_addr, Arc::clone(&fresh));
                     (fresh, true, None, false, false, None)
                 };
 
-            // Enqueue `ProxyWatch` onto lock-free `conn` WHILE holding `self.proxies`
+            // Enqueue `ProxyWatch` onto lock-free `active_conn` WHILE holding `self.proxies`
             // so a racing `maybe_unwatch_and_gc` + fresh lookup can NEVER invert
             // `ProxyUnwatch` / `ProxyWatch` order on the wire!
-            // If `conn` is already retired, defer fallback routing through
-            // `RemoteManager::peers` until AFTER `self.proxies` is dropped (`V02-H08`).
+            // If `active_conn` is already retired, defer fallback routing through
+            // `RemoteManager::peers` until AFTER locks are dropped (`V02-H08`).
             let mut deferred_watch = existing_deferred;
-            if send_watch && !conn.is_closed() {
+            if send_watch && !active_conn.is_closed() {
                 let frame = WireFrame::ProxyWatch {
                     target: wire_addr.actor_id,
                     export_gen: wire_export_gen,
                 };
                 if self.pending_deferred_unwatches.load(Ordering::SeqCst) > 0
-                    || (conn.send_control_frame(&frame).is_err() && conn.is_writes_retired())
+                    || (active_conn.send_control_frame(&frame).is_err()
+                        && active_conn.is_writes_retired())
                 {
                     deferred_watch = Some(DeferredControl::watch(
                         self,
-                        Some((conn.peer_nonce(), conn.session_id())),
+                        Some((active_conn.peer_nonce(), active_conn.session_id())),
                         wire_addr.actor_id,
                         wire_export_gen,
                     ));
                 }
             }
-            (pcb, evicted, stale_closed, needs_promote, deferred_watch)
+            Ok(ReadyProxyMutation {
+                pcb,
+                evicted,
+                is_stale_closed: stale_closed,
+                needs_promote,
+                deferred_watch,
+                effective_conn: Arc::clone(active_conn),
+            })
+        };
+
+        let ReadyProxyMutation {
+            pcb,
+            evicted,
+            is_stale_closed,
+            needs_promote,
+            deferred_watch,
+            effective_conn,
+        } = if let Some(sid) = conn.session_id() {
+            // `W2R7-B2`: Validate `(peer_nonce, sid)` under canonical lock order
+            // `peers.read() -> proxies -> pcb.state` so a stale/closed handle
+            // from a prior session can NEVER evict a healthy newer-session proxy
+            // or expose an unsealed dead proxy in `self.proxies`!
+            let mut wire_slot = Some(wire);
+            let locked = sys.remote_manager().with_live_peer_session_locked(
+                wire_addr.node_id,
+                conn.peer_nonce(),
+                sid,
+                |active_conn| {
+                    mutate_proxies_locked(
+                        active_conn,
+                        wire_slot.take().expect("wire_slot consumed once"),
+                    )
+                },
+            );
+            match locked {
+                Some(res) => res?,
+                None => {
+                    return Ok(make_closed_ref(
+                        wire_slot.take().expect("wire_slot untouched on None"),
+                        conn.peer_nonce(),
+                        Some(sid),
+                    ));
+                }
+            }
+        } else {
+            // Standalone test handle (`session_id == None`): upgrade onto any
+            // live same-incarnation connection if retired/disabled; otherwise
+            // refuse to pollute `self.proxies` with an already-disabled socket.
+            if conn.is_writes_disabled() {
+                if let Some(winner) = sys
+                    .remote_manager()
+                    .get_connection_for_session(wire_addr.node_id, conn.peer_nonce(), None)
+                    .filter(|w| !w.is_writes_disabled())
+                {
+                    conn = winner;
+                } else {
+                    return Ok(make_closed_ref(wire, conn.peer_nonce(), None));
+                }
+            }
+            mutate_proxies_locked(&conn, wire)?
         };
 
         let _ = pcb.dispatch_deferred_watch_or_terminate(deferred_watch);
 
-        if let Some((old, reason, is_unpublish)) = evicted {
-            if is_unpublish {
-                old.terminate_unpublished();
-            } else {
-                old.terminate(reason);
-            }
+        if let Some((old, sealed)) = evicted {
+            // `old` was already removed from `self.proxies` and atomically sealed
+            // under lock (`W2R7-B6`), so `remove_from_registry = false`.
+            old.finish_termination(sealed, false);
         }
 
         if needs_promote {
-            self.promote_connecting_for_peer(wire_addr.node_id, Arc::clone(&conn));
+            self.promote_connecting_for_peer(wire_addr.node_id, Arc::clone(&effective_conn));
         }
 
         // If same-incarnation connection dedup installed a winning replacement
-        // socket while we were constructing `pcb` from `conn`, promote `pcb`
-        // monotonically onto the surviving winner before checking `is_writes_disabled`
-        // so a brand-new proxy for a live peer is never stuck on a retired socket
-        // or spuriously killed (`G17-BUG-08`, `W2R2-B3`).
+        // socket while we were constructing `pcb` from `effective_conn`, promote
+        // `pcb` monotonically onto the surviving winner before checking
+        // `is_writes_disabled` so a brand-new proxy for a live peer is never
+        // stuck on a retired socket or spuriously killed (`G17-BUG-08`, `W2R2-B3`).
         if !is_stale_closed
             && let Some(winner) = sys.remote_manager().get_connection_for_session(
                 wire_addr.node_id,
-                conn.peer_nonce(),
-                conn.session_id(),
+                effective_conn.peer_nonce(),
+                effective_conn.session_id(),
             )
-            && winner.attempt_id() != conn.attempt_id()
+            && winner.attempt_id() != effective_conn.attempt_id()
             && !winner.is_writes_disabled()
         {
             self.promote_connecting_for_peer(wire_addr.node_id, winner);
         }
 
         // `W2R2-B3` & `W2R6-B6`: Re-check same-session winner after observing
-        // `conn.is_writes_disabled()` and use atomic `terminate_if_ready_attempt`
-        // so a concurrently promoted `Ready(winner)` proxy is NEVER spuriously killed!
-        if !is_stale_closed && conn.is_writes_disabled() {
+        // `effective_conn.is_writes_disabled()` and use atomic
+        // `terminate_if_ready_attempt` so a concurrently promoted `Ready(winner)`
+        // proxy is NEVER spuriously killed!
+        if !is_stale_closed && effective_conn.is_writes_disabled() {
             if let Some(winner) = sys
                 .remote_manager()
-                .get_connection_for_session(wire_addr.node_id, conn.peer_nonce(), conn.session_id())
-                .filter(|w| w.attempt_id() != conn.attempt_id() && !w.is_writes_disabled())
+                .get_connection_for_session(
+                    wire_addr.node_id,
+                    effective_conn.peer_nonce(),
+                    effective_conn.session_id(),
+                )
+                .filter(|w| {
+                    w.attempt_id() != effective_conn.attempt_id() && !w.is_writes_disabled()
+                })
             {
                 self.promote_connecting_for_peer(wire_addr.node_id, winner);
             } else {
                 pcb.terminate_if_ready_attempt(
-                    conn.attempt_id(),
+                    effective_conn.attempt_id(),
                     ExitReason::RemoteLinkUnreachable,
                 );
             }
@@ -4570,86 +4684,129 @@ impl ProxyRegistry {
         }
         let wire_addr = wire.addr;
         let wire_export_gen = wire.export_gen;
-        let (pcb, deferred_new, evicted, deferred_existing, needs_promote_routed, is_stale_closed) = {
-            let mut map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
-            let (
-                pcb,
-                send_watch,
-                evicted,
-                deferred_existing,
-                needs_promote_routed,
-                is_stale_closed,
-            ) = if let Some(existing) = map.get(&wire_addr) {
-                let mut st = existing.state.lock().unwrap_or_else(|p| p.into_inner());
-                let alive = !matches!(st.conn, ProxyConnState::Closed(_)) && !st.unwatch_sent;
-                if alive {
-                    let gen_delta = wire_export_gen
-                        .as_u32()
-                        .wrapping_sub(existing.export_gen.as_u32())
-                        as i32;
-                    if gen_delta == 0 {
-                        if existing.protocol_id != P::PROTOCOL_ID
-                            || existing.protocol_version != P::PROTOCOL_VERSION
-                            || existing.codec_id != P::CODEC_ID
-                        {
-                            return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+        let mut wire_slot = Some(wire);
+        // `W2R7-B5` & `W2R7-B6`: Validate direct/indirect hop atomically under
+        // canonical lock order `peers.read() -> static_routes.read() -> proxies -> pcb.state`
+        // so a removed/dead route NEVER inserts a doomed `Routed` proxy that
+        // could hijack a concurrent direct lazy dial, and any evicted `old`
+        // proxy is sealed atomically inside the lock.
+        let locked =
+            sys.remote_manager()
+                .with_live_routed_hop_locked(sys, wire_addr.node_id, || {
+                    let wire_arg = wire_slot.take().expect("wire_slot consumed once");
+                    let mut map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
+                    let (
+                        pcb,
+                        send_watch,
+                        evicted,
+                        deferred_existing,
+                        needs_promote_routed,
+                        is_stale_closed,
+                    ) = if let Some(existing) = map.get(&wire_addr) {
+                        let mut st = existing.state.lock().unwrap_or_else(|p| p.into_inner());
+                        let alive =
+                            !matches!(st.conn, ProxyConnState::Closed(_)) && !st.unwatch_sent;
+                        if alive {
+                            let gen_delta = wire_export_gen
+                                .as_u32()
+                                .wrapping_sub(existing.export_gen.as_u32())
+                                as i32;
+                            if gen_delta == 0 {
+                                if existing.protocol_id != P::PROTOCOL_ID
+                                    || existing.protocol_version != P::PROTOCOL_VERSION
+                                    || existing.codec_id != P::CODEC_ID
+                                {
+                                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                                }
+                                let is_connecting =
+                                    matches!(st.conn, ProxyConnState::Connecting { .. });
+                                existing.strong_refs.fetch_add(1, Ordering::Relaxed);
+                                let deferred = existing.ensure_watch_sent_locked(self, &mut st);
+                                (
+                                    Arc::clone(existing),
+                                    false,
+                                    None,
+                                    deferred,
+                                    is_connecting,
+                                    false,
+                                )
+                            } else if gen_delta < 0 {
+                                drop(st);
+                                let closed = self.allocate_closed_pcb::<P>(
+                                    sys,
+                                    wire_arg,
+                                    ExitReason::Failed(ActorError::new(
+                                        ErrorCode::ActorUnpublished,
+                                    )),
+                                );
+                                (closed, false, None, None, false, true)
+                            } else {
+                                let old = Arc::clone(existing);
+                                let sealed = existing.seal_closed_locked(
+                                    &mut st,
+                                    ExitReason::Failed(ActorError::new(
+                                        ErrorCode::ActorUnpublished,
+                                    )),
+                                    ProxyCloseKind::Unpublished,
+                                );
+                                drop(st);
+                                let fresh = self.allocate_routed_pcb::<P>(sys, wire_arg);
+                                map.insert(wire_addr, Arc::clone(&fresh));
+                                (fresh, true, sealed.map(|s| (old, s)), None, false, false)
+                            }
+                        } else {
+                            drop(st);
+                            let fresh = self.allocate_routed_pcb::<P>(sys, wire_arg);
+                            map.insert(wire_addr, Arc::clone(&fresh));
+                            (fresh, true, None, None, false, false)
                         }
-                        let is_connecting = matches!(st.conn, ProxyConnState::Connecting { .. });
-                        existing.strong_refs.fetch_add(1, Ordering::Relaxed);
-                        let deferred = existing.ensure_watch_sent_locked(self, &mut st);
-                        (
-                            Arc::clone(existing),
-                            false,
-                            None,
-                            deferred,
-                            is_connecting,
-                            false,
-                        )
-                    } else if gen_delta < 0 {
-                        drop(st);
-                        let closed = self.allocate_closed_pcb::<P>(
-                            sys,
-                            wire,
-                            ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
-                        );
-                        (closed, false, None, None, false, true)
                     } else {
-                        let old = Arc::clone(existing);
-                        drop(st);
-                        let fresh = self.allocate_routed_pcb::<P>(sys, wire);
+                        let fresh = self.allocate_routed_pcb::<P>(sys, wire_arg);
                         map.insert(wire_addr, Arc::clone(&fresh));
-                        (fresh, true, Some(old), None, false, false)
-                    }
-                } else {
-                    drop(st);
-                    let fresh = self.allocate_routed_pcb::<P>(sys, wire);
-                    map.insert(wire_addr, Arc::clone(&fresh));
-                    (fresh, true, None, None, false, false)
+                        (fresh, true, None, None, false, false)
+                    };
+                    // `W2R2-B7` & `W2R3-B9`: Arm RAII `DeferredControl::watch` BEFORE
+                    // releasing `self.proxies` so a racing `maybe_unwatch_and_gc`
+                    // serializes `ProxyUnwatch` behind it and unwinding cannot leak.
+                    let deferred_new = send_watch.then(|| {
+                        DeferredControl::watch(self, None, wire_addr.actor_id, wire_export_gen)
+                    });
+                    Ok((
+                        pcb,
+                        deferred_new,
+                        evicted,
+                        deferred_existing,
+                        needs_promote_routed,
+                        is_stale_closed,
+                    ))
+                });
+        let (pcb, deferred_new, evicted, deferred_existing, needs_promote_routed, is_stale_closed) =
+            match locked {
+                crate::remote::manager::RoutedHopLocked::Direct(direct_conn) => {
+                    return self.get_or_create_ready_proxy(
+                        sys,
+                        wire_slot.take().expect("wire_slot untouched on Direct"),
+                        direct_conn,
+                        encode_fn,
+                    );
                 }
-            } else {
-                let fresh = self.allocate_routed_pcb::<P>(sys, wire);
-                map.insert(wire_addr, Arc::clone(&fresh));
-                (fresh, true, None, None, false, false)
+                crate::remote::manager::RoutedHopLocked::NoRoute => {
+                    let closed = self.allocate_closed_pcb::<P>(
+                        sys,
+                        wire_slot.take().expect("wire_slot untouched on NoRoute"),
+                        ExitReason::Failed(ActorError::new(ErrorCode::NoRouteToReceivingNode)),
+                    );
+                    return Ok(ActorRef::from_remote(RemoteProxyRef::from_owned_ref(
+                        closed, encode_fn,
+                    )));
+                }
+                crate::remote::manager::RoutedHopLocked::Routed(res) => res?,
             };
-            // `W2R2-B7` & `W2R3-B9`: Arm RAII `DeferredControl::watch` BEFORE
-            // releasing `self.proxies` so a racing `maybe_unwatch_and_gc`
-            // serializes `ProxyUnwatch` behind it and unwinding cannot leak.
-            let deferred_new = send_watch
-                .then(|| DeferredControl::watch(self, None, wire_addr.actor_id, wire_export_gen));
-            (
-                pcb,
-                deferred_new,
-                evicted,
-                deferred_existing,
-                needs_promote_routed,
-                is_stale_closed,
-            )
-        };
 
         let existing_watch_ok = pcb.dispatch_deferred_watch_or_terminate(deferred_existing);
         let new_watch_ok = pcb.dispatch_deferred_watch_or_terminate(deferred_new);
-        if let Some(old) = evicted {
-            old.terminate_unpublished();
+        if let Some((old, sealed)) = evicted {
+            old.finish_termination(sealed, false);
         }
         // `W2R2-B7` & `W2R6-B6`: `dispatch_deferred_watch_or_terminate` already
         // atomically terminated `pcb` if it remained `Routed` on watch failure.
@@ -5234,11 +5391,18 @@ impl ProxyRegistry {
                         );
                         (closed, false, None, None)
                     } else {
+                        // `W2R7-B6`: Atomically seal evicted `old` while holding
+                        // `self.proxies -> existing.state`.
                         let old = Arc::clone(existing);
+                        let sealed = existing.seal_closed_locked(
+                            &mut st,
+                            ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
+                            ProxyCloseKind::Unpublished,
+                        );
                         drop(st);
                         let fresh = self.allocate_connecting_pcb::<P>(sys, wire);
                         map.insert(wire_addr, Arc::clone(&fresh));
-                        (fresh, true, Some(old), None)
+                        (fresh, true, sealed.map(|s| (old, s)), None)
                     }
                 } else {
                     drop(st);
@@ -5255,8 +5419,8 @@ impl ProxyRegistry {
 
         let _ = pcb.dispatch_deferred_watch_or_terminate(deferred_watch);
 
-        if let Some(old) = evicted {
-            old.terminate_unpublished();
+        if let Some((old, sealed)) = evicted {
+            old.finish_termination(sealed, false);
         }
 
         Ok((
@@ -10081,6 +10245,276 @@ mod tests {
             "SM-6: Routed send_control_frame with stale bound_session must refuse to send"
         );
         drop(proxy_c2);
+
+        sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
+        sys_c.shutdown().await.unwrap();
+    }
+
+    /// Wave 2 Pass-7 deterministic proxy regressions:
+    /// - `W2R7-B2`: Stale closed Session-1 `ConnectionHandle` passed to
+    ///   `get_or_create_ready_proxy` MUST NOT evict/terminate a live Session-2
+    ///   proxy in `self.proxies` (same `InstanceNonce`, newer `session_id`).
+    /// - `W2R7-B5`: `get_or_create_routed_proxy` after `remove_route` MUST NOT
+    ///   insert a doomed `Routed` proxy into `self.proxies` or hijack a concurrent
+    ///   `get_or_create_connecting_proxy` lazy dial.
+    /// - `W2R7-B6`: Evicting an older `ExportGeneration` proxy across
+    ///   `get_or_create_{ready,routed,connecting}_proxy` atomically seals `old`
+    ///   under lock (immediate `is_closed_fast()`, failed `Weak::upgrade()`).
+    #[tokio::test]
+    async fn w2r7_b2_b5_b6_atomic_proxy_creation_and_eviction_regressions() {
+        use crate::codec::WireActorRef;
+        use crate::config::ConnectConfig;
+        use crate::error::ExitReason;
+        use crate::id::{ActorAddr, ActorId, ExportGeneration, NodeId};
+
+        let cfg = ActorSystemConfig {
+            allow_indirect_routing: true,
+            ..Default::default()
+        };
+        let sys_a = ActorSystem::new(cfg.clone()).unwrap();
+        let sys_b = ActorSystem::new(cfg.clone()).unwrap();
+        let sys_c = ActorSystem::new(cfg).unwrap();
+
+        let ep_b = sys_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_c = sys_c
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+        let _ = sys_b.connect(ConnectConfig::tcp(ep_c.addr)).await.unwrap();
+        sys_a.add_route(sys_c.node_id(), sys_b.node_id()).unwrap();
+        sys_c.add_route(sys_a.node_id(), sys_b.node_id()).unwrap();
+
+        let b_actor = sys_b
+            .spawn_ready(HeldEchoActor {
+                release: Arc::new(Notify::new()),
+                entered: Arc::new(Notify::new()),
+                held: None,
+            })
+            .await
+            .unwrap();
+        sys_b
+            .publish_named("w2r7_b", b_actor.clone(), ep_b)
+            .await
+            .unwrap();
+        let c_actor = sys_c
+            .spawn_ready(HeldEchoActor {
+                release: Arc::new(Notify::new()),
+                entered: Arc::new(Notify::new()),
+                held: None,
+            })
+            .await
+            .unwrap();
+        sys_c
+            .publish_named("w2r7_c", c_actor.clone(), ep_c)
+            .await
+            .unwrap();
+
+        let reg_a = sys_a.remote_manager().proxy_registry();
+
+        // ── 1. `W2R7-B2`: Stale Session-1 `conn1` MUST NOT evict live Session-2 `pcb2`!
+        let conn1 = sys_a
+            .remote_manager()
+            .get_connection(sys_b.node_id())
+            .expect("Session 1 conn A->B");
+        let sid1 = conn1.session_id().unwrap();
+        // Disconnect Session 1 cleanly and reconnect Session 2 (same `InstanceNonce`!).
+        conn1.close();
+        sys_a.remote_manager().on_connection_closed_for_test(
+            &sys_a,
+            sys_b.node_id(),
+            conn1.attempt_id(),
+            ActorError::new(ErrorCode::RemoteLinkUnreachable),
+        );
+        let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+        let conn2 = sys_a
+            .remote_manager()
+            .get_connection(sys_b.node_id())
+            .expect("Session 2 conn A->B");
+        assert_ne!(conn2.session_id().unwrap(), sid1);
+
+        let proxy_b2 = sys_a
+            .remote_lookup::<EchoProto>(sys_b.node_id(), "w2r7_b")
+            .await
+            .unwrap();
+        let pcb_b2 = reg_a
+            .get_existing(proxy_b2.addr())
+            .expect("live Session-2 pcb");
+        let cli_a = sys_a.async_client();
+        let mon_b2 = cli_a.monitor(&proxy_b2);
+
+        let wire_b = WireActorRef {
+            addr: b_actor.addr(),
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: ep_b,
+            advertised_host: None,
+        };
+        let stale_ref = reg_a
+            .get_or_create_ready_proxy::<EchoProto>(
+                &sys_a,
+                wire_b.clone(),
+                Arc::clone(&conn1),
+                EchoProto::encode_variant,
+            )
+            .unwrap();
+        assert!(
+            stale_ref.is_closed(),
+            "W2R7-B2: stale Session-1 conn must return a standalone closed proxy"
+        );
+        assert!(
+            !pcb_b2.is_closed_fast(),
+            "W2R7-B2: stale Session-1 conn MUST NOT kill live Session-2 proxy"
+        );
+        assert!(
+            Arc::ptr_eq(&reg_a.get_existing(b_actor.addr()).unwrap(), &pcb_b2),
+            "W2R7-B2: live Session-2 proxy must remain installed in ProxyTable"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), cli_a.wait_down(mon_b2))
+                .await
+                .is_err(),
+            "W2R7-B2: monitor on live Session-2 proxy must not receive spurious Down"
+        );
+        drop(stale_ref);
+
+        // ── 2. `W2R7-B6`: Newer `ExportGeneration` evictions atomically seal `old`!
+        let weak_b2 = proxy_b2.downgrade();
+        let wire_b_gen2 = WireActorRef {
+            export_gen: ExportGeneration::INITIAL.next(),
+            ..wire_b.clone()
+        };
+        let proxy_b_gen2 = reg_a
+            .get_or_create_ready_proxy::<EchoProto>(
+                &sys_a,
+                wire_b_gen2,
+                Arc::clone(&conn2),
+                EchoProto::encode_variant,
+            )
+            .unwrap();
+        assert!(
+            pcb_b2.is_closed_fast(),
+            "W2R7-B6: evicted Ready proxy must be sealed"
+        );
+        assert!(weak_b2.upgrade().is_none());
+        assert_eq!(
+            pcb_b2.closed_reason(),
+            Some(ExitReason::Failed(ActorError::new(
+                ErrorCode::ActorUnpublished
+            )))
+        );
+        assert!(!proxy_b_gen2.is_closed());
+        drop(proxy_b2);
+        drop(proxy_b_gen2);
+
+        // Same atomic eviction check for `Routed` proxy:
+        let wire_c_gen1 = WireActorRef {
+            addr: c_actor.addr(),
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: ep_c,
+            advertised_host: None,
+        };
+        let proxy_c1 = reg_a
+            .get_or_create_routed_proxy::<EchoProto>(
+                &sys_a,
+                wire_c_gen1.clone(),
+                EchoProto::encode_variant,
+            )
+            .unwrap();
+        let pcb_c1 = reg_a.get_existing(c_actor.addr()).unwrap();
+        let weak_c1 = proxy_c1.downgrade();
+        let wire_c_gen2 = WireActorRef {
+            export_gen: ExportGeneration::INITIAL.next(),
+            ..wire_c_gen1
+        };
+        let proxy_c2 = reg_a
+            .get_or_create_routed_proxy::<EchoProto>(&sys_a, wire_c_gen2, EchoProto::encode_variant)
+            .unwrap();
+        assert!(
+            pcb_c1.is_closed_fast(),
+            "W2R7-B6: evicted Routed proxy must be sealed"
+        );
+        assert!(weak_c1.upgrade().is_none());
+        assert!(!proxy_c2.is_closed());
+        drop(proxy_c1);
+        drop(proxy_c2);
+
+        // Same atomic eviction check for `Connecting` proxy:
+        let peer_x = NodeId::new(0x0077_9901);
+        let wire_x1 = WireActorRef {
+            addr: ActorAddr::new(peer_x, ActorId::new(42)),
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: ep_c,
+            advertised_host: None,
+        };
+        let (proxy_x1, is_c1) = reg_a
+            .get_or_create_connecting_proxy::<EchoProto>(
+                &sys_a,
+                wire_x1.clone(),
+                EchoProto::encode_variant,
+            )
+            .unwrap();
+        assert!(is_c1);
+        let pcb_x1 = reg_a.get_existing(wire_x1.addr).unwrap();
+        let weak_x1 = proxy_x1.downgrade();
+        let wire_x2 = WireActorRef {
+            export_gen: ExportGeneration::INITIAL.next(),
+            ..wire_x1.clone()
+        };
+        let (proxy_x2, is_c2) = reg_a
+            .get_or_create_connecting_proxy::<EchoProto>(&sys_a, wire_x2, EchoProto::encode_variant)
+            .unwrap();
+        assert!(is_c2);
+        assert!(
+            pcb_x1.is_closed_fast(),
+            "W2R7-B6: evicted Connecting proxy must be sealed"
+        );
+        assert!(weak_x1.upgrade().is_none());
+        drop(proxy_x1);
+        drop(proxy_x2);
+
+        // ── 3. `W2R7-B5`: `get_or_create_routed_proxy` after `remove_route`
+        //    MUST NOT insert into `self.proxies` or hijack a concurrent lazy dial!
+        assert!(sys_a.remove_route(sys_c.node_id()));
+        let wire_c_fresh = WireActorRef {
+            addr: ActorAddr::new(sys_c.node_id(), ActorId::new(888)),
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: ep_c,
+            advertised_host: None,
+        };
+        let dead_routed = reg_a
+            .get_or_create_routed_proxy::<EchoProto>(
+                &sys_a,
+                wire_c_fresh.clone(),
+                EchoProto::encode_variant,
+            )
+            .unwrap();
+        assert!(dead_routed.is_closed());
+        assert!(
+            reg_a.get_existing(wire_c_fresh.addr).is_none(),
+            "W2R7-B5: NoRoute must not pollute ProxyTable with a doomed Routed proxy"
+        );
+        let (conn_proxy, is_connecting) = reg_a
+            .get_or_create_connecting_proxy::<EchoProto>(
+                &sys_a,
+                wire_c_fresh,
+                EchoProto::encode_variant,
+            )
+            .unwrap();
+        assert!(
+            is_connecting,
+            "W2R7-B5: concurrent direct lazy dial must observe is_connecting = true"
+        );
+        drop(dead_routed);
+        drop(conn_proxy);
 
         sys_a.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();

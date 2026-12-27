@@ -512,6 +512,20 @@ pub(crate) enum PeerIncarnationState {
     AbsentOrDifferent,
 }
 
+/// Result of atomically validating a target peer under canonical lock order
+/// `peers.read() -> static_routes.read()` before mutating `ProxyRegistry::proxies`
+/// (`W2R7-B5`).
+pub(crate) enum RoutedHopLocked<T> {
+    /// A live direct connection exists to `target_node` — delegate to
+    /// `get_or_create_ready_proxy`.
+    Direct(Arc<ConnectionHandle>),
+    /// An active indirect static route exists — closure executed under both locks.
+    Routed(T),
+    /// No live direct or indirect hop exists (or direct peer is closing /
+    /// indirect routing is disabled).
+    NoRoute,
+}
+
 pub(crate) enum HopTarget {
     Direct(Arc<ConnectionHandle>),
     Indirect(Arc<ConnectionHandle>),
@@ -1629,6 +1643,67 @@ impl RemoteManager {
         }
     }
 
+    /// Executes `f(&rec.active)` strictly while holding `peers.read()` iff
+    /// `peers[peer]` still matches `(expected_nonce, expected_session_id)` and
+    /// `!rec.active.is_closed()` (`W2R7-B2`, canonical lock order
+    /// `peers.read() -> proxies -> pcb.state -> ready_conn.write()`).
+    ///
+    /// Passing `&Arc<ConnectionHandle>` automatically upgrades a retired
+    /// same-session handle onto its surviving dedup winner while guaranteeing
+    /// zero `Arc<ConnectionHandle>` drops inside `peers.read()`.
+    #[inline]
+    pub(crate) fn with_live_peer_session_locked<R>(
+        &self,
+        peer: NodeId,
+        expected_nonce: InstanceNonce,
+        expected_session_id: u64,
+        f: impl FnOnce(&Arc<ConnectionHandle>) -> R,
+    ) -> Option<R> {
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        let rec = peers.get(&peer)?;
+        if rec.peer_nonce != expected_nonce
+            || rec.session_id != expected_session_id
+            || rec.active.is_closed()
+        {
+            return None;
+        }
+        Some(f(&rec.active))
+    }
+
+    /// Atomically validates `target_node` under canonical lock order
+    /// `peers.read() -> static_routes.read()` before running `f()` (`W2R7-B5`):
+    /// - Live direct peer -> `RoutedHopLocked::Direct(conn)` (delegate to
+    ///   `get_or_create_ready_proxy`).
+    /// - Closing direct peer (`W2R5-B4`), disabled indirect routing, or missing /
+    ///   offline next-hop -> `RoutedHopLocked::NoRoute` without invoking `f()`.
+    /// - Live indirect static route -> invokes `f()` while holding both locks.
+    #[inline]
+    pub(crate) fn with_live_routed_hop_locked<R>(
+        &self,
+        sys: &ActorSystem,
+        target_node: NodeId,
+        f: impl FnOnce() -> R,
+    ) -> RoutedHopLocked<R> {
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(rec) = peers.get(&target_node) {
+            if !rec.active.is_closed() {
+                return RoutedHopLocked::Direct(Arc::clone(&rec.active));
+            }
+            return RoutedHopLocked::NoRoute;
+        }
+        if !sys.config().allow_indirect_routing {
+            return RoutedHopLocked::NoRoute;
+        }
+        let routes = self.static_routes.read().unwrap_or_else(|p| p.into_inner());
+        let live = routes.get(&target_node).is_some_and(|nh| {
+            *nh != target_node && peers.get(nh).is_some_and(|rec| !rec.active.is_closed())
+        });
+        if !live {
+            return RoutedHopLocked::NoRoute;
+        }
+        RoutedHopLocked::Routed(f())
+    }
+
     /// Executes `f(state)` strictly while holding `peers.read()`, reporting
     /// whether `(peer, nonce)` is `LiveOpen`, `ClosingSame`, or
     /// `AbsentOrDifferent` (`W2R5-B9`, `W2R6-B10`, `SM-3`, canonical lock order
@@ -1705,19 +1780,25 @@ impl RemoteManager {
     ) -> RoutedTargetTeardown {
         let route_reason = ExitReason::Failed(ActorError::new(ErrorCode::NoRouteToReceivingNode));
         if has_active_direct_dial {
-            // `S2-6`: A direct lazy dial to `target_node` is actively in flight!
-            // Tear down ONLY non-`Connecting` (e.g. `Routed`) proxies and remote
-            // export watchers; preserve `Connecting` proxies, links, relays,
-            // unbound requests, and node monitors for the active direct dial.
+            // `S2-6` & `W2R7-B3`: A direct lazy dial to `target_node` is actively
+            // in flight! Tear down non-`Connecting` (e.g. `Routed`) proxies,
+            // dead routed inbound link halves, remote export watchers, and
+            // routed `SystemServiceClient` waiters (none of which can belong to
+            // a `Connecting` dial); preserve `Connecting` outbound proxies/links,
+            // relays, unbound requests, and node monitors for the active dial.
             let proxies = self
                 .proxy_registry
                 .take_non_connecting_for_peer_and_seal(target_node, &route_reason);
+            let link_edges = self.link_sessions.take_routed_inbound_for_peer(target_node);
             self.export_table.remove_all_watchers_for_peer(target_node);
+            let service_waiters = self
+                .service_client
+                .take_all_for_peer_incarnation(target_node, None);
             return RoutedTargetTeardown {
-                link_edges: crate::remote::link_session::RemovedPeerLinks::default(),
+                link_edges,
                 proxies,
                 relays: Vec::new(),
-                service_waiters: Vec::new(),
+                service_waiters,
                 monitors: Vec::new(),
                 fail_unbound_requests: false,
             };
@@ -3776,7 +3857,13 @@ impl RemoteManager {
                 if !is_live_peer_source() {
                     return;
                 }
-                RegistryServ::handle_inbound_request(sys, peer, peer_nonce, req);
+                RegistryServ::handle_inbound_request(
+                    sys,
+                    peer,
+                    peer_nonce,
+                    ingress_session_id,
+                    req,
+                );
             }
             WireFrame::Request(req) if req.dest_actor == ActorId::SPAWN_SERV => {
                 if !is_live_peer_source() {
@@ -5366,12 +5453,11 @@ impl RemoteManager {
                     let (decision_in_lock, mut replaced_old_in_lock) = if let Some(existing) =
                         peers.get(&peer_node_id)
                     {
-                        let existing_live =
-                            !existing.active.is_closed() && !existing.active.is_reader_draining();
+                        // `W2R6-B1` guarantees `existing` here has the same `peer_nonce`
+                        // and is neither closed nor reader-draining.
                         let existing_transport = existing.active.transport();
                         let new_transport = stream.transport_kind();
-                        if existing_live
-                            && existing_transport == TransportKind::Tls
+                        if existing_transport == TransportKind::Tls
                             && new_transport == TransportKind::Tcp
                         {
                             // Never allow an unencrypted TCP connection to downgrade,
@@ -5385,11 +5471,7 @@ impl RemoteManager {
                             ));
                         }
                         let same_direction = existing.active.initiated_by_us() == initiated_by_us;
-                        let keep_existing = if !existing_live {
-                            // Never keep an already-closed or reader-draining dying socket
-                            // over a freshly verified connection (`GLM-BUG-11`).
-                            false
-                        } else if existing_transport == TransportKind::Tcp
+                        let keep_existing = if existing_transport == TransportKind::Tcp
                             && new_transport == TransportKind::Tls
                         {
                             // Deterministically prefer TLS over Plain TCP on both
@@ -5765,10 +5847,19 @@ impl RemoteManager {
                         drain_guard.mark_finished();
                         drop(drain_guard);
                     } else {
-                        drain_guard.handle.retire_writes();
+                        // `W2R7-B1`: Stop new writes and flush queued frames immediately,
+                        // but defer TCP FIN / TLS `close_notify` on `old_handle` until
+                        // `h` confirms the peer has installed `h` (or `old_handle` sees
+                        // peer EOF / bounded grace), preventing asymmetric `ReapOld`
+                        // teardown during normal dedup / TLS upgrade!
+                        drain_guard.handle.retire_writes_deferred_fin();
+                        let winner_h = Arc::clone(&h);
                         let grace = Duration::from_secs(2).min(sys.config().raf_handshake_timeout);
                         sys.handle().spawn(async move {
-                            drain_guard.handle.retire_writes_and_drain(grace).await;
+                            drain_guard
+                                .handle
+                                .retire_writes_and_drain_after_peer_install(&winner_h, grace)
+                                .await;
                             drain_guard.mark_finished();
                         });
                     }
@@ -5819,15 +5910,25 @@ impl RemoteManager {
                         drop(stream);
                         return Ok(h);
                     }
+                    let h_wait = Arc::clone(&h);
                     let join = sys.handle().spawn(async move {
                         let _guard = drain_guard;
                         use tokio::io::AsyncWriteExt;
-                        let deadline = tokio::time::Instant::now() + grace;
+                        let now = tokio::time::Instant::now();
+                        let deadline = now + grace;
+                        let fin_deadline = now + (grace / 2).min(Duration::from_millis(500));
                         let (mut read_half, mut write_half) = stream.into_split();
-                        let _ = tokio::time::timeout(grace, write_half.shutdown()).await;
+                        // `W2R7-B1`: Do NOT send TCP FIN on the losing duplicate stream
+                        // until `h_wait` confirms the peer has installed `h_wait` (or
+                        // bounded `fin_deadline`), preventing asymmetric disconnect when
+                        // the peer briefly installed this losing stream first!
+                        let mut fin_sent = false;
+                        if !h_wait.is_peer_confirmed_active() && !h_wait.is_closed() {
+                            let _ = h_wait.send_control_frame(&WireFrame::Ping { seq: 0 });
+                        }
                         loop {
-                            let remaining =
-                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            let now_loop = tokio::time::Instant::now();
+                            let remaining = deadline.saturating_duration_since(now_loop);
                             if remaining.is_zero()
                                 || sys_drain.is_shutting_down()
                                 || !mgr_drain.is_stream_drain_still_active(peer_node_id, drain_id)
@@ -5839,13 +5940,51 @@ impl RemoteManager {
                             {
                                 break;
                             }
-                            match tokio::time::timeout(
-                                remaining,
-                                decoder.read_next_frame(&mut read_half),
-                            )
-                            .await
+                            if !fin_sent
+                                && (h_wait.is_peer_confirmed_active()
+                                    || h_wait.is_closed()
+                                    || now_loop >= fin_deadline)
                             {
-                                Ok(Ok(Some(raw))) => {
+                                fin_sent = true;
+                                let _ = tokio::time::timeout(remaining, write_half.shutdown()).await;
+                                continue;
+                            }
+                            let read_opt = if !fin_sent {
+                                let fin_rem = fin_deadline
+                                    .saturating_duration_since(now_loop)
+                                    .min(remaining);
+                                tokio::select! {
+                                    biased;
+                                    res = decoder.read_next_frame(&mut read_half) => Some(res),
+                                    _ = h_wait.wait_peer_confirmed_active(fin_rem) => None,
+                                }
+                            } else {
+                                match tokio::time::timeout(
+                                    remaining,
+                                    decoder.read_next_frame(&mut read_half),
+                                )
+                                .await
+                                {
+                                    Ok(res) => Some(res),
+                                    Err(_) => break,
+                                }
+                            };
+                            let Some(read_res) = read_opt else {
+                                // `h_wait` confirmed active or `fin_rem` expired; loop back
+                                // to send half-close FIN outside `read_next_frame` borrow.
+                                if !fin_sent {
+                                    fin_sent = true;
+                                    let fin_rem = deadline
+                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    if !fin_rem.is_zero() {
+                                        let _ = tokio::time::timeout(fin_rem, write_half.shutdown())
+                                            .await;
+                                    }
+                                }
+                                continue;
+                            };
+                            match read_res {
+                                Ok(Some(raw)) => {
                                     // `W2-B11`, `W2R3-B12`, `SM-1a`: Re-check drain slot
                                     // and session id immediately before dispatching.
                                     if !mgr_drain
@@ -5893,7 +6032,7 @@ impl RemoteManager {
                                         Err(_) => break,
                                     }
                                 }
-                                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                                Ok(None) | Err(_) => break,
                             }
                         }
                     });
@@ -10768,5 +10907,507 @@ mod tests {
 
         sys_b.shutdown().await.unwrap();
         sys_c.shutdown().await.unwrap();
+    }
+
+    /// Wave 2 Pass-7 deterministic manager & boundary regressions:
+    /// - `W2R7-B1`: `retire_writes_deferred_fin()` stops new writes while holding
+    ///   TCP FIN back until `release_deferred_fin()`, and end-to-end `PromoteNew`
+    ///   bidirectional dedup preserves `session_id`, proxies, and watchers on BOTH
+    ///   peers with zero spurious `NodeDown`!
+    /// - `W2R7-B3`: `snapshot_routed_target_locked(target, has_active_direct_dial = true)`
+    ///   immediately fails routed `SystemServiceClient` waiters and cleans dead
+    ///   routed inbound link halves (removing inbound-only edges & stripping dead
+    ///   inbound halves from live `Connecting` edges) while preserving the active
+    ///   direct `Connecting` proxy/link.
+    /// - `W2R7-B7`: `RegistryServ::handle_inbound_request` enforces `ingress_session_id`
+    ///   so stale session replies cannot leak onto a live session.
+    #[tokio::test]
+    async fn w2r7_b1_b3_b7_deferred_fin_routed_dial_and_registry_session_regressions() {
+        use bytes::BytesMut;
+        use tokio::io::AsyncReadExt;
+
+        use crate::actor::Exit;
+        use crate::actor::lifecycle::allocate_node_monitor_id;
+        use crate::codec::{RemoteProtocol, WireDecode, WireEncode};
+        use crate::id::{ActorAddr, ActorId, ExportGeneration, VariantId};
+        use crate::protocol::stable_protocol_id;
+        use crate::remote::frame::RequestFrame;
+        use crate::remote::registry_serv::{
+            REGISTRY_SERV_CODEC_ID, REGISTRY_SERV_PROTOCOL_ID, REGISTRY_SERV_PROTOCOL_VERSION,
+            RegistryServ,
+        };
+
+        #[derive(Clone, Debug)]
+        enum W2R7Proto {
+            Ping(u32),
+        }
+
+        impl Protocol for W2R7Proto {
+            const WIRE_NAME: &'static str = "raf.test.w2r7.ping";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = ();
+
+            fn into_blocking_message(_: Payload<Self>, _: Option<RawReplyRoute>) {}
+
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+        }
+
+        impl RemoteProtocol for W2R7Proto {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                match msg {
+                    Self::Ping(v) => {
+                        v.wire_encode(dst, ctx)?;
+                        Ok(VariantId::new(1))
+                    }
+                }
+            }
+
+            fn decode_variant(
+                variant_id: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                Ok(Self::Ping(u32::wire_decode(src, ctx)?))
+            }
+
+            fn encode_reply_for_variant(
+                _variant_id: VariantId,
+                _reply: &dyn std::any::Any,
+                _dst: &mut BytesMut,
+                _ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                Err(ActorError::new(ErrorCode::ProtocolMismatch))
+            }
+        }
+
+        struct W2R7TrapActor {
+            exits: Arc<Mutex<Vec<Exit>>>,
+        }
+
+        impl Actor for W2R7TrapActor {
+            type Protocol = W2R7Proto;
+
+            fn on_linked_down(&mut self, _ctx: &mut Context<Self>, exit: Exit) {
+                self.exits.lock().unwrap().push(exit);
+            }
+        }
+
+        impl HandlerDispatch for W2R7TrapActor {
+            const IS_SYNC: bool = true;
+
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<W2R7Proto>,
+                _reply: Option<RawReplyRoute>,
+            ) {
+            }
+
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<W2R7Proto>,
+                _reply: Option<RawReplyRoute>,
+            ) {
+            }
+        }
+
+        // ── 1a. `W2R7-B1`: White-box proof that `retire_writes_deferred_fin()`
+        //    blocks new writes while withholding TCP FIN until `release_deferred_fin()`.
+        {
+            let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let laddr = listener.local_addr().unwrap();
+            let srv_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+            let cli = tokio::net::TcpStream::connect(laddr).await.unwrap();
+            let mut srv = srv_task.await.unwrap();
+            let handle = crate::remote::connection::ConnectionHandle::spawn(
+                sys.internal_view(),
+                NodeId::new(0x7001),
+                InstanceNonce::new(0x7001),
+                1,
+                true,
+                crate::remote::transport::TransportStream::Plain(cli),
+                FrameDecoder::new(64 * 1024),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _, _| {}),
+            );
+
+            handle.retire_writes_deferred_fin();
+            assert!(handle.is_writes_retired());
+            assert!(
+                handle
+                    .send_control_frame(&WireFrame::Ping { seq: 9 })
+                    .is_err()
+            );
+
+            // Peer MUST NOT observe TCP EOF while FIN is deferred!
+            let mut buf = [0u8; 16];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), srv.read(&mut buf))
+                    .await
+                    .is_err(),
+                "W2R7-B1: deferred FIN must not send TCP FIN before release_deferred_fin()"
+            );
+
+            // Releasing deferred FIN immediately delivers TCP EOF (`0 bytes`)!
+            handle.release_deferred_fin();
+            let n = tokio::time::timeout(Duration::from_secs(2), srv.read(&mut buf))
+                .await
+                .expect("W2R7-B1: peer must observe TCP FIN immediately after release_deferred_fin")
+                .unwrap();
+            assert_eq!(
+                n, 0,
+                "W2R7-B1: expected clean TCP EOF after release_deferred_fin"
+            );
+
+            handle.close();
+            sys.shutdown().await.unwrap();
+        }
+
+        // ── 1b. `W2R7-B1`: End-to-end `PromoteNew` reverse dedup (deterministic
+        //    `sys_b.node_id() < sys_a.node_id()`) preserves `session_id`, live
+        //    proxies, export watchers, and fires ZERO spurious `NodeDown` on BOTH nodes!
+        {
+            let mk_cfg = |nid: u64, nonce: u64| ActorSystemConfig {
+                node_id_generator: Some(DeterministicIdentityGenerator::new(nid, nonce).into_arc()),
+                ..Default::default()
+            };
+            // `sys_a` (NodeId 7202) dials `sys_b` (NodeId 7201) first; later
+            // `sys_b` dials `sys_a` -> `sys_b < sys_a` triggers `PromoteNew` on BOTH!
+            let sys_a = ActorSystem::new(mk_cfg(7202, 101)).unwrap();
+            let sys_b = ActorSystem::new(mk_cfg(7201, 202)).unwrap();
+            let ep_a = sys_a
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            let ep_b = sys_b
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+            let b_actor = sys_b
+                .spawn_ready(W2R7TrapActor {
+                    exits: Arc::new(Mutex::new(Vec::new())),
+                })
+                .await
+                .unwrap();
+            sys_b.publish(b_actor.clone(), ep_b).await.unwrap();
+
+            let proxy_b = sys_a
+                .remote_actor::<W2R7Proto>(ConnectConfig::tcp(ep_b.addr))
+                .await
+                .unwrap();
+            let pcb_b = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_existing(proxy_b.addr())
+                .expect("live proxy_b");
+            let conn_ab_old = sys_a
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+            let conn_ba_old = sys_b
+                .remote_manager()
+                .get_connection(sys_a.node_id())
+                .unwrap();
+            let sid_a_before = conn_ab_old.session_id().unwrap();
+            let sid_b_before = conn_ba_old.session_id().unwrap();
+
+            let nd_a = Arc::new(AtomicBool::new(false));
+            let nd_a_c = Arc::clone(&nd_a);
+            let mon_a = allocate_node_monitor_id();
+            sys_a.register_node_monitor(
+                mon_a,
+                sys_b.node_id(),
+                Box::new(move |_| nd_a_c.store(true, Ordering::SeqCst)),
+            );
+            let nd_b = Arc::new(AtomicBool::new(false));
+            let nd_b_c = Arc::clone(&nd_b);
+            let mon_b = allocate_node_monitor_id();
+            sys_b.register_node_monitor(
+                mon_b,
+                sys_a.node_id(),
+                Box::new(move |_| nd_b_c.store(true, Ordering::SeqCst)),
+            );
+
+            // Trigger preferred `B -> A` dial (`PromoteNew` on both A and B).
+            assert_eq!(
+                sys_b.connect(ConnectConfig::tcp(ep_a.addr)).await.unwrap(),
+                sys_a.node_id()
+            );
+            let conn_ab_new = sys_a
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+            let conn_ba_new = sys_b
+                .remote_manager()
+                .get_connection(sys_a.node_id())
+                .unwrap();
+            conn_ab_new
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+            conn_ba_new
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                conn_ab_new.session_id().unwrap(),
+                sid_a_before,
+                "W2R7-B1: PromoteNew dedup must preserve A's session_id"
+            );
+            assert_eq!(
+                conn_ba_new.session_id().unwrap(),
+                sid_b_before,
+                "W2R7-B1: PromoteNew dedup must preserve B's session_id"
+            );
+            assert!(
+                !nd_a.load(Ordering::SeqCst),
+                "W2R7-B1: zero spurious NodeDown on A"
+            );
+            assert!(
+                !nd_b.load(Ordering::SeqCst),
+                "W2R7-B1: zero spurious NodeDown on B"
+            );
+            assert!(
+                !pcb_b.is_closed_fast(),
+                "W2R7-B1: proxy_b must remain live across PromoteNew"
+            );
+            assert_eq!(
+                sys_b
+                    .remote_manager()
+                    .export_table()
+                    .export_gen_and_has_watcher_for_test(b_actor.addr().actor_id, sys_a.node_id()),
+                Some((ExportGeneration::INITIAL, true)),
+                "W2R7-B1: export watcher on B must remain intact across PromoteNew"
+            );
+
+            sys_a.demonitor_node(mon_a);
+            sys_b.demonitor_node(mon_b);
+            drop(proxy_b);
+            sys_a.shutdown().await.unwrap();
+            sys_b.shutdown().await.unwrap();
+        }
+
+        // ── 2. `W2R7-B3` & `W2R7-B7`:
+        //    (a) `remove_route` with active direct `connecting_nodes` dial fails
+        //        routed `service_waiters`, removes inbound-only routed links, and
+        //        strips dead routed inbound halves from `Connecting` edges while
+        //        preserving the active `Connecting` outbound proxy/link.
+        //    (b) `RegistryServ::handle_inbound_request` with stale `ingress_session_id`
+        //        does not deliver replies onto the live session.
+        {
+            let cfg = ActorSystemConfig {
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            let sys_a = ActorSystem::new(cfg.clone()).unwrap();
+            let sys_b = ActorSystem::new(cfg).unwrap();
+            let ep_a = sys_a
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            let ep_b = sys_b
+                .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+            let _ = sys_a.connect(ConnectConfig::tcp(ep_b.addr)).await.unwrap();
+
+            let target_x = NodeId::new(0x0077_7701);
+            sys_a.add_route(target_x, sys_b.node_id()).unwrap();
+
+            let a1_exits = Arc::new(Mutex::new(Vec::new()));
+            let a1 = sys_a
+                .spawn_ready(W2R7TrapActor {
+                    exits: Arc::clone(&a1_exits),
+                })
+                .await
+                .unwrap();
+            sys_a
+                .publish_named("w2r7_a1", a1.clone(), ep_a)
+                .await
+                .unwrap();
+
+            let a2_exits = Arc::new(Mutex::new(Vec::new()));
+            let a2 = sys_a
+                .spawn_ready(W2R7TrapActor {
+                    exits: Arc::clone(&a2_exits),
+                })
+                .await
+                .unwrap();
+            sys_a
+                .publish_named("w2r7_a2", a2.clone(), ep_a)
+                .await
+                .unwrap();
+
+            let conn_ab = sys_a
+                .remote_manager()
+                .get_connection(sys_b.node_id())
+                .unwrap();
+            let relay_ing = Some((sys_b.node_id(), conn_ab.peer_nonce(), conn_ab.session_id()));
+            let sessions_a = sys_a.remote_manager().link_sessions();
+
+            // Install inbound-only routed link edge on `a1`:
+            sessions_a.handle_inbound_establish(
+                &sys_a,
+                target_x,
+                None,
+                relay_ing,
+                None,
+                ActorId::new(901),
+                a1.addr().actor_id,
+                ExportGeneration::INITIAL,
+            );
+            // Install routed inbound edge on `a2`, then attach a live `Connecting`
+            // outbound proxy on the same edge!
+            sessions_a.handle_inbound_establish(
+                &sys_a,
+                target_x,
+                None,
+                relay_ing,
+                None,
+                ActorId::new(902),
+                a2.addr().actor_id,
+                ExportGeneration::INITIAL,
+            );
+            let wire_x2 = crate::codec::WireActorRef {
+                addr: ActorAddr::new(target_x, ActorId::new(902)),
+                protocol_id: W2R7Proto::PROTOCOL_ID,
+                export_gen: ExportGeneration::INITIAL,
+                endpoint: ep_b,
+                advertised_host: None,
+            };
+            let (proxy_x2, _) = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_or_create_connecting_proxy::<W2R7Proto>(
+                    &sys_a,
+                    wire_x2,
+                    W2R7Proto::encode_variant,
+                )
+                .unwrap();
+            let pcb_x2 = sys_a
+                .remote_manager()
+                .proxy_registry()
+                .get_existing(proxy_x2.addr())
+                .unwrap();
+            sessions_a.establish_outbound(&a2.local_weak_header(), &pcb_x2);
+            assert_eq!(sessions_a.len(), 2);
+
+            // Register a routed `SystemServiceClient` waiter for `target_x`:
+            let (_msg_id, waiter) = sys_a
+                .remote_manager()
+                .service_client
+                .register_waiter(&sys_a, target_x, None, ActorId::REGISTRY_SERV)
+                .unwrap();
+
+            // Mark an active direct lazy dial for `target_x` and remove the route:
+            sys_a
+                .remote_manager()
+                .connecting_nodes
+                .lock()
+                .unwrap()
+                .insert(target_x, 7777);
+            assert!(sys_a.remove_route(target_x));
+
+            // 1) Routed `service_waiter` MUST fail immediately with `NoRouteToReceivingNode`!
+            let waiter_err = tokio::time::timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect(
+                    "W2R7-B3: routed service_waiter must not strand when active direct dial exists",
+                )
+                .unwrap_err();
+            assert_eq!(waiter_err.code, ErrorCode::NoRouteToReceivingNode);
+
+            // 2) Inbound-only routed link edge on `a1` MUST be removed and emit `Exit`!
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while a1_exits.lock().unwrap().is_empty() && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(a1_exits.lock().unwrap().len(), 1);
+            assert_eq!(
+                sessions_a.len(),
+                1,
+                "W2R7-B3: inbound-only routed edge must be removed, leaving only a2's Connecting outbound edge"
+            );
+
+            // 3) Live `Connecting` outbound proxy `pcb_x2` MUST remain alive with zero `Exit`!
+            assert!(!pcb_x2.is_closed_fast());
+            assert!(a2_exits.lock().unwrap().is_empty());
+
+            sys_a
+                .remote_manager()
+                .connecting_nodes
+                .lock()
+                .unwrap()
+                .remove(&target_x);
+            drop(proxy_x2);
+
+            // (b) `W2R7-B7`: `RegistryServ::handle_inbound_request` with stale
+            //     `ingress_session_id` MUST NOT emit a reply onto live `sys_b -> sys_a`!
+            let conn_ba = sys_b
+                .remote_manager()
+                .get_connection(sys_a.node_id())
+                .unwrap();
+            let stale_sid = conn_ba.session_id().unwrap().wrapping_add(444);
+            let (reg_msg_id, reg_waiter) = sys_a
+                .remote_manager()
+                .service_client
+                .register_waiter(
+                    &sys_a,
+                    sys_b.node_id(),
+                    Some(conn_ab.peer_nonce()),
+                    ActorId::REGISTRY_SERV,
+                )
+                .unwrap();
+            RegistryServ::handle_inbound_request(
+                &sys_b,
+                sys_a.node_id(),
+                Some(conn_ba.peer_nonce()),
+                Some(stale_sid),
+                RequestFrame {
+                    source_actor: Some(ActorId::REGISTRY_SERV),
+                    dest_actor: ActorId::REGISTRY_SERV,
+                    export_gen: ExportGeneration::INITIAL,
+                    protocol_id: REGISTRY_SERV_PROTOCOL_ID,
+                    protocol_version: REGISTRY_SERV_PROTOCOL_VERSION,
+                    codec_id: REGISTRY_SERV_CODEC_ID,
+                    variant_id: VariantId::new(1),
+                    message_id: reg_msg_id,
+                    priority: Priority::High,
+                    payload: Bytes::new(),
+                },
+            );
+            conn_ba
+                .measure_ping_rtt(Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), reg_waiter)
+                    .await
+                    .is_err(),
+                "W2R7-B7: stale ingress_session_id in RegistryServ::handle_inbound_request must not leak reply onto live session"
+            );
+
+            sys_a.shutdown().await.unwrap();
+            sys_b.shutdown().await.unwrap();
+        }
     }
 }

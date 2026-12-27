@@ -44,9 +44,16 @@ const CONFIRMED_CANCELLED: u8 = 2;
 
 /// Bit-packed lifecycle + active-enqueuer word eliminating Dekker races and
 /// `SeqCst` enqueue RMWs on `ConnectionHandle`.
+/// - `CONN_CLOSED_BIT`: socket is permanently closed; all queues sealed.
+/// - `CONN_RETIRED_BIT`: graceful write retirement; new writes rejected,
+///   queued frames flush onto the wire.
+/// - `CONN_FIN_DEFERRED_BIT`: while set alongside `CONN_RETIRED_BIT`, the
+///   writer flushes queued frames but defers `write_half.shutdown()` (TCP FIN /
+///   TLS `close_notify`) until `release_deferred_fin()` (`W2R7-B1`).
+const CONN_FIN_DEFERRED_BIT: usize = 1usize << (usize::BITS - 3);
 const CONN_RETIRED_BIT: usize = 1usize << (usize::BITS - 2);
 const CONN_CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
-const CONN_ENQ_MASK: usize = CONN_RETIRED_BIT - 1;
+const CONN_ENQ_MASK: usize = CONN_FIN_DEFERRED_BIT - 1;
 
 type ConfirmedControlItem = (Bytes, Arc<AtomicU8>, oneshot::Sender<Result<(), ()>>);
 
@@ -222,6 +229,11 @@ pub(crate) struct ConnectionHandle {
     /// A user decoder may still be running on a blocking worker at this point.
     reader_drained: AtomicBool,
     reader_drained_notify: Notify,
+    /// Set to `true` once `run_reader_loop` receives its first valid post-handshake
+    /// frame (including `Ping`/`Pong`) from the peer, proving the peer has installed
+    /// this connection handle into `peers` (`W2R7-B1`).
+    peer_confirmed_active: AtomicBool,
+    peer_confirmed_notify: Notify,
     #[cfg(test)]
     ping_probes: Mutex<HashMap<u64, (Instant, oneshot::Sender<Duration>)>>,
     #[cfg(test)]
@@ -315,6 +327,8 @@ impl ConnectionHandle {
                 .map(|_| Arc::new(OffloadShared::default())),
             reader_drained: AtomicBool::new(false),
             reader_drained_notify: Notify::new(),
+            peer_confirmed_active: AtomicBool::new(false),
+            peer_confirmed_notify: Notify::new(),
             #[cfg(test)]
             ping_probes: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -473,10 +487,44 @@ impl ConnectionHandle {
         (self.lifecycle_and_enq.load(Ordering::Acquire) & (CONN_RETIRED_BIT | CONN_CLOSED_BIT)) != 0
     }
 
+    /// Returns `true` iff `run_reader_loop` has already observed at least one
+    /// valid post-handshake frame from the peer on this connection (`W2R7-B1`).
     #[inline]
-    fn is_retired_and_quiescent(&self) -> bool {
+    pub(crate) fn is_peer_confirmed_active(&self) -> bool {
+        self.peer_confirmed_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_peer_confirmed_active(&self) {
+        self.peer_confirmed_active.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.peer_confirmed_notify.notify_waiters();
+    }
+
+    /// Waits up to `budget` for the peer to confirm it has installed this
+    /// connection (via any inbound post-handshake frame), or until this handle
+    /// closes or the local system shuts down (`W2R7-B1`).
+    pub(crate) async fn wait_peer_confirmed_active(&self, budget: Duration) {
+        if self.is_peer_confirmed_active() || self.is_closed() || self.sys.is_fully_shutdown() {
+            return;
+        }
+        let notified = self.peer_confirmed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // ARM64 Dekker fence paired with `mark_peer_confirmed_active()` / `close()`.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.is_peer_confirmed_active() || self.is_closed() || self.sys.is_fully_shutdown() {
+            return;
+        }
+        let _ = tokio::time::timeout(budget, notified).await;
+    }
+
+    #[inline]
+    fn is_retired_and_quiescent_for_fin(&self) -> bool {
         let st = self.lifecycle_and_enq.load(Ordering::Acquire);
-        (st & CONN_RETIRED_BIT) != 0 && (st & CONN_ENQ_MASK) == 0
+        (st & CONN_RETIRED_BIT) != 0
+            && (st & CONN_FIN_DEFERRED_BIT) == 0
+            && (st & CONN_ENQ_MASK) == 0
     }
 
     /// Sends a wire `Ping` frame and resolves with the measured round-trip
@@ -1080,7 +1128,13 @@ impl ConnectionHandle {
     pub(crate) fn retire_writes(&self) {
         let mut cur = self.lifecycle_and_enq.load(Ordering::Acquire);
         loop {
-            if (cur & (CONN_CLOSED_BIT | CONN_RETIRED_BIT)) != 0 {
+            if (cur & CONN_CLOSED_BIT) != 0 {
+                return;
+            }
+            if (cur & CONN_RETIRED_BIT) != 0 {
+                if (cur & CONN_FIN_DEFERRED_BIT) != 0 {
+                    self.release_deferred_fin();
+                }
                 return;
             }
             match self.lifecycle_and_enq.compare_exchange_weak(
@@ -1101,13 +1155,91 @@ impl ConnectionHandle {
         }
     }
 
-    /// Retires outbound writes (half-close FIN after flushing queued frames),
-    /// waits up to `grace` for `run_reader_loop` (including any in-flight
-    /// `OrderedOffloadRouter::drain_all()`) to observe peer EOF and finish
-    /// draining naturally, then revokes any still-running offloads and forces
-    /// full local close (`W2-B11`, `W2R5-B1`).
+    /// Retires outbound writes immediately (blocking new enqueues and flushing
+    /// all already-queued frames onto the wire) while deferring TCP FIN / TLS
+    /// `close_notify` until `release_deferred_fin()` (`W2R7-B1`).
+    pub(crate) fn retire_writes_deferred_fin(&self) {
+        let mut cur = self.lifecycle_and_enq.load(Ordering::Acquire);
+        loop {
+            if (cur & (CONN_CLOSED_BIT | CONN_RETIRED_BIT)) != 0 {
+                return;
+            }
+            match self.lifecycle_and_enq.compare_exchange_weak(
+                cur,
+                cur | CONN_RETIRED_BIT | CONN_FIN_DEFERRED_BIT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    self.write_space.notify_closed();
+                    self.writer_wake.notify_waiters();
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Releases a deferred half-close FIN so `run_writer_loop` emits TCP FIN /
+    /// TLS `close_notify` once all queued frames are flushed (`W2R7-B1`).
+    pub(crate) fn release_deferred_fin(&self) {
+        let prev = self
+            .lifecycle_and_enq
+            .fetch_and(!CONN_FIN_DEFERRED_BIT, Ordering::AcqRel);
+        if (prev & CONN_FIN_DEFERRED_BIT) != 0 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.writer_wake.notify_waiters();
+        }
+    }
+
+    /// Retires outbound writes while deferring TCP FIN until `winner` confirms
+    /// the peer has installed the replacement socket (or `self` already sees
+    /// peer EOF / bounded `grace/2`), then releases FIN and drains until
+    /// `is_reader_drained()` or `grace` (`W2-B11`, `W2R5-B1`, `W2R7-B1`).
+    pub(crate) async fn retire_writes_and_drain_after_peer_install(
+        &self,
+        winner: &Arc<ConnectionHandle>,
+        grace: Duration,
+    ) {
+        self.retire_writes_deferred_fin();
+        let deadline = tokio::time::Instant::now() + grace;
+        if !self.is_reader_drained()
+            && !self.is_closed()
+            && !winner.is_peer_confirmed_active()
+            && !winner.is_closed()
+            && !self.sys.is_fully_shutdown()
+        {
+            // Prompt the peer's reader loop on `winner` to echo `Pong(0)` as
+            // soon as the peer finishes installing `winner` into `peers`.
+            let _ = winner.send_control_frame(&WireFrame::Ping { seq: 0 });
+            let fin_wait = (grace / 2).min(Duration::from_millis(500));
+            let close_notified = self.close_wake.notified();
+            tokio::pin!(close_notified);
+            close_notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !self.is_closed() && !self.is_reader_drained() && !winner.is_peer_confirmed_active()
+            {
+                tokio::select! {
+                    biased;
+                    _ = close_notified => {}
+                    _ = self.wait_reader_drained(fin_wait) => {}
+                    _ = winner.wait_peer_confirmed_active(fin_wait) => {}
+                }
+            }
+        }
+        self.release_deferred_fin();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.drain_reader_until_close(remaining).await;
+    }
+
+    #[cfg(test)]
     pub(crate) async fn retire_writes_and_drain(&self, grace: Duration) {
         self.retire_writes();
+        self.drain_reader_until_close(grace).await;
+    }
+
+    async fn drain_reader_until_close(&self, grace: Duration) {
         if self.is_reader_drained() {
             self.close();
             return;
@@ -1132,7 +1264,9 @@ impl ConnectionHandle {
             self.close();
             return;
         }
-        let _ = tokio::time::timeout(grace, notified).await;
+        if !grace.is_zero() {
+            let _ = tokio::time::timeout(grace, notified).await;
+        }
         if !self.is_reader_drained() {
             // `W2R5-B1`: Cancel any still-draining offloads BEFORE returning
             // and dropping `RetiredDrainGuard` so offloaded frames cannot keep
@@ -1168,6 +1302,7 @@ impl ConnectionHandle {
             self.write_space.notify_closed();
             self.writer_wake.notify_waiters();
             self.close_wake.notify_waiters();
+            self.peer_confirmed_notify.notify_waiters();
         }
     }
 
@@ -1247,7 +1382,10 @@ impl Drop for EnqueueGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         let prev = self.0.lifecycle_and_enq.fetch_sub(1, Ordering::AcqRel);
-        if (prev & CONN_ENQ_MASK) == 1 && (prev & CONN_RETIRED_BIT) != 0 {
+        if (prev & CONN_ENQ_MASK) == 1
+            && (prev & CONN_RETIRED_BIT) != 0
+            && (prev & CONN_FIN_DEFERRED_BIT) == 0
+        {
             std::sync::atomic::fence(Ordering::SeqCst);
             self.0.writer_wake.notify_one();
         }
@@ -1823,11 +1961,12 @@ async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: Transpor
             fail_all_confirmations(&handle, &mut pending_confirmations);
             return;
         }
-        if handle.is_retired_and_quiescent() && !handle.has_outbound() {
+        if handle.is_retired_and_quiescent_for_fin() && !handle.has_outbound() {
             // Half-close write retirement: all previously queued and in-flight
-            // enqueuing frames have been flushed onto the wire; send bounded
-            // TCP FIN / TLS close_notify while leaving `run_reader_loop` open
-            // to drain peer responses until EOF!
+            // enqueuing frames have been flushed onto the wire and any deferred
+            // FIN gate (`W2R7-B1`) has been released; send bounded TCP FIN /
+            // TLS close_notify while leaving `run_reader_loop` open to drain
+            // peer responses until EOF!
             let shutdown_budget = Duration::from_secs(2).min(write_timeout);
             let _ = tokio::time::timeout(shutdown_budget, write_half.shutdown()).await;
             return;
@@ -1852,7 +1991,7 @@ async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: Transpor
             tokio::task::yield_now().await;
             continue;
         }
-        if handle.is_retired_and_quiescent() {
+        if handle.is_retired_and_quiescent_for_fin() {
             handle.writer_sleeping.swap(false, Ordering::AcqRel);
             continue;
         }
@@ -2573,6 +2712,9 @@ async fn run_reader_loop(
                     Ok(Some(first_raw)) => {
                         // SPEC §12.2: ANY valid inbound frame refreshes `last_seen`!
                         last_seen_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        if !handle.peer_confirmed_active.load(Ordering::Relaxed) {
+                            handle.mark_peer_confirmed_active();
+                        }
 
                         let mut current_raw = Some(first_raw);
                         let mut burst_count = 0usize;

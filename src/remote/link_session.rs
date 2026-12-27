@@ -383,6 +383,28 @@ impl LinkSessionState {
 pub(crate) struct RemovedPeerLinks {
     edges: Vec<(LinkEdgeKey, LinkEdgeEntry, Option<u64>)>,
     detach_hooks: Vec<(LocalWeakHeader, AttachmentId)>,
+    /// Upgraded proxy handles checked while holding `state` (and `peers`) so
+    /// their `Arc` drops always happen outside all locks (`W2R7-B3`).
+    drop_proxies: Vec<Arc<ProxyControlBlock>>,
+}
+
+/// Returns `true` if `existing` has a direct inbound link pinned to an
+/// incarnation/session that disagrees with `proxy`'s bound direct session
+/// (`SM-5`, `W2R7-B4`), preventing cross-incarnation or cross-session grafting.
+#[inline]
+fn inbound_session_mismatches_proxy(existing: &LinkEdgeEntry, proxy: &ProxyControlBlock) -> bool {
+    let Some(in_n) = existing.inbound_nonce else {
+        return false;
+    };
+    let Some(out_n) = proxy.bound_peer_nonce() else {
+        return false;
+    };
+    in_n != out_n
+        || existing.inbound_session_id.is_some_and(|in_sid| {
+            proxy
+                .bound_peer_session_id()
+                .is_some_and(|out_sid| in_sid != out_sid)
+        })
 }
 
 fn insert_edge_locked(
@@ -767,15 +789,12 @@ impl LinkSessionTable {
             if let Some(existing) = st.edges.get_mut(&key) {
                 match &existing.proxy {
                     None => {
-                        // `SM-5`: Never graft a closed proxy OR a proxy bound to a
-                        // different direct peer incarnation onto an existing live
-                        // inbound-only edge!
+                        // `SM-5` & `W2R7-B4`: Never graft a closed proxy OR a proxy
+                        // bound to a different direct peer incarnation/session onto an
+                        // existing live inbound-only edge!
                         if proxy.is_closed_fast() {
                             OutboundInsertResult::ProxyClosed
-                        } else if let (Some(in_n), Some(out_n)) =
-                            (existing.inbound_nonce, proxy.bound_peer_nonce())
-                            && in_n != out_n
-                        {
+                        } else if inbound_session_mismatches_proxy(existing, proxy) {
                             OutboundInsertResult::IncarnationMismatch
                         } else {
                             // Bidirectional LinkEstablish collision: inbound edge arrived
@@ -812,10 +831,7 @@ impl LinkSessionTable {
                                 if proxy.is_closed_fast() {
                                     drop_outside_lock = old_pcb;
                                     OutboundInsertResult::ProxyClosed
-                                } else if let (Some(in_n), Some(out_n)) =
-                                    (existing.inbound_nonce, proxy.bound_peer_nonce())
-                                    && in_n != out_n
-                                {
+                                } else if inbound_session_mismatches_proxy(existing, proxy) {
                                     drop_outside_lock = old_pcb;
                                     OutboundInsertResult::IncarnationMismatch
                                 } else {
@@ -1906,12 +1922,107 @@ impl LinkSessionTable {
         RemovedPeerLinks {
             edges,
             detach_hooks,
+            drop_proxies: Vec::new(),
+        }
+    }
+
+    /// Removes dead routed inbound link halves (`is_inbound() && inbound_nonce.is_none()`)
+    /// for `peer_node` while preserving live `Connecting` outbound link halves
+    /// during an active direct lazy dial (`W2R7-B3`).
+    ///
+    /// Called strictly AFTER `take_non_connecting_for_peer_and_seal` while
+    /// holding `RemoteManager::peers` so already-sealed `Routed` proxies are
+    /// cleanly removed together with their routed inbound halves while live
+    /// `Connecting` proxies keep their outbound half with the dead inbound half
+    /// stripped.
+    pub(crate) fn take_routed_inbound_for_peer(&self, peer_node: NodeId) -> RemovedPeerLinks {
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let mut drop_proxies = Vec::new();
+        let mut detach_hooks = Vec::new();
+        let mut edges = Vec::new();
+        let peer_now_empty = if let Some((peer_set, peer_peak)) = st.peer_edges.get_mut(&peer_node)
+        {
+            peer_set.retain(|&(remote_actor, local_actor)| {
+                let k = LinkEdgeKey {
+                    peer_node,
+                    remote_actor,
+                    local_actor,
+                };
+                let Entry::Occupied(mut occ) = st.edges.entry(k) else {
+                    return false;
+                };
+                let e = occ.get();
+                if !e.is_inbound() || e.inbound_nonce.is_some() {
+                    return true;
+                }
+                let live_connecting_outbound = match e.proxy.as_ref() {
+                    Some(w) => match w.upgrade() {
+                        Some(pcb) => {
+                            let keep = !pcb.is_closed_fast();
+                            drop_proxies.push(pcb);
+                            keep
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                if live_connecting_outbound {
+                    let e_mut = occ.get_mut();
+                    e_mut.inbound_export_gen = None;
+                    e_mut.inbound_nonce = None;
+                    e_mut.inbound_session_id = None;
+                    e_mut.inbound_seq = 0;
+                    true
+                } else {
+                    let entry = occ.remove();
+                    if let Some(set) = st.local_edges.get_mut(&local_actor)
+                        && set.remove(&(peer_node, remote_actor))
+                        && set.is_empty()
+                    {
+                        st.local_edges.remove(&local_actor);
+                        if let Some(slot) = st.hooks.remove(&local_actor)
+                            && let Some(att_id) = slot.attachment_id
+                        {
+                            detach_hooks.push((slot.local_header, att_id));
+                        }
+                    }
+                    let seq = entry
+                        .local_header
+                        .record_queued_linked_exit(ActorAddr::new(peer_node, remote_actor));
+                    edges.push((k, entry, seq));
+                    false
+                }
+            });
+            if peer_set.is_empty() {
+                true
+            } else {
+                if *peer_peak > 256 && peer_set.len().saturating_mul(4) < *peer_peak {
+                    let target = peer_set.len().saturating_mul(2);
+                    peer_set.shrink_to(target);
+                    *peer_peak = target;
+                }
+                false
+            }
+        } else {
+            false
+        };
+        if peer_now_empty {
+            st.peer_edges.remove(&peer_node);
+        }
+        st.maybe_shrink_maps();
+        RemovedPeerLinks {
+            edges,
+            detach_hooks,
+            drop_proxies,
         }
     }
 
     /// Dispatches `Exit { reason: RemoteLinkUnreachable }` and detaches any
-    /// orphaned termination hooks for link edges removed via [`Self::take_for_peer`].
+    /// orphaned termination hooks for link edges removed via [`Self::take_for_peer`]
+    /// or [`Self::take_routed_inbound_for_peer`].
     pub(crate) fn dispatch_peer_disconnected(affected: RemovedPeerLinks) {
+        drop(affected.drop_proxies);
         detach_hooks_unlocked(affected.detach_hooks);
         for (key, entry, seq) in affected.edges {
             if let Some(pcb) = entry.proxy.and_then(|w| w.upgrade()) {
@@ -5735,5 +5846,134 @@ mod tests {
             sys_a.shutdown().await.unwrap();
             sys_b.shutdown().await.unwrap();
         }
+    }
+
+    /// `W2R7-B4`: `establish_outbound_impl` (`SM-5`) MUST reject grafting a live
+    /// proxy bound to the SAME `InstanceNonce` but a DIFFERENT `session_id` onto
+    /// an active inbound-only edge, keeping the live inbound edge intact and
+    /// delivering `Exit(RemoteLinkUnreachable)` without stranding any orphan links.
+    #[tokio::test]
+    async fn w2r7_b4_sm5_rejects_same_nonce_different_session_grafting() {
+        use crate::config::ConnectConfig;
+        use crate::remote::link_session::LinkEdgeKey;
+
+        let sys_a = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let sys_b = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let ep_a = sys_a
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let ep_b = sys_b
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+
+        let a_exits = Arc::new(Mutex::new(Vec::new()));
+        let a_actor = sys_a
+            .spawn_ready(TrappingActor {
+                exits: Arc::clone(&a_exits),
+            })
+            .await
+            .unwrap();
+        sys_a.publish(a_actor.clone(), ep_a).await.unwrap();
+        let a_hdr = a_actor.local_weak_header();
+
+        let b_actor = sys_b
+            .spawn_ready(TrappingActor {
+                exits: Arc::new(Mutex::new(Vec::new())),
+            })
+            .await
+            .unwrap();
+        sys_b.publish(b_actor.clone(), ep_b).await.unwrap();
+
+        let proxy_b = sys_a
+            .remote_actor::<LinkProto>(ConnectConfig::tcp(ep_b.addr))
+            .await
+            .unwrap();
+        let wire_b = sys_a
+            .remote_manager()
+            .proxy_registry()
+            .get_existing(proxy_b.addr())
+            .unwrap()
+            .wire_actor_ref();
+        let conn_ab = sys_a
+            .remote_manager()
+            .get_connection(sys_b.node_id())
+            .unwrap();
+        let live_sid = conn_ab.session_id().unwrap();
+        let sessions_a = sys_a.remote_manager().link_sessions();
+
+        // Install a live Session-S1 inbound-only edge on A.
+        sessions_a.handle_inbound_establish(
+            &sys_a,
+            sys_b.node_id(),
+            Some(conn_ab.peer_nonce()),
+            None,
+            Some(live_sid),
+            b_actor.addr().actor_id,
+            a_actor.addr().actor_id,
+            ExportGeneration::INITIAL,
+        );
+
+        // Allocate a standalone live proxy bound to the SAME `InstanceNonce`
+        // (`conn_ab.peer_nonce()`) but a DIFFERENT `session_id`!
+        let (stale_ref, _) = sys_a
+            .remote_manager()
+            .proxy_registry()
+            .get_or_create_connecting_proxy::<LinkProto>(
+                &sys_a,
+                crate::codec::WireActorRef {
+                    export_gen: ExportGeneration::INITIAL.next(),
+                    ..wire_b
+                },
+                LinkProto::encode_variant,
+            )
+            .unwrap();
+        let stale_pcb = sys_a
+            .remote_manager()
+            .proxy_registry()
+            .get_existing(stale_ref.addr())
+            .unwrap();
+        stale_pcb.set_bound_session_for_test(conn_ab.peer_nonce(), Some(live_sid.wrapping_add(1)));
+        assert!(!stale_pcb.is_closed_fast());
+
+        sessions_a.establish_outbound(&a_hdr, &stale_pcb);
+
+        {
+            let st = sessions_a.inner.state.lock().unwrap();
+            let e = st
+                .edges
+                .get(&LinkEdgeKey {
+                    peer_node: sys_b.node_id(),
+                    remote_actor: b_actor.addr().actor_id,
+                    local_actor: a_actor.addr().actor_id,
+                })
+                .expect("W2R7-B4: live Session-S1 inbound edge must remain intact");
+            assert!(
+                e.proxy.is_none(),
+                "W2R7-B4: proxy with mismatched session_id (same nonce) must not graft onto live inbound edge"
+            );
+            assert_eq!(e.inbound_session_id, Some(live_sid));
+        }
+        assert_eq!(
+            stale_pcb.link_count(),
+            0,
+            "W2R7-B4: rejected cross-session proxy must accumulate zero orphan links"
+        );
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while a_exits.lock().unwrap().is_empty() && tokio::time::Instant::now() < dl {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(a_exits.lock().unwrap().len(), 1);
+        assert_eq!(
+            a_exits.lock().unwrap()[0].reason,
+            ExitReason::RemoteLinkUnreachable
+        );
+
+        drop(stale_pcb);
+        drop(stale_ref);
+        drop(proxy_b);
+        sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
     }
 }

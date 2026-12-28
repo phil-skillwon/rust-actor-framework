@@ -4151,19 +4151,50 @@ impl RemoteManager {
                         return;
                     }
                     if let Some(dest_actor) = req.source_actor {
-                        let _ = self.send_control_frame_or_routed_session(
-                            sys,
-                            peer,
-                            peer_nonce,
-                            ingress_session_id,
-                            &WireFrame::ResponseErr(ResponseErrFrame {
+                        let stripped_code = match &err {
+                            RequestError::Failed(ae) if ae.message.is_some() => Some(ae.code),
+                            _ => None,
+                        };
+                        let frame = WireFrame::ResponseErr(ResponseErrFrame {
+                            source_actor: Some(req.dest_actor),
+                            dest_actor,
+                            message_id: req.message_id,
+                            priority: req.priority,
+                            error: err,
+                        });
+                        // `CW-B1`: Symmetric with `RemoteReplySink::send_err`
+                        // (`W2R2-B17`) and `RegistryServ`/`SpawnServ` (`W3R4-B1`):
+                        // if a decode/protocol error carries an oversized
+                        // diagnostic message exceeding `max_frame_size` (or
+                        // `max_frame_size - 23` routed), retry once with the
+                        // diagnostic text stripped so the requester fails fast
+                        // instead of hanging until request timeout.
+                        if self
+                            .send_control_frame_or_routed_session(
+                                sys,
+                                peer,
+                                peer_nonce,
+                                ingress_session_id,
+                                &frame,
+                            )
+                            .is_err()
+                            && let Some(code) = stripped_code
+                        {
+                            let stripped = WireFrame::ResponseErr(ResponseErrFrame {
                                 source_actor: Some(req.dest_actor),
                                 dest_actor,
                                 message_id: req.message_id,
                                 priority: req.priority,
-                                error: err,
-                            }),
-                        );
+                                error: RequestError::Failed(ActorError::new(code)),
+                            });
+                            let _ = self.send_control_frame_or_routed_session(
+                                sys,
+                                peer,
+                                peer_nonce,
+                                ingress_session_id,
+                                &stripped,
+                            );
+                        }
                     }
                 };
 
@@ -13076,5 +13107,235 @@ mod tests {
         drop(proxy_routed);
         conn_live.close();
         sys_a.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cw_b1_inbound_request_bounce_err_strips_oversized_diagnostic_direct_and_routed() {
+        use crate::actor::{Actor, Context, HandlerDispatch};
+        use crate::codec::{DecodeCtx, EncodeCtx, RemoteProtocol, WireDecode, WireEncode};
+        use crate::config::{ActorSystemConfig, ListenConfig};
+        use crate::id::{
+            ApplicationId, CodecId, DeterministicIdentityGenerator, ProtocolId, ProtocolVersion,
+            VariantId,
+        };
+        use crate::protocol::{Payload, Protocol, RequestMessage, stable_protocol_id};
+        use crate::request::promise::RawReplyRoute;
+        use bytes::BytesMut;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        #[derive(Clone, Debug)]
+        struct ProbeReq(u32);
+        #[derive(Clone, Debug)]
+        enum BounceProto {
+            Probe(ProbeReq),
+        }
+        impl Protocol for BounceProto {
+            const WIRE_NAME: &'static str = "raf.test.manager.cw_b1.bounce";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Probe(ProbeReq(0)),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+            fn is_request_variant(&self) -> Option<bool> {
+                Some(true)
+            }
+        }
+        impl RequestMessage<BounceProto> for ProbeReq {
+            type Reply = u32;
+            const VARIANT_ID: VariantId = VariantId::new(1);
+            fn into_protocol(self) -> BounceProto {
+                BounceProto::Probe(self)
+            }
+            fn decode_remote_reply(
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<u32, ActorError> {
+                u32::wire_decode(src, ctx)
+            }
+        }
+        impl RemoteProtocol for BounceProto {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                let Self::Probe(ProbeReq(v)) = msg;
+                v.wire_encode(dst, ctx)?;
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                variant_id: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                let v = u32::wire_decode(src, ctx)?;
+                if v == 999 {
+                    // Simulate a custom decoder returning a diagnostic error far
+                    // exceeding `max_frame_size = 256`.
+                    return Err(ActorError::with_message(
+                        ErrorCode::SerializationFailed,
+                        "D".repeat(400),
+                    ));
+                }
+                Ok(Self::Probe(ProbeReq(v)))
+            }
+            fn encode_reply_for_variant(
+                variant_id: VariantId,
+                reply: &dyn std::any::Any,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                reply
+                    .downcast_ref::<u32>()
+                    .ok_or_else(|| ActorError::new(ErrorCode::ProtocolMismatch))?
+                    .wire_encode(dst, ctx)
+            }
+        }
+
+        struct BounceActor;
+        impl Actor for BounceActor {
+            type Protocol = BounceProto;
+        }
+        impl HandlerDispatch for BounceActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                payload: Payload<BounceProto>,
+                reply: Option<RawReplyRoute>,
+            ) {
+                if let Payload::Owned(BounceProto::Probe(ProbeReq(v))) = payload
+                    && let Some(r) = reply
+                {
+                    r.deliver(v + 10);
+                }
+            }
+            fn dispatch_async(
+                &mut self,
+                ctx: &mut Context<Self>,
+                payload: Payload<BounceProto>,
+                reply: Option<RawReplyRoute>,
+            ) -> impl std::future::Future<Output = ()> + Send {
+                self.dispatch_sync(ctx, payload, reply);
+                std::future::ready(())
+            }
+        }
+
+        let mk_sys = |node: u64| {
+            let mut cfg = ActorSystemConfig {
+                application_id: ApplicationId::new(411),
+                max_frame_size: 256,
+                max_write_queue_bytes: 64 * 1024,
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            cfg.node_id_generator = Some(Arc::new(DeterministicIdentityGenerator::new(
+                node,
+                node * 100,
+            )));
+            ActorSystem::new(cfg).unwrap()
+        };
+        let srv = mk_sys(1);
+        let relay = mk_sys(2);
+        let cli_dir = mk_sys(3);
+        let cli_rt = mk_sys(4);
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let ep_srv = srv.open(ListenConfig::tcp(lo)).await.unwrap();
+        let ep_relay = relay.open(ListenConfig::tcp(lo)).await.unwrap();
+
+        let actor = srv.spawn_ready(BounceActor).await.unwrap();
+        srv.publish_named("bounce_svc", actor, ep_srv)
+            .await
+            .unwrap();
+
+        // 1. Direct link: 400B decode error under `max_frame_size = 256` must
+        //    strip diagnostic text and return `Failed(SerializationFailed)` fast!
+        let srv_nid = cli_dir.connect(ep_srv.addr).await.unwrap();
+        let proxy_dir = cli_dir
+            .remote_lookup::<BounceProto>(srv_nid, "bounce_svc")
+            .await
+            .unwrap();
+        let err_dir = cli_dir
+            .async_client()
+            .mail(ProbeReq(999))
+            .request(&proxy_dir, Duration::from_secs(2))
+            .await
+            .expect_err("CW-B1: direct oversized decode bounce must fail fast");
+        assert!(
+            matches!(
+                err_dir,
+                RequestError::Failed(ref ae) if ae.code == ErrorCode::SerializationFailed
+            ),
+            "expected Failed(SerializationFailed), got {err_dir:?}"
+        );
+        // Link stays healthy for subsequent valid RPCs.
+        assert_eq!(
+            cli_dir
+                .async_client()
+                .mail(ProbeReq(5))
+                .request(&proxy_dir, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            15
+        );
+
+        // 2. Routed link (`cli_rt -> relay -> srv`): same 400B decode error must
+        //    strip diagnostic text and return `Failed(SerializationFailed)` fast!
+        let _ = relay.connect(ep_srv.addr).await.unwrap();
+        let relay_nid = cli_rt.connect(ep_relay.addr).await.unwrap();
+        cli_rt.add_route(srv.node_id(), relay_nid).unwrap();
+        srv.add_route(cli_rt.node_id(), relay_nid).unwrap();
+
+        let proxy_rt = cli_rt
+            .remote_lookup::<BounceProto>(srv.node_id(), "bounce_svc")
+            .await
+            .unwrap();
+        let err_rt = cli_rt
+            .async_client()
+            .mail(ProbeReq(999))
+            .request(&proxy_rt, Duration::from_secs(2))
+            .await
+            .expect_err("CW-B1: routed oversized decode bounce must fail fast");
+        assert!(
+            matches!(
+                err_rt,
+                RequestError::Failed(ref ae) if ae.code == ErrorCode::SerializationFailed
+            ),
+            "expected Failed(SerializationFailed), got {err_rt:?}"
+        );
+        assert_eq!(
+            cli_rt
+                .async_client()
+                .mail(ProbeReq(7))
+                .request(&proxy_rt, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            17
+        );
+
+        drop(proxy_dir);
+        drop(proxy_rt);
+        cli_dir.shutdown().await.unwrap();
+        cli_rt.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 }

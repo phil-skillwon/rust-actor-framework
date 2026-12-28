@@ -28,8 +28,8 @@ use tokio::sync::Notify;
 use crate::actor::OneWayTarget;
 use crate::error::{ActorError, ErrorCode, SendError};
 use crate::io::{
-    BoundedIoWriteQueue, DatagramId, DetachOnDrop, IoCloseReason, ReadControlHandle, ReadPolicy,
-    allocate_datagram_id, validate_io_host,
+    BoundedIoWriteQueue, DatagramId, DetachOnDrop, HARD_MAX_IO_FRAME_LEN, IoCloseReason,
+    ReadControlHandle, ReadPolicy, allocate_datagram_id, validate_io_host,
 };
 use crate::request::anon_mail;
 use crate::runtime::ActorSystem;
@@ -39,6 +39,17 @@ pub const MAX_UDP_DATAGRAM_SIZE: usize = 65_507;
 
 /// Configuration for [`UdpEndpoint::bind`], [`UdpEndpoint::connect`], and
 /// [`UdpEndpoint::connect_host`].
+///
+/// # Examples
+///
+/// ```
+/// use raf::io::UdpConfig;
+///
+/// let mut cfg = UdpConfig::default();
+/// cfg.max_datagram_size = 1_500;
+/// cfg.read_pool_capacity = 64 * 1024;
+/// assert!(cfg.validate().is_ok());
+/// ```
 #[derive(Clone, Debug)]
 pub struct UdpConfig {
     /// Maximum single UDP datagram payload size in bytes (default: `65,507`).
@@ -99,10 +110,13 @@ impl UdpConfig {
                 ),
             ));
         }
-        if self.read_pool_capacity == 0 || self.read_pool_capacity > isize::MAX as usize {
+        if self.read_pool_capacity == 0 || self.read_pool_capacity > HARD_MAX_IO_FRAME_LEN {
             return Err(ActorError::with_message(
                 ErrorCode::InvalidArgument,
-                "UdpConfig::read_pool_capacity must be within 1..=isize::MAX",
+                format!(
+                    "UdpConfig::read_pool_capacity {} must be within 1..={HARD_MAX_IO_FRAME_LEN}",
+                    self.read_pool_capacity
+                ),
             ));
         }
         if self.max_write_queue_datagrams == 0
@@ -750,6 +764,13 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
                     tokio::pin!(retire_notified);
                     retire_notified.as_mut().enable();
                     std::sync::atomic::fence(Ordering::SeqCst);
+                    if inner.write_queue.is_closed() {
+                        processed_items += 1;
+                        release_items += 1;
+                        release_bytes += byte_len;
+                        aborted = true;
+                        break;
+                    }
                     let mut retired_fired = inner.write_queue.is_writes_retired();
                     let outcome = if retired_fired {
                         None
@@ -772,7 +793,7 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
                     let Some(res) = outcome else {
                         release_items += 1;
                         release_bytes += byte_len;
-                        if shutdown_fired || retired_fired {
+                        if !inner.write_queue.is_closed() && (shutdown_fired || retired_fired) {
                             // Flush current + remaining datagrams under ONE shared
                             // `UDP_SHUTDOWN_DRAIN_GRACE` deadline while still honoring
                             // explicit `handle.close()` preemption (`G17-BUG-06`, `IO-B2`).
@@ -1062,7 +1083,10 @@ async fn run_udp_reader_loop<T, M, F>(
     // are also detected and dropped rather than silently truncated, `R2-BUG-16`).
     let recv_probe_limit = max_datagram_size.saturating_add(1);
     let slab_cap = read_pool_capacity.max(recv_probe_limit);
-    let mut slab = BytesMut::with_capacity(slab_cap);
+    // Lazy slab allocation (`IO-P3`): avoids allocating `256 KiB` while
+    // `start_halted: true`; the existing `slab.capacity() < recv_probe_limit`
+    // check reserves `slab_cap` once on the first unhalted receive.
+    let mut slab = BytesMut::new();
     let shutdown_check = inner.system.shutdown_signal();
     let mut shutdown_sig = inner.system.shutdown_signal();
     let mut shutdown_wait = std::pin::pin!(shutdown_sig.wait());
@@ -1918,5 +1942,154 @@ mod tests {
             drop(udp);
             sys.shutdown().await.unwrap();
         }
+    }
+
+    #[test]
+    fn io_b4_udp_config_rejects_excessive_read_pool_capacity() {
+        let ok_cfg = UdpConfig {
+            read_pool_capacity: HARD_MAX_IO_FRAME_LEN,
+            ..UdpConfig::default()
+        };
+        assert!(ok_cfg.validate().is_ok());
+
+        for bad in [0, HARD_MAX_IO_FRAME_LEN + 1, isize::MAX as usize] {
+            let cfg = UdpConfig {
+                read_pool_capacity: bad,
+                ..UdpConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn io_b5_and_io_p3_udp_start_halted_lazy_slab_and_hard_close() {
+        #[derive(Debug)]
+        struct CaptureUdpProto(UdpEvent);
+        impl Protocol for CaptureUdpProto {
+            const WIRE_NAME: &'static str = "raf.test.io.udp.capture";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => unreachable!(),
+                }
+            }
+        }
+        impl crate::protocol::OneWayMessage<CaptureUdpProto> for CaptureUdpProto {
+            fn into_protocol(self) -> CaptureUdpProto {
+                self
+            }
+        }
+        struct CaptureUdpActor {
+            events: Arc<std::sync::Mutex<Vec<UdpEvent>>>,
+            notify: Arc<Notify>,
+        }
+        impl Actor for CaptureUdpActor {
+            type Protocol = CaptureUdpProto;
+        }
+        impl crate::actor::HandlerDispatch for CaptureUdpActor {
+            const IS_SYNC: bool = true;
+            const MODE: crate::actor::DispatchMode = crate::actor::DispatchMode::AllSync;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                payload: Payload<Self::Protocol>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+                if let Payload::Owned(CaptureUdpProto(ev)) = payload {
+                    self.events.lock().unwrap().push(ev);
+                    self.notify.notify_waiters();
+                }
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<Self::Protocol>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+        }
+
+        let sys = ActorSystem::new(Default::default()).unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let actor = sys
+            .spawn_ready(CaptureUdpActor {
+                events: Arc::clone(&events),
+                notify: Arc::clone(&notify),
+            })
+            .await
+            .unwrap();
+
+        let srv = UdpEndpoint::bind(
+            &sys,
+            "127.0.0.1:0".parse().unwrap(),
+            UdpConfig {
+                max_datagram_size: 1500,
+                read_pool_capacity: 64 * 1024,
+                start_halted: true,
+                ..UdpConfig::default()
+            },
+            actor.recipient(),
+            CaptureUdpProto,
+        )
+        .await
+        .unwrap();
+        assert!(srv.read_control().is_halted());
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.send_to(b"lazy-slab-ok", srv.local_addr())
+            .await
+            .unwrap();
+
+        // Trigger unhalts reader, triggering lazy slab allocation and receiving the datagram.
+        srv.read_control().trigger();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if events.lock().unwrap().iter().any(|e| {
+                matches!(e, UdpEvent::Datagram { data, .. } if data.as_ref() == b"lazy-slab-ok")
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "IO-P3: lazy slab must receive datagram promptly after trigger()"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
+        }
+
+        // Queue outbound datagrams then immediately hard-close (`IO-B5`): must
+        // close cleanly and deliver `Closed { LocalClosed }` promptly.
+        for _ in 0..8 {
+            let _ = srv.try_send_to(peer.local_addr().unwrap(), Bytes::from_static(b"burst"));
+        }
+        srv.close();
+        assert!(srv.is_closed());
+
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if events.lock().unwrap().iter().any(|e| {
+                matches!(
+                    e,
+                    UdpEvent::Closed {
+                        reason: IoCloseReason::LocalClosed,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dl2,
+                "IO-B5: hard close must terminate UDP endpoint promptly"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
+        }
+
+        sys.shutdown().await.unwrap();
     }
 }

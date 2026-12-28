@@ -20,7 +20,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use concurrent_queue::ConcurrentQueue;
@@ -50,6 +50,11 @@ const MAX_RING_IO_WRITE_QUEUE_ITEMS: usize = 65_536;
 
 /// Maximum RFC 1123 DNS hostname length in bytes.
 const MAX_HOSTNAME_LEN: usize = 253;
+
+/// Maximum number of deduplicated, interleaved DNS address candidates dialed
+/// concurrently by [`connect_tcp_host_happy_eyeballs`] (`IO-B2`), bounding
+/// socket FD and task fan-out against huge DNS responses.
+const MAX_IO_DNS_CANDIDATES: usize = 16;
 
 /// RFC 8305 Happy-Eyeballs connection attempt stagger interval (`250ms`).
 const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
@@ -139,6 +144,21 @@ pub enum LengthEndian {
 }
 
 /// TCP stream framing / chunking strategy (counterpart to CAF `receive_policy` + `lp`).
+///
+/// # Examples
+///
+/// ```
+/// use raf::io::{LengthEndian, ReadPolicy};
+///
+/// let policy = ReadPolicy::LengthPrefixed {
+///     header_bytes: 4,
+///     max_frame_len: 1024 * 1024,
+///     endian: LengthEndian::Big,
+///     include_header: false,
+/// };
+/// assert!(policy.validate().is_ok());
+/// assert!(ReadPolicy::AtMost(0).validate().is_err());
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ReadPolicy {
     /// Delivers up to `n` bytes immediately as soon as any non-empty data arrives.
@@ -1029,15 +1049,15 @@ impl<T> BoundedIoWriteQueue<T> {
         // Pre-check single-item oversize AND current byte pressure BEFORE reserving
         // `queued_items` so oversized or byte-blocked writes never transiently
         // saturate item slots for smaller concurrent producers (`V02-C02`, `R2-BUG-07`).
-        if byte_len > self.max_bytes
-            || self
-                .queued_bytes
-                .0
-                .load(Ordering::Acquire)
-                .saturating_add(byte_len)
-                > self.max_bytes
-        {
-            return Err((SendError::WriteQueueFull, item));
+        let mut cur_bytes = 0usize;
+        if byte_len > 0 {
+            if byte_len > self.max_bytes {
+                return Err((SendError::WriteQueueFull, item));
+            }
+            cur_bytes = self.queued_bytes.0.load(Ordering::Acquire);
+            if cur_bytes.saturating_add(byte_len) > self.max_bytes {
+                return Err((SendError::WriteQueueFull, item));
+            }
         }
 
         let mut cur_items = self.queued_items.0.load(Ordering::Relaxed);
@@ -1056,30 +1076,35 @@ impl<T> BoundedIoWriteQueue<T> {
             }
         }
 
-        let mut cur_bytes = self.queued_bytes.0.load(Ordering::Relaxed);
-        loop {
-            if cur_bytes.saturating_add(byte_len) > self.max_bytes {
-                let prev_items = self.queued_items.0.fetch_sub(1, Ordering::Release);
-                if prev_items == self.max_items {
-                    std::sync::atomic::fence(Ordering::SeqCst);
-                    self.notify_current_space();
+        // Skip redundant `queued_bytes` RMW on 0-byte UDP datagrams (`IO-P4`),
+        // and reuse the pre-checked `cur_bytes` value on non-zero pushes.
+        if byte_len > 0 {
+            loop {
+                if cur_bytes.saturating_add(byte_len) > self.max_bytes {
+                    let prev_items = self.queued_items.0.fetch_sub(1, Ordering::Release);
+                    if prev_items == self.max_items {
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        self.notify_current_space();
+                    }
+                    return Err((SendError::WriteQueueFull, item));
                 }
-                return Err((SendError::WriteQueueFull, item));
-            }
-            match self.queued_bytes.0.compare_exchange_weak(
-                cur_bytes,
-                cur_bytes + byte_len,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur_bytes = actual,
+                match self.queued_bytes.0.compare_exchange_weak(
+                    cur_bytes,
+                    cur_bytes + byte_len,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur_bytes = actual,
+                }
             }
         }
 
         let Some(storage) = self.queue.get_or_init_checked(|| self.is_closed()) else {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
-            self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            if byte_len > 0 {
+                self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
             self.space_waiters.notify_closed();
             return Err((SendError::ProxyUnreachable, item));
@@ -1087,7 +1112,9 @@ impl<T> BoundedIoWriteQueue<T> {
 
         if self.is_closed() {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
-            self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            if byte_len > 0 {
+                self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
             self.space_waiters.notify_closed();
             return Err((SendError::ProxyUnreachable, item));
@@ -1106,7 +1133,9 @@ impl<T> BoundedIoWriteQueue<T> {
 
         if let Err((err, returned)) = push_res {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
-            self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            if byte_len > 0 {
+                self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
             self.notify_current_space();
             return Err((err, returned));
@@ -1281,7 +1310,28 @@ impl<T> BoundedIoWriteQueue<T> {
 
 // ── RFC 1123 Hostname Validation & Happy-Eyeballs TCP Dialer (Zero `remote` Dep) ─
 
-/// Validates an RFC 1123 DNS hostname (`1..=253` ASCII bytes) or IP literal.
+/// Returns `true` when the final DNS label is all-decimal or `0x`/`0X` hex
+/// (WHATWG URL Standard "ends in a number" / RFC 3696 §2), rejecting
+/// trailing-dot IPv4 literals (e.g. `"127.0.0.1."`) and non-canonical
+/// `inet_aton` numeric shorthands (`"0"`, `"127.1"`, `"2130706433"`,
+/// `"0x7f000001"`) before dialing (`IO-B2`).
+#[inline]
+fn ends_in_a_number(trimmed: &str) -> bool {
+    let last = trimmed.rsplit('.').next().unwrap_or(trimmed);
+    if last.is_empty() {
+        return false;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let b = last.as_bytes();
+    b.len() >= 2
+        && b[0] == b'0'
+        && (b[1] == b'x' || b[1] == b'X')
+        && b[2..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Validates an RFC 1123 DNS hostname (`1..=253` ASCII bytes) or canonical IP literal.
 pub(crate) fn validate_io_host(host: &str) -> Result<(), ActorError> {
     if host.is_empty() || host.len() > MAX_HOSTNAME_LEN {
         return Err(ActorError::with_message(
@@ -1292,16 +1342,26 @@ pub(crate) fn validate_io_host(host: &str) -> Result<(), ActorError> {
             ),
         ));
     }
+    if !host.is_ascii() {
+        return Err(ActorError::with_message(
+            ErrorCode::InvalidArgument,
+            "hostname must contain only ASCII characters",
+        ));
+    }
     if host.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
-    let trimmed = host.strip_suffix('.').unwrap_or(host);
-    if trimmed.is_empty() {
-        return Err(ActorError::with_message(
-            ErrorCode::InvalidArgument,
-            "hostname cannot be empty",
-        ));
-    }
+    let trimmed = if let Some(stripped) = host.strip_suffix('.') {
+        if stripped.is_empty() || stripped.ends_with('.') {
+            return Err(ActorError::with_message(
+                ErrorCode::InvalidArgument,
+                format!("invalid hostname `{host}`: empty trailing label"),
+            ));
+        }
+        stripped
+    } else {
+        host
+    };
     for label in trimmed.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(ActorError::with_message(
@@ -1326,18 +1386,236 @@ pub(crate) fn validate_io_host(host: &str) -> Result<(), ActorError> {
             ));
         }
     }
+    if ends_in_a_number(trimmed) {
+        return Err(ActorError::with_message(
+            ErrorCode::InvalidArgument,
+            format!(
+                "invalid hostname `{host}`: non-canonical numeric/shorthand IPv4 hostname is forbidden"
+            ),
+        ));
+    }
     Ok(())
 }
 
+/// Interleaves IPv6/IPv4 addresses starting with the OS resolver's first-returned
+/// family, deduplicating repeats and capping fan-out at [`MAX_IO_DNS_CANDIDATES`] (`IO-B2`).
+fn interleave_and_cap_candidates(
+    resolved_iter: impl IntoIterator<Item = SocketAddr>,
+) -> Vec<SocketAddr> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut first_is_v6: Option<bool> = None;
+    for addr in resolved_iter {
+        let is_v6 = addr.is_ipv6();
+        let first_v6 = *first_is_v6.get_or_insert(is_v6);
+        let bucket = if is_v6 == first_v6 {
+            &mut primary
+        } else {
+            &mut secondary
+        };
+        if bucket.len() < MAX_IO_DNS_CANDIDATES && !bucket.contains(&addr) {
+            bucket.push(addr);
+        }
+        if primary.len() >= MAX_IO_DNS_CANDIDATES && secondary.len() >= MAX_IO_DNS_CANDIDATES {
+            break;
+        }
+    }
+
+    let mut candidates =
+        Vec::with_capacity((primary.len() + secondary.len()).min(MAX_IO_DNS_CANDIDATES));
+    let mut p_iter = primary.into_iter();
+    let mut s_iter = secondary.into_iter();
+    while candidates.len() < MAX_IO_DNS_CANDIDATES {
+        let a = p_iter.next();
+        let b = s_iter.next();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        if let Some(addr) = a {
+            candidates.push(addr);
+        }
+        if candidates.len() < MAX_IO_DNS_CANDIDATES
+            && let Some(addr) = b
+        {
+            candidates.push(addr);
+        }
+    }
+    candidates
+}
+
+#[inline]
+fn compute_happy_eyeballs_wait_window(rem: Duration, remaining_candidates: usize) -> Duration {
+    let denom = remaining_candidates.clamp(1, u32::MAX as usize) as u32;
+    let fair_slice = (rem / denom).max(Duration::from_millis(1));
+    rem.min(HAPPY_EYEBALLS_STAGGER.min(fair_slice))
+}
+
+async fn connect_tcp_candidates_happy_eyeballs(
+    host: &str,
+    port: u16,
+    candidates: Vec<SocketAddr>,
+    nodelay: bool,
+    timeout: Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(TcpStream, SocketAddr), ActorError> {
+    if candidates.is_empty() {
+        return Err(ActorError::with_message(
+            ErrorCode::RemoteLinkUnreachable,
+            format!("DNS lookup for `{host}:{port}` returned no addresses"),
+        ));
+    }
+
+    if candidates.len() == 1 {
+        let addr = candidates[0];
+        let rem = match deadline {
+            Some(dl) => {
+                let r = dl.saturating_duration_since(tokio::time::Instant::now());
+                if r.is_zero() {
+                    return Err(ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
+                    ));
+                }
+                r
+            }
+            None => timeout,
+        };
+        let stream = tokio::time::timeout(rem, TcpStream::connect(addr))
+            .await
+            .map_err(|_| {
+                ActorError::with_message(
+                    ErrorCode::ConnectionTimeout,
+                    format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
+                )
+            })?
+            .map_err(|err| {
+                ActorError::with_message(
+                    ErrorCode::RemoteLinkUnreachable,
+                    format!("TCP connect to {addr} failed: {err}"),
+                )
+            })?;
+        tcp::configure_tcp_stream(&stream, nodelay)?;
+        return Ok((stream, addr));
+    }
+
+    let mut join_set: tokio::task::JoinSet<
+        Result<(TcpStream, SocketAddr), (SocketAddr, std::io::Error)>,
+    > = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<String> = None;
+
+    loop {
+        if let Some(dl) = deadline
+            && tokio::time::Instant::now() >= dl
+        {
+            join_set.abort_all();
+            return Err(ActorError::with_message(
+                ErrorCode::ConnectionTimeout,
+                format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
+            ));
+        }
+
+        if next_idx < candidates.len() {
+            let addr = candidates[next_idx];
+            next_idx += 1;
+            join_set.spawn(async move {
+                TcpStream::connect(addr)
+                    .await
+                    .map(|stream| (stream, addr))
+                    .map_err(|e| (addr, e))
+            });
+        } else if join_set.is_empty() {
+            let detail = last_err.unwrap_or_else(|| "all dial attempts failed".to_owned());
+            return Err(ActorError::with_message(
+                ErrorCode::RemoteLinkUnreachable,
+                format!("TCP connect to `{host}:{port}` failed ({detail})"),
+            ));
+        }
+
+        let has_more_candidates = next_idx < candidates.len();
+        let wait_window = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    join_set.abort_all();
+                    return Err(ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
+                    ));
+                }
+                if has_more_candidates {
+                    // Split remaining timeout fairly across pending candidates so
+                    // short timeouts (`<= 250ms`) still try secondary address
+                    // families instead of starving them (`IO-B2`).
+                    let remaining_cands = candidates.len() - next_idx + 1;
+                    Some(compute_happy_eyeballs_wait_window(rem, remaining_cands))
+                } else {
+                    Some(rem)
+                }
+            }
+            None => has_more_candidates.then_some(HAPPY_EYEBALLS_STAGGER),
+        };
+
+        let next_event = match wait_window {
+            Some(w) => tokio::time::timeout(w, join_set.join_next()).await,
+            None => Ok(join_set.join_next().await),
+        };
+
+        match next_event {
+            Ok(Some(Ok(Ok((stream, addr))))) => {
+                // Apply `TCP_NODELAY` BEFORE aborting sibling dials so a peer-RST
+                // on the winning socket can fall back cleanly (`IO-B2`).
+                if let Err(err) = tcp::configure_tcp_stream(&stream, nodelay) {
+                    last_err = Some(format!("{addr}: {err}"));
+                    continue;
+                }
+                join_set.abort_all();
+                return Ok((stream, addr));
+            }
+            Ok(Some(Ok(Err((addr, err))))) => {
+                last_err = Some(format!("{addr}: {err}"));
+            }
+            Ok(Some(Err(join_err))) => {
+                last_err = Some(format!("dial task failed: {join_err}"));
+            }
+            Ok(None) => {
+                if next_idx >= candidates.len() {
+                    let detail = last_err.unwrap_or_else(|| "all dial attempts failed".to_owned());
+                    return Err(ActorError::with_message(
+                        ErrorCode::RemoteLinkUnreachable,
+                        format!("TCP connect to `{host}:{port}` failed ({detail})"),
+                    ));
+                }
+            }
+            Err(_) => {
+                // Wait window elapsed: if no more candidates remain, overall
+                // timeout expired; otherwise loop to launch the next candidate
+                // (re-checking `deadline` at loop top before spawning).
+                if !has_more_candidates {
+                    join_set.abort_all();
+                    return Err(ActorError::with_message(
+                        ErrorCode::ConnectionTimeout,
+                        format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 /// Resolves `(host, port)` asynchronously and connects using RFC 8305 Happy
-/// Eyeballs staggered IPv6/IPv4 attempts bounded by `timeout`.
+/// Eyeballs staggered IPv6/IPv4 attempts bounded by `timeout`, applying
+/// `TCP_NODELAY = nodelay` before aborting sibling candidates (`IO-B2`).
 pub(crate) async fn connect_tcp_host_happy_eyeballs(
     host: &str,
     port: u16,
+    nodelay: bool,
     timeout: Duration,
 ) -> Result<(TcpStream, SocketAddr), ActorError> {
     validate_io_host(host)?;
-    let deadline = Instant::now().checked_add(timeout);
+    // Use `tokio::time::Instant` consistently with `tokio::time::timeout` so
+    // paused virtual clocks advance deadlines accurately (`IO-B2`).
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
 
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
@@ -1355,6 +1633,7 @@ pub(crate) async fn connect_tcp_host_happy_eyeballs(
                     format!("TCP connect to {addr} failed: {err}"),
                 )
             })?;
+        tcp::configure_tcp_stream(&stream, nodelay)?;
         return Ok((stream, addr));
     }
 
@@ -1373,151 +1652,8 @@ pub(crate) async fn connect_tcp_host_happy_eyeballs(
             )
         })?;
 
-    // `R4-PERF-08`: Honor the address family preferred by the OS resolver's first
-    // result while interleaving IPv6/IPv4 per RFC 8305 and deduplicating repeats.
-    let mut primary = Vec::new();
-    let mut secondary = Vec::new();
-    let mut first_is_v6: Option<bool> = None;
-    for addr in resolved_iter {
-        let is_v6 = addr.is_ipv6();
-        let first_v6 = *first_is_v6.get_or_insert(is_v6);
-        let bucket = if is_v6 == first_v6 {
-            &mut primary
-        } else {
-            &mut secondary
-        };
-        if !bucket.contains(&addr) {
-            bucket.push(addr);
-        }
-    }
-
-    let mut candidates = Vec::with_capacity(primary.len() + secondary.len());
-    let mut p_iter = primary.into_iter();
-    let mut s_iter = secondary.into_iter();
-    loop {
-        let a = p_iter.next();
-        let b = s_iter.next();
-        if a.is_none() && b.is_none() {
-            break;
-        }
-        if let Some(addr) = a {
-            candidates.push(addr);
-        }
-        if let Some(addr) = b {
-            candidates.push(addr);
-        }
-    }
-
-    if candidates.is_empty() {
-        return Err(ActorError::with_message(
-            ErrorCode::RemoteLinkUnreachable,
-            format!("DNS lookup for `{host}:{port}` returned no addresses"),
-        ));
-    }
-
-    let mut join_set = tokio::task::JoinSet::new();
-    let mut idx = 0usize;
-    let mut last_err: Option<String> = None;
-
-    loop {
-        if idx < candidates.len() && join_set.is_empty() {
-            let addr = candidates[idx];
-            idx += 1;
-            join_set.spawn(async move {
-                TcpStream::connect(addr)
-                    .await
-                    .map(|stream| (stream, addr))
-                    .map_err(|e| (addr, e))
-            });
-        }
-
-        let remaining = if let Some(dl) = deadline {
-            let now = Instant::now();
-            if now >= dl {
-                join_set.abort_all();
-                return Err(ActorError::with_message(
-                    ErrorCode::ConnectionTimeout,
-                    format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
-                ));
-            }
-            Some(dl - now)
-        } else {
-            None
-        };
-
-        if idx < candidates.len() {
-            let stagger =
-                remaining.map_or(HAPPY_EYEBALLS_STAGGER, |r| HAPPY_EYEBALLS_STAGGER.min(r));
-            match tokio::time::timeout(stagger, join_set.join_next()).await {
-                Ok(Some(Ok(Ok((stream, addr))))) => {
-                    join_set.abort_all();
-                    return Ok((stream, addr));
-                }
-                Ok(Some(Ok(Err((addr, err))))) => {
-                    last_err = Some(format!("{addr}: {err}"));
-                    // Launch next candidate immediately on fast failure (e.g. ECONNREFUSED).
-                    let next_addr = candidates[idx];
-                    idx += 1;
-                    join_set.spawn(async move {
-                        TcpStream::connect(next_addr)
-                            .await
-                            .map(|stream| (stream, next_addr))
-                            .map_err(|e| (next_addr, e))
-                    });
-                }
-                Ok(Some(Err(join_err))) => {
-                    last_err = Some(format!("dial task failed: {join_err}"));
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    // Stagger interval elapsed -> start next interleaved candidate in parallel.
-                    let next_addr = candidates[idx];
-                    idx += 1;
-                    join_set.spawn(async move {
-                        TcpStream::connect(next_addr)
-                            .await
-                            .map(|stream| (stream, next_addr))
-                            .map_err(|e| (next_addr, e))
-                    });
-                }
-            }
-        } else {
-            let join_res = if let Some(rem) = remaining {
-                match tokio::time::timeout(rem, join_set.join_next()).await {
-                    Ok(opt) => Ok(opt),
-                    Err(_) => Err(()),
-                }
-            } else {
-                Ok(join_set.join_next().await)
-            };
-            match join_res {
-                Ok(Some(Ok(Ok((stream, addr))))) => {
-                    join_set.abort_all();
-                    return Ok((stream, addr));
-                }
-                Ok(Some(Ok(Err((addr, err))))) => {
-                    last_err = Some(format!("{addr}: {err}"));
-                }
-                Ok(Some(Err(join_err))) => {
-                    last_err = Some(format!("dial task failed: {join_err}"));
-                }
-                Ok(None) => {
-                    let detail = last_err.unwrap_or_else(|| "all dial attempts failed".to_owned());
-                    return Err(ActorError::with_message(
-                        ErrorCode::RemoteLinkUnreachable,
-                        format!("TCP connect to `{host}:{port}` failed ({detail})"),
-                    ));
-                }
-                Err(()) => {
-                    join_set.abort_all();
-                    return Err(ActorError::with_message(
-                        ErrorCode::ConnectionTimeout,
-                        format!("TCP connect to `{host}:{port}` timed out after {timeout:?}"),
-                    ));
-                }
-            }
-        }
-    }
+    let candidates = interleave_and_cap_candidates(resolved_iter);
+    connect_tcp_candidates_happy_eyeballs(host, port, candidates, nodelay, timeout, deadline).await
 }
 
 #[cfg(test)]
@@ -1891,5 +2027,199 @@ mod r01_r02_backpressure_tests {
             q.is_retired_and_drained(),
             "BUG-01: only after popping the tail item with retired=true && enqueuers=0 is queue drained"
         );
+    }
+
+    #[test]
+    fn io_b2_validate_io_host_rejects_trailing_dot_ip_and_inet_aton_shorthands() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "example.com..",
+            "127.0.0.1.",
+            "0",
+            "0.0",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0X7F000001",
+            "foo.0x1",
+            "foo.123",
+            "-bad.local",
+            "bad-.local",
+            "bad\u{00e9}.local",
+        ] {
+            let err = match validate_io_host(bad) {
+                Err(e) => e,
+                Ok(()) => panic!("must reject `{bad}`"),
+            };
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "unexpected error code for `{bad}`: {err}"
+            );
+        }
+
+        for good in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "239.0.0.1",
+            "255.255.255.255",
+            "localhost",
+            "localhost.",
+            "svc-1.internal",
+            "svc-1.internal.",
+            "a1.b2.example.com",
+        ] {
+            validate_io_host(good).unwrap_or_else(|err| panic!("must accept `{good}`, got: {err}"));
+        }
+    }
+
+    #[test]
+    fn io_b2_interleave_and_cap_candidates_dedupes_and_bounds_fanout() {
+        let mut addrs = Vec::new();
+        for i in 1u16..=30 {
+            addrs.push(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)),
+                8080,
+            ));
+            // Intentional duplicate
+            addrs.push(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)),
+                8080,
+            ));
+        }
+        for i in 1u8..=30 {
+            addrs.push(SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i)),
+                8080,
+            ));
+        }
+
+        let capped = interleave_and_cap_candidates(addrs);
+        assert_eq!(capped.len(), MAX_IO_DNS_CANDIDATES);
+        // Must strictly interleave IPv6 (first family) and IPv4 with zero duplicates.
+        for (idx, addr) in capped.iter().enumerate() {
+            assert_eq!(addr.is_ipv6(), idx % 2 == 0, "index {idx}: {addr}");
+            assert_eq!(
+                capped.iter().filter(|a| *a == addr).count(),
+                1,
+                "duplicate candidate {addr}"
+            );
+        }
+
+        // Verify fair stagger slice on short timeouts (`<= 250ms`) vs long timeouts.
+        assert_eq!(
+            compute_happy_eyeballs_wait_window(Duration::from_millis(100), 2),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            compute_happy_eyeballs_wait_window(Duration::from_millis(100), 4),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            compute_happy_eyeballs_wait_window(Duration::from_secs(10), 2),
+            HAPPY_EYEBALLS_STAGGER
+        );
+    }
+
+    #[tokio::test]
+    async fn io_b2_happy_eyeballs_respects_paused_clock_and_configures_nodelay_before_returning() {
+        // 1. Expired deadline (and paused virtual clock under `test-util`):
+        //    must immediately trigger `ConnectionTimeout` via `tokio::time::Instant`.
+        #[cfg(feature = "test-util")]
+        {
+            tokio::time::pause();
+            let timeout = Duration::from_millis(100);
+            let deadline = tokio::time::Instant::now().checked_add(timeout);
+            tokio::time::advance(Duration::from_millis(150)).await;
+            let cands = vec![
+                "127.0.0.1:1".parse().unwrap(),
+                "127.0.0.1:2".parse().unwrap(),
+            ];
+            let err = connect_tcp_candidates_happy_eyeballs(
+                "paused.test",
+                80,
+                cands,
+                true,
+                timeout,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConnectionTimeout);
+            tokio::time::resume();
+        }
+        {
+            let timeout = Duration::from_millis(100);
+            let expired = Some(tokio::time::Instant::now());
+            let cands = vec![
+                "127.0.0.1:1".parse().unwrap(),
+                "127.0.0.1:2".parse().unwrap(),
+            ];
+            let err = connect_tcp_candidates_happy_eyeballs(
+                "expired.test",
+                80,
+                cands,
+                true,
+                timeout,
+                expired,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConnectionTimeout);
+        }
+
+        // 2. Fallback from closed port to live listener with short timeout
+        //    (`120ms < 250ms`) applies requested `TCP_NODELAY`.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+
+        for nodelay in [true, false] {
+            let timeout = Duration::from_millis(120);
+            let deadline = tokio::time::Instant::now().checked_add(timeout);
+            let (stream, chosen) = connect_tcp_candidates_happy_eyeballs(
+                "fallback.test",
+                live_addr.port(),
+                vec![closed_addr, live_addr],
+                nodelay,
+                timeout,
+                deadline,
+            )
+            .await
+            .expect("must fall back to live candidate");
+            assert_eq!(chosen, live_addr);
+            assert_eq!(stream.nodelay().unwrap(), nodelay);
+        }
+    }
+
+    #[test]
+    fn io_p4_zero_byte_push_bypasses_byte_cas_and_enforces_item_budget() {
+        let q = BoundedIoWriteQueue::<u8>::new(3, 16);
+        q.try_push_or_return(1, 16).unwrap();
+        assert_eq!(q.queued_bytes(), 16);
+
+        // Even with byte budget 100% saturated, 0-byte items succeed up to `max_items`.
+        q.try_push_or_return(2, 0).unwrap();
+        q.try_push_or_return(3, 0).unwrap();
+        assert_eq!(q.queued_bytes(), 16);
+        assert_eq!(
+            q.try_push_or_return(4, 0).unwrap_err().0,
+            SendError::WriteQueueFull
+        );
+
+        assert_eq!(q.pop(), Some(1));
+        q.release_budget(1, 16);
+        assert_eq!(q.queued_bytes(), 0);
+        assert_eq!(q.pop(), Some(2));
+        q.release_budget(1, 0);
+        assert_eq!(q.pop(), Some(3));
+        q.release_budget(1, 0);
+        assert_eq!(q.available_budget(), (3, 16));
     }
 }

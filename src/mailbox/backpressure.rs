@@ -1820,9 +1820,9 @@ mod tests {
             let g_s3 = slot.enter_async_bytes(64);
 
             let mut n_s1 = Box::pin(g_s1.notified());
-            let mut n_big = Box::pin(g_big.notified());
+            let mut n_big = pin!(g_big.notified());
             let mut n_s2 = Box::pin(g_s2.notified());
-            let mut n_s3 = Box::pin(g_s3.notified());
+            let mut n_s3 = pin!(g_s3.notified());
             assert_eq!(n_s1.as_mut().poll(&mut cx_s1), Poll::Pending);
             assert_eq!(n_big.as_mut().poll(&mut cx_big), Poll::Pending);
             assert_eq!(n_s2.as_mut().poll(&mut cx_s2), Poll::Pending);
@@ -1883,7 +1883,7 @@ mod tests {
             let ga = slot.enter_async_bytes(64);
             let gb = slot.enter_async_bytes(1024 * 1024);
             let mut na = Box::pin(ga.notified());
-            let mut nb = Box::pin(gb.notified());
+            let mut nb = pin!(gb.notified());
             assert_eq!(na.as_mut().poll(&mut cxa), Poll::Pending);
             assert_eq!(nb.as_mut().poll(&mut cxb), Poll::Pending);
 
@@ -2028,7 +2028,7 @@ mod tests {
             let ga = slot.enter_async_bytes(64);
             let gb = slot.enter_async_bytes(1024 * 1024);
             let mut na = Box::pin(ga.notified());
-            let mut nb = Box::pin(gb.notified());
+            let mut nb = pin!(gb.notified());
             assert_eq!(na.as_mut().poll(&mut cxa), Poll::Pending);
             assert_eq!(nb.as_mut().poll(&mut cxb), Poll::Pending);
 
@@ -2066,7 +2066,7 @@ mod tests {
             let g3 = slot.enter_async_bytes(1024 * 1024);
             let mut n1 = Box::pin(g1.notified());
             let mut n2 = Box::pin(g2.notified());
-            let mut n3 = Box::pin(g3.notified());
+            let mut n3 = pin!(g3.notified());
             assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
             assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
@@ -2104,9 +2104,9 @@ mod tests {
         let ga = slot.enter_async_bytes(500);
         let gb = slot.enter_async_bytes(200);
         {
-            let mut nb = Box::pin(gb.notified());
+            let mut nb = pin!(gb.notified());
             {
-                let mut na = Box::pin(ga.notified());
+                let mut na = pin!(ga.notified());
                 assert_eq!(na.as_mut().poll(&mut cxa), Poll::Pending);
                 assert_eq!(nb.as_mut().poll(&mut cxb), Poll::Pending);
 
@@ -2146,7 +2146,7 @@ mod tests {
 
         let ga = slot.enter_async_bytes(500);
         {
-            let mut na1 = Box::pin(ga.notified());
+            let mut na1 = pin!(ga.notified());
             assert_eq!(na1.as_mut().poll(&mut cxa), Poll::Pending);
 
             // Consumer frees 500B -> credits `ga` (`credited_bytes = 500`) and wakes `na1`.
@@ -2160,7 +2160,7 @@ mod tests {
         // reaches `forward_unused_credit()`, the consumer frees 500B leaving the
         // queue completely empty while `ga.credited_bytes` is still `500`!
         {
-            let mut na2 = Box::pin(ga.notified());
+            let mut na2 = pin!(ga.notified());
             na2.as_mut().enable();
             slot.notify_bytes_released(1, 500);
             ga.forward_unused_credit();
@@ -2188,7 +2188,7 @@ mod tests {
             let g1 = slot.enter_async_bytes(600);
             let g2 = slot.enter_async_bytes(1000);
             let mut n1 = Box::pin(g1.notified());
-            let mut n2 = Box::pin(g2.notified());
+            let mut n2 = pin!(g2.notified());
             assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
 
@@ -2221,7 +2221,7 @@ mod tests {
             let gb = slot.enter_async_bytes(1000);
             let gc = slot.enter_async_bytes(600);
             let mut na = Box::pin(ga.notified());
-            let mut nb = Box::pin(gb.notified());
+            let mut nb = pin!(gb.notified());
             let mut nc = Box::pin(gc.notified());
             assert_eq!(na.as_mut().poll(&mut cxa), Poll::Pending);
             assert_eq!(nb.as_mut().poll(&mut cxb), Poll::Pending);
@@ -2257,9 +2257,9 @@ mod tests {
         {
             let g1 = slot.enter_async_bytes(600);
             let g2 = slot.enter_async_bytes(1000);
-            let mut n2 = Box::pin(g2.notified());
+            let mut n2 = pin!(g2.notified());
             {
-                let mut n1 = Box::pin(g1.notified());
+                let mut n1 = pin!(g1.notified());
                 assert_eq!(n1.as_mut().poll(&mut cxr1), Poll::Pending);
                 assert_eq!(n2.as_mut().poll(&mut cxr2), Poll::Pending);
 
@@ -2293,8 +2293,8 @@ mod tests {
             let g2 = slot.enter_async_bytes(256);
             let g3 = slot.enter_async_bytes(512);
             let mut n1 = Box::pin(g1.notified());
-            let mut n2 = Box::pin(g2.notified());
-            let mut n3 = Box::pin(g3.notified());
+            let mut n2 = pin!(g2.notified());
+            let mut n3 = pin!(g3.notified());
             assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
             assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
@@ -2417,7 +2417,7 @@ mod tests {
             let g2 = slot.enter_async_bytes(600);
             let mut gb_small = slot.enter_blocking_bytes(300);
             let mut n1 = Box::pin(g1.notified());
-            let mut n2 = Box::pin(g2.notified());
+            let mut n2 = pin!(g2.notified());
             assert_eq!(n1.as_mut().poll(&mut cxs1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cxs2), Poll::Pending);
             let gen0 = gb_small.snapshot_gen();
@@ -2461,7 +2461,7 @@ mod tests {
             let mut n1 = Box::pin(g1.notified());
             let mut n2 = Box::pin(g2.notified());
             let mut n3 = Box::pin(g3.notified());
-            let mut n4 = Box::pin(g4.notified());
+            let mut n4 = pin!(g4.notified());
             assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
             assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
@@ -2635,8 +2635,8 @@ mod tests {
             let g4 = slot.enter_async_bytes(1);
             let mut n1 = Box::pin(g1.notified());
             let mut n2 = Box::pin(g2.notified());
-            let mut n3 = Box::pin(g3.notified());
-            let mut n4 = Box::pin(g4.notified());
+            let mut n3 = pin!(g3.notified());
+            let mut n4 = pin!(g4.notified());
             assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
             assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
@@ -2680,7 +2680,7 @@ mod tests {
         {
             let ga = slot.enter_async_bytes(100);
             let mut gb0 = slot.enter_blocking_bytes(0);
-            let mut na = Box::pin(ga.notified());
+            let mut na = pin!(ga.notified());
             assert_eq!(na.as_mut().poll(&mut cxa), Poll::Pending);
             let gen0 = gb0.snapshot_gen();
 
@@ -2768,9 +2768,9 @@ mod tests {
             let g3 = slot.enter_async_bytes(0);
             let g4 = slot.enter_async_bytes(0);
             let mut n1 = Box::pin(g1.notified());
-            let mut n2 = Box::pin(g2.notified());
-            let mut n3 = Box::pin(g3.notified());
-            let mut n4 = Box::pin(g4.notified());
+            let mut n2 = pin!(g2.notified());
+            let mut n3 = pin!(g3.notified());
+            let mut n4 = pin!(g4.notified());
             assert_eq!(n1.as_mut().poll(&mut cx1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cx2), Poll::Pending);
             assert_eq!(n3.as_mut().poll(&mut cx3), Poll::Pending);
@@ -2812,8 +2812,8 @@ mod tests {
             let g4 = slot.enter_async_bytes(0);
             let mut n1 = Box::pin(g1.notified());
             let mut n2 = Box::pin(g2.notified());
-            let mut n3 = Box::pin(g3.notified());
-            let mut n4 = Box::pin(g4.notified());
+            let mut n3 = pin!(g3.notified());
+            let mut n4 = pin!(g4.notified());
             assert_eq!(n1.as_mut().poll(&mut cxa1), Poll::Pending);
             assert_eq!(n2.as_mut().poll(&mut cxa2), Poll::Pending);
             assert_eq!(n3.as_mut().poll(&mut cxa3), Poll::Pending);
@@ -2855,11 +2855,11 @@ mod tests {
             let g2 = slot.enter_async_bytes(100);
             let g3 = slot.enter_async_bytes(0);
             let g4 = slot.enter_async_bytes(0);
-            let mut n2 = Box::pin(g2.notified());
-            let mut n3 = Box::pin(g3.notified());
-            let mut n4 = Box::pin(g4.notified());
+            let mut n2 = pin!(g2.notified());
+            let mut n3 = pin!(g3.notified());
+            let mut n4 = pin!(g4.notified());
             {
-                let mut n1 = Box::pin(g1.notified());
+                let mut n1 = pin!(g1.notified());
                 assert_eq!(n1.as_mut().poll(&mut cxb1), Poll::Pending);
                 assert_eq!(n2.as_mut().poll(&mut cxb2), Poll::Pending);
                 assert_eq!(n3.as_mut().poll(&mut cxb3), Poll::Pending);

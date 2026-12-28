@@ -672,6 +672,11 @@ impl TcpConnInner {
     /// closes inbound reads and retires outbound writes WITHOUT firing
     /// `close_wake`, allowing `drain_tcp_writes_on_shutdown` to flush
     /// already-queued bytes within its bounded grace period (`R2-BUG-03`).
+    ///
+    /// Symmetric with `WriterExitCleanup::drop` (`IO-R2-B1`): if the writer
+    /// already exited earlier after a local half-close (`shutdown_write`),
+    /// close `write_queue` and detach the target termination hook immediately
+    /// so `is_closed()` never stays `false` after `ActorSystem::shutdown()`.
     pub(crate) fn retire_writes_on_system_shutdown(&self) {
         {
             let mut slot = self.close_reason.lock().unwrap_or_else(|p| p.into_inner());
@@ -681,6 +686,11 @@ impl TcpConnInner {
         }
         self.read_control.mark_closed();
         self.write_queue.retire_writes();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.lifecycle.0.writer_exited.load(Ordering::Acquire) {
+            self.write_queue.close();
+            self.detach_target_terminate();
+        }
     }
 
     /// Graceful target-actor `Normal`/`Unreachable` exit transition (`R3-BUG-04`):
@@ -5027,5 +5037,86 @@ mod tests {
 
         conn.close();
         sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn io_r2_b1_half_closed_writer_already_exited_then_system_shutdown_marks_closed() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (peer_got_fin_tx, peer_got_fin_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_peer_tx, release_peer_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"half-close-payload");
+            let _ = peer_got_fin_tx.send(());
+            // Keep server write half open (no peer FIN yet) until client system shuts down.
+            let _ = release_peer_rx.await;
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let actor = sys
+            .spawn_ready(CollectorActor {
+                events: Arc::clone(&events),
+                notify: Arc::clone(&notify),
+                slow_delay: None,
+                dynamic_read: None,
+                expecting_header: false,
+            })
+            .await
+            .unwrap();
+
+        let conn = TcpClient::connect(&sys, addr, TcpConnConfig::default(), actor, IoMsg)
+            .await
+            .unwrap();
+
+        conn.writer()
+            .write_async(Bytes::from_static(b"half-close-payload"))
+            .await
+            .unwrap();
+        conn.writer().shutdown_write();
+
+        // Wait deterministically until peer receives our TCP FIN AND the local
+        // writer task has completely exited (`writer_exited == true`).
+        tokio::time::timeout(Duration::from_secs(5), peer_got_fin_rx)
+            .await
+            .expect("peer must observe TCP FIN")
+            .unwrap();
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !conn
+            .writer
+            .inner
+            .lifecycle
+            .0
+            .writer_exited
+            .load(Ordering::Acquire)
+        {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "writer task must exit after sending half-close FIN"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Reader is still open waiting on peer, so `is_closed()` must still be `false`.
+        assert!(!conn.writer().is_closed());
+
+        // Now shut down the owning `ActorSystem` while peer still holds socket open.
+        sys.shutdown().await.unwrap();
+
+        assert!(
+            conn.writer().is_closed(),
+            "IO-R2-B1: is_closed() must become true when SystemShutdown closes a half-closed connection whose writer already exited"
+        );
+        assert!(
+            conn.writer.inner.target_detach.lock().unwrap().is_none(),
+            "IO-R2-B1: target_detach must be revoked on SystemShutdown after writer already exited"
+        );
+
+        let _ = release_peer_tx.send(());
+        srv_task.await.unwrap();
     }
 }

@@ -426,6 +426,8 @@ impl RegistryServ {
             Err(error) => error,
         };
 
+        let err_code = reply_err.code;
+        let has_msg = reply_err.message.is_some();
         let response_frame = WireFrame::ResponseErr(ResponseErrFrame {
             source_actor: Some(ActorId::REGISTRY_SERV),
             dest_actor,
@@ -433,15 +435,38 @@ impl RegistryServ {
             priority: req.priority,
             error: RequestError::Failed(reply_err),
         });
-        // `W2R7-B7`: Enforce session_id isolation on RegistryServ replies so a
-        // disconnect + same-InstanceNonce reconnect cannot receive stale S1 replies.
-        let _ = sys.remote_manager().send_control_frame_or_routed_session(
-            sys,
-            peer,
-            peer_nonce,
-            ingress_session_id,
-            &response_frame,
-        );
+        // `W2R7-B7` & `W3R4-B1`: Enforce session_id isolation on RegistryServ
+        // replies; if an oversized diagnostic message exceeds `max_frame_size`
+        // (direct or routed), retry once with the diagnostic text stripped so
+        // callers fail fast with the exact `ErrorCode` instead of hanging until
+        // `remote_lookup_timeout`.
+        if sys
+            .remote_manager()
+            .send_control_frame_or_routed_session(
+                sys,
+                peer,
+                peer_nonce,
+                ingress_session_id,
+                &response_frame,
+            )
+            .is_err()
+            && has_msg
+        {
+            let stripped = WireFrame::ResponseErr(ResponseErrFrame {
+                source_actor: Some(ActorId::REGISTRY_SERV),
+                dest_actor,
+                message_id: req.message_id,
+                priority: req.priority,
+                error: RequestError::Failed(ActorError::new(err_code)),
+            });
+            let _ = sys.remote_manager().send_control_frame_or_routed_session(
+                sys,
+                peer,
+                peer_nonce,
+                ingress_session_id,
+                &stripped,
+            );
+        }
     }
 
     fn execute_request(sys: &ActorSystem, req: &RequestFrame) -> Result<WireActorRef, ActorError> {
@@ -1234,6 +1259,20 @@ mod tests {
         .expect_err("direct oversized ResponseOk must return FrameTooLarge");
         assert_eq!(dir_resp_err.code, ErrorCode::FrameTooLarge);
 
+        // `W3R4-B1` (direct): Valid 170-byte unknown lookup name fits request
+        // (243 <= 256 B), but server `ActorNotExported` message (`222 B`) makes
+        // full `ResponseErr` `262 > 256 B`; stripped retry must deliver
+        // `ActorNotExported` immediately instead of hanging 10s!
+        let long_missing_dir = "n".repeat(170);
+        let missing_dir_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli.remote_lookup::<MiniProto>(srv_nid, &long_missing_dir),
+        )
+        .await
+        .expect("W3R4-B1: direct oversized ResponseErr must strip message and reply fast")
+        .expect_err("unknown 170B name must fail with ActorNotExported");
+        assert_eq!(missing_dir_err.code, ErrorCode::ActorNotExported);
+
         // Link remains completely healthy and serves normal lookup immediately.
         let proxy = cli
             .remote_lookup::<MiniProto>(srv_nid, "ok_svc")
@@ -1276,6 +1315,20 @@ mod tests {
         .expect("W3R3-B1: routed oversized ResponseOk must bounce immediately without hanging")
         .expect_err("W3R3-B1: routed oversized ResponseOk must return FrameTooLarge");
         assert_eq!(rt_resp_err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R4-B1` (routed): Valid 150-byte unknown lookup name fits routed
+        // request (`223 + 23 = 246 <= 256 B`), but server `ActorNotExported`
+        // message makes routed `ResponseErr` `242 + 23 = 265 > 256 B`; stripped
+        // retry must deliver `ActorNotExported` immediately!
+        let long_missing_rt = "q".repeat(150);
+        let missing_rt_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli_r.remote_lookup::<MiniProto>(srv.node_id(), &long_missing_rt),
+        )
+        .await
+        .expect("W3R4-B1: routed oversized ResponseErr must strip message and reply fast")
+        .expect_err("unknown 150B routed name must fail with ActorNotExported");
+        assert_eq!(missing_rt_err.code, ErrorCode::ActorNotExported);
 
         // Routed path remains healthy and resolves `ok_svc` cleanly.
         let routed_proxy = cli_r

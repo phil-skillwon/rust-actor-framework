@@ -1509,20 +1509,49 @@ impl SpawnServ {
         priority: Priority,
         error: ActorError,
     ) {
-        let _ = sys.remote_manager().send_control_frame_for_spawn(
-            sys,
-            peer,
-            peer_nonce,
-            expected_session_id,
-            allow_routed_fallback,
-            &WireFrame::ResponseErr(ResponseErrFrame {
+        let err_code = error.code;
+        let has_msg = error.message.is_some();
+        let dest = dest_actor.unwrap_or(ActorId::SPAWN_SERV);
+        let frame = WireFrame::ResponseErr(ResponseErrFrame {
+            source_actor: Some(ActorId::SPAWN_SERV),
+            dest_actor: dest,
+            message_id,
+            priority,
+            error: RequestError::Failed(error),
+        });
+        // `W3R4-B1`: If a factory error/panic diagnostic string or long
+        // factory-name mismatch exceeds `max_frame_size`, retry once with the
+        // diagnostic text stripped so the requester receives the exact
+        // `ErrorCode` immediately instead of hanging until `remote_spawn` timeout.
+        if sys
+            .remote_manager()
+            .send_control_frame_for_spawn(
+                sys,
+                peer,
+                peer_nonce,
+                expected_session_id,
+                allow_routed_fallback,
+                &frame,
+            )
+            .is_err()
+            && has_msg
+        {
+            let stripped = WireFrame::ResponseErr(ResponseErrFrame {
                 source_actor: Some(ActorId::SPAWN_SERV),
-                dest_actor: dest_actor.unwrap_or(ActorId::SPAWN_SERV),
+                dest_actor: dest,
                 message_id,
                 priority,
-                error: RequestError::Failed(error),
-            }),
-        );
+                error: RequestError::Failed(ActorError::new(err_code)),
+            });
+            let _ = sys.remote_manager().send_control_frame_for_spawn(
+                sys,
+                peer,
+                peer_nonce,
+                expected_session_id,
+                allow_routed_fallback,
+                &stripped,
+            );
+        }
     }
 
     /// Client-side `remote_spawn`: encodes `args`, dispatches to `SpawnServ(id=2)`
@@ -4534,6 +4563,17 @@ mod tests {
             FactoryOptions::event(),
         )
         .unwrap();
+        srv2.register_factory(
+            "long_err_w",
+            |_args: LargeBytesArgs| -> Result<CounterActor, ActorError> {
+                Err(ActorError::with_message(
+                    ErrorCode::InvalidArgument,
+                    "E".repeat(600),
+                ))
+            },
+            FactoryOptions::event(),
+        )
+        .unwrap();
 
         // Direct link: 430-byte blob fits inside `512` for inner payload (~495 B)
         // but total `FrameHeader(8) + RequestFrame(46) + payload(~495) = ~549 > 512`!
@@ -4565,6 +4605,22 @@ mod tests {
             .await
             .expect_err("W3R3-B2: oversized factory_name must return CollectionTooLarge");
         assert_eq!(huge_factory_err.code, ErrorCode::CollectionTooLarge);
+
+        // `W3R4-B1` (direct): Factory returning 600B diagnostic message under
+        // `max_frame_size = 512` must strip diagnostic text and deliver exact
+        // `ErrorCode::InvalidArgument` immediately (never RequestTimeout)!
+        let long_err_dir = cli_dir
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2_nid,
+                "long_err_w",
+                LargeBytesArgs {
+                    blob: bytes::Bytes::new(),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("W3R4-B1: direct oversized factory error must return InvalidArgument");
+        assert_eq!(long_err_dir.code, ErrorCode::InvalidArgument);
 
         // Same direct link remains healthy for a small spawn immediately afterwards.
         let ok_dir = cli_dir
@@ -4608,6 +4664,22 @@ mod tests {
             .await
             .expect_err("W3R2-B2: routed oversized remote_spawn must return FrameTooLarge");
         assert_eq!(rt_err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R4-B1` (routed): Factory returning 600B diagnostic message over
+        // relay under `max_frame_size = 512` must strip diagnostic text and
+        // deliver exact `ErrorCode::InvalidArgument` immediately!
+        let long_err_rt = cli_rt
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2.node_id(),
+                "long_err_w",
+                LargeBytesArgs {
+                    blob: bytes::Bytes::new(),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("W3R4-B1: routed oversized factory error must return InvalidArgument");
+        assert_eq!(long_err_rt.code, ErrorCode::InvalidArgument);
 
         // Same routed path remains healthy for a small routed spawn immediately afterwards.
         let ok_rt = cli_rt

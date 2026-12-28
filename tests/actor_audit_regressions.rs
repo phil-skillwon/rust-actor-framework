@@ -625,14 +625,18 @@ fn act_b3_b4_on_exit_scheduling_returns_cancelled_without_leaks_or_keepalives() 
             .unwrap();
         wait_exit.await;
 
-        // Wait for actor to be fully terminated.
+        // Wait for actor to complete Steps 4-6 teardown (including `unregister_active_actor`).
         drop(actor);
-        for _ in 0..200 {
-            if weak.upgrade().is_none() && sys.snapshot().active_user_actors == 0 {
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak.upgrade().is_some()
+                || sys.snapshot().active_user_actors > 0
+                || sys.snapshot().active_detached_tasks > 0
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("actor must finish tearing down after on_exit");
         assert!(weak.upgrade().is_none());
         assert_eq!(sys.snapshot().active_user_actors, 0);
         assert_eq!(sys.snapshot().active_detached_tasks, 0);
@@ -798,7 +802,7 @@ fn act_b3_stream_cancel_after_credit_release_never_hangs_and_eof_releases_handle
         // Wait until all cancelled pullers exit cleanly.
         tokio::time::timeout(Duration::from_secs(5), async {
             while sys.snapshot().active_detached_tasks > 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -824,7 +828,7 @@ fn act_b3_stream_cancel_after_credit_release_never_hangs_and_eof_releases_handle
         drop(actor);
         tokio::time::timeout(Duration::from_secs(5), async {
             while weak.upgrade().is_some() || sys.snapshot().active_detached_tasks > 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -929,7 +933,7 @@ fn act_b5_retained_init_ctx_dropped_after_adoption_cleans_up_timers() {
                 || !interval_dropped.load(Ordering::SeqCst)
                 || !idle_dropped.load(Ordering::SeqCst)
             {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await

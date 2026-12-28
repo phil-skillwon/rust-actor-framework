@@ -99,7 +99,7 @@ impl StreamRegProtoHandler for StreamRegActor {
             if let Some(ref sub) = self.sub {
                 sub.cancel();
             }
-            self.notify.notify_waiters();
+            self.notify.notify_one();
         }
     }
 
@@ -356,7 +356,7 @@ impl Actor for PhaseAUserActor {
 impl PhaseAUserProtoHandler for PhaseAUserActor {
     async fn handle_wait_and_flush(&mut self, ctx: &mut Context<Self>, _msg: WaitShutdownAndFlush) {
         let mut sig = ctx.system().shutdown_signal();
-        self.armed.notify_waiters();
+        self.armed.notify_one();
         sig.wait().await;
         // Now strictly in Phase A (`SYS_DRAINING`): user actor flushes via BOTH
         // `ctx.mail().request()` and `ctx.mail().send()` to the `hidden` daemon!
@@ -887,7 +887,7 @@ impl Actor for HangingAsyncLinked {
 
     fn on_exit(&mut self, _ctx: &mut Context<Self>, reason: ExitReason) {
         *self.exit_reason.lock().unwrap() = Some(reason);
-        self.exited.notify_waiters();
+        self.exited.notify_one();
     }
 
     fn on_linked_down(&mut self, _ctx: &mut Context<Self>, _exit: Exit) {
@@ -897,7 +897,7 @@ impl Actor for HangingAsyncLinked {
 
 impl AsyncLinkKillProtoHandler for HangingAsyncLinked {
     async fn handle_hang(&mut self, _ctx: &mut Context<Self>, _msg: HangAsync) {
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         std::future::pending::<()>().await;
     }
 }
@@ -932,7 +932,7 @@ impl DemonitorRaceProtoHandler for DemonitorRaceActor {
         tokio::time::sleep(Duration::from_millis(30)).await;
         // Now demonitor BEFORE returning from this handler -> queued `Down` MUST be suppressed!
         ctx.demonitor(mid);
-        self.done.notify_waiters();
+        self.done.notify_one();
     }
 }
 
@@ -1009,7 +1009,7 @@ async fn m1_m2_m3_m4_batch_preempt_companion_policy_linked_kill_and_demonitor_su
     impl LinkerProtoHandler for LinkerActor {
         fn handle_link(&mut self, ctx: &mut Context<Self>, msg: DoLink) {
             ctx.link(&msg.0);
-            self.linked.notify_waiters();
+            self.linked.notify_one();
         }
     }
     let linked_notify = Arc::new(Notify::new());

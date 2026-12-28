@@ -284,7 +284,7 @@ async fn r2_perf03_bounded_mailbox_mass_waiter_wakeup_over_64_tasks() {
         }));
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
-    gate.notify_waiters();
+    gate.notify_one();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         for h in handles {
@@ -344,9 +344,9 @@ impl Actor for PhaseABlocker {
 impl PhaseABlockerProtoHandler for PhaseABlocker {
     async fn handle_arm(&mut self, ctx: &mut Context<Self>, _msg: WaitShutdownAndHold) {
         let mut sig = ctx.system().shutdown_signal();
-        self.armed.notify_waiters();
+        self.armed.notify_one();
         sig.wait().await;
-        self.entered_phase_a.notify_waiters();
+        self.entered_phase_a.notify_one();
         self.allow_finish.notified().await;
     }
 }
@@ -423,7 +423,7 @@ async fn r2_bug09_phase_a_delegate_to_hidden_actor_and_owned_cancelled_shutdown_
         .expect("Phase A delegate to hidden actor must succeed");
     assert_eq!(ans, 70);
 
-    allow2.notify_waiters();
+    allow2.notify_one();
     drop(blocker2);
     drop(delegator2);
     drop(hidden2);
@@ -459,7 +459,7 @@ async fn r2_bug09_phase_a_delegate_to_hidden_actor_and_owned_cancelled_shutdown_
             }
             // Cancel `sd_fut` by dropping it mid-Phase-A!
         });
-        allow.notify_waiters();
+        allow.notify_one();
         drop(blocker);
         drop(owned);
         owned_done_bg.store(true, Ordering::Release);

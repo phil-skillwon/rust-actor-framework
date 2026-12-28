@@ -7116,7 +7116,7 @@ mod tests {
             .expect("C->A barrier after forged ResponseOk");
 
         // Now release B's authentic reply (42 + 1000 == 1042)!
-        release.notify_waiters();
+        release.notify_one();
         let authentic = req_fut.await.expect("authentic reply from B");
         assert_eq!(
             authentic, 1042,

@@ -3202,7 +3202,7 @@ async fn s40_recipient_and_weak_recipient_lifecycle_gc_and_backpressure() {
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(!sender_task.is_finished());
-    gate.notify_waiters();
+    gate.notify_one();
     sender_task.await.unwrap().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(2);

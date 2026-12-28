@@ -5084,10 +5084,12 @@ impl ProxyRegistry {
                         let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
                             || !st.monitors.is_empty()
                             || !st.links.is_empty();
-                        // `W2R6-B9`: Always (re-)emit `ProxyWatch` when referenced
-                        // and not unwatched so a mid-flush abrupt close + retry
-                        // onto a fresh relay socket never loses watcher registration.
-                        let send_watch = is_referenced && !st.unwatch_sent;
+                        // `W2R6-B9` & `W2R11-B1`: Always (re-)emit `ProxyWatch` when
+                        // referenced OR already marked `watch_sent` (so an unreferenced
+                        // proxy concurrently revived `0 -> 1` before GC cannot end up
+                        // live on the new relay with `watch_sent == true` and no server
+                        // watcher).
+                        let send_watch = (is_referenced || st.watch_sent) && !st.unwatch_sent;
                         let ProxyConnState::Connecting {
                             ref mut queued,
                             ref mut queued_bytes,
@@ -5654,10 +5656,13 @@ impl ProxyRegistry {
                                 let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
                                     || !st.monitors.is_empty()
                                     || !st.links.is_empty();
-                                // `W2R6-B9`: Always (re-)emit `ProxyWatch` when referenced
-                                // and not unwatched so a mid-flush abrupt close + retry
-                                // onto a replacement socket never drops watcher registration.
-                                let send_watch = is_referenced && !st.unwatch_sent;
+                                // `W2R6-B9` & `W2R11-B1`: Always (re-)emit `ProxyWatch` when
+                                // referenced OR already marked `watch_sent` (so a proxy
+                                // whose last ref dropped before GC and is concurrently
+                                // revived `0 -> 1` cannot end up live on `conn` with
+                                // `watch_sent == true` and zero server watcher).
+                                let send_watch =
+                                    (is_referenced || st.watch_sent) && !st.unwatch_sent;
                                 let ProxyConnState::Connecting {
                                     ref mut queued,
                                     ref mut queued_bytes,
@@ -5843,7 +5848,10 @@ impl ProxyRegistry {
                                 let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
                                     || !st.monitors.is_empty()
                                     || !st.links.is_empty();
-                                if is_referenced && !st.unwatch_sent && !conn.is_closed() {
+                                if (is_referenced || st.watch_sent)
+                                    && !st.unwatch_sent
+                                    && !conn.is_closed()
+                                {
                                     st.watch_sent = true;
                                     let frame = WireFrame::ProxyWatch {
                                         target: pcb.addr().actor_id,
@@ -5863,8 +5871,12 @@ impl ProxyRegistry {
                                             pcb.export_gen(),
                                         ));
                                     }
-                                } else if !is_referenced {
-                                    // `W2R2-B17`: Keep GC invariant consistent with `Routed -> Ready`.
+                                }
+                                if !is_referenced {
+                                    // `W2R2-B17` & `W2R11-B1`: Always run GC check when
+                                    // unreferenced (even after re-emitting `ProxyWatch`)
+                                    // so an un-revived proxy immediately sends a higher-
+                                    // `watch_seq` `ProxyUnwatch` and GCs cleanly.
                                     check_gc_after_flush = true;
                                 }
                             }
@@ -5885,7 +5897,10 @@ impl ProxyRegistry {
                                 let is_referenced = pcb.strong_refs.load(Ordering::Acquire) > 0
                                     || !st.monitors.is_empty()
                                     || !st.links.is_empty();
-                                if is_referenced && !st.unwatch_sent && !conn.is_closed() {
+                                if (is_referenced || st.watch_sent)
+                                    && !st.unwatch_sent
+                                    && !conn.is_closed()
+                                {
                                     st.watch_sent = true;
                                     let frame = WireFrame::ProxyWatch {
                                         target: pcb.addr().actor_id,
@@ -5902,7 +5917,12 @@ impl ProxyRegistry {
                                             pcb.export_gen(),
                                         ));
                                     }
-                                } else if !is_referenced {
+                                }
+                                if !is_referenced {
+                                    // `W2R11-B1`: Always run GC check when unreferenced
+                                    // so an un-revived proxy sends a matching higher-seq
+                                    // `ProxyUnwatch` on `conn` while a concurrently
+                                    // revived proxy stays watched.
                                     check_gc_after_flush = true;
                                 }
                             }
@@ -10631,5 +10651,176 @@ mod tests {
         sys_a.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
         sys_c.shutdown().await.unwrap();
+    }
+
+    /// `W2R11-B1` regression: `promote_connecting_for_peer` MUST re-emit
+    /// `ProxyWatch` on the replacement direct socket when `strong_refs == 0`
+    /// and `watch_sent == true` (across `Ready -> Ready`, `Routed -> Ready`,
+    /// and partially-flushed `Connecting -> Ready`) so a concurrent `0 -> 1`
+    /// revival before `maybe_unwatch_and_gc` never leaves a live proxy with
+    /// zero server-side watcher, while an un-revived proxy immediately follows
+    /// up with a higher-`watch_seq` `ProxyUnwatch` and GCs cleanly (and normal
+    /// `watch_sent == false` unreferenced `Connecting` proxies still emit zero
+    /// watch/unwatch frames).
+    #[tokio::test]
+    async fn w2r11_b1_promote_reemits_watch_for_unreferenced_watched_proxy_and_gcs() {
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+
+        use crate::codec::WireActorRef;
+        use crate::id::{ActorAddr, ActorId, ExportGeneration, InstanceNonce, NodeId};
+        use crate::remote::AdvertisedEndpoint;
+        use crate::remote::connection::ConnectionHandle;
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let reg = sys.remote_manager().proxy_registry();
+        let peer = NodeId::new(0x0011_B101);
+        let nonce = InstanceNonce::new(0x0011_B102);
+        let session_id = 77u64;
+
+        let l_old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_old = l_old.local_addr().unwrap();
+        let (c_old_res, s_old_res) =
+            tokio::join!(tokio::net::TcpStream::connect(a_old), l_old.accept());
+        let (c_old, (_s_old, _)) = (c_old_res.unwrap(), s_old_res.unwrap());
+        let conn_old = ConnectionHandle::spawn_with_session(
+            sys.clone(),
+            peer,
+            nonce,
+            101,
+            session_id,
+            1,
+            true,
+            crate::remote::transport::TransportStream::Plain(c_old),
+            crate::remote::frame::FrameDecoder::new(sys.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+
+        let l_new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_new = l_new.local_addr().unwrap();
+        let (c_new_res, s_new_res) =
+            tokio::join!(tokio::net::TcpStream::connect(a_new), l_new.accept());
+        let (c_new, (mut s_new, _)) = (c_new_res.unwrap(), s_new_res.unwrap());
+        let conn_new = ConnectionHandle::spawn_with_session(
+            sys.clone(),
+            peer,
+            nonce,
+            102,
+            session_id,
+            2,
+            true,
+            crate::remote::transport::TransportStream::Plain(c_new),
+            crate::remote::frame::FrameDecoder::new(sys.config().max_frame_size),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
+        );
+
+        let ep = AdvertisedEndpoint::tcp(a_new);
+        let mk_wire = |aid: u64| WireActorRef {
+            addr: ActorAddr::new(peer, ActorId::new(aid)),
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: ExportGeneration::INITIAL,
+            endpoint: ep,
+            advertised_host: None,
+        };
+
+        // 1. `Ready(conn_old)` with `strong_refs == 0 && watch_sent == true`
+        let w_ready = mk_wire(1001);
+        let pcb_ready =
+            reg.allocate_ready_pcb::<EchoProto>(&sys, w_ready.clone(), Arc::clone(&conn_old));
+        pcb_ready.strong_refs.store(0, Ordering::Release);
+
+        // 2. `Routed` with `strong_refs == 0 && watch_sent == true`
+        let w_routed = mk_wire(1002);
+        let pcb_routed = reg.allocate_routed_pcb::<EchoProto>(&sys, w_routed.clone());
+        pcb_routed.strong_refs.store(0, Ordering::Release);
+
+        // 3. `Connecting` (mid-flush retry) with `strong_refs == 0 && watch_sent == true`
+        let w_conn_watched = mk_wire(1003);
+        let pcb_conn_watched =
+            reg.allocate_connecting_pcb::<EchoProto>(&sys, w_conn_watched.clone());
+        pcb_conn_watched.strong_refs.store(0, Ordering::Release);
+        pcb_conn_watched.state.lock().unwrap().watch_sent = true;
+
+        // 4. `Connecting` (normal unreferenced) with `strong_refs == 0 && watch_sent == false`
+        let w_conn_unwatched = mk_wire(1004);
+        let pcb_conn_unwatched =
+            reg.allocate_connecting_pcb::<EchoProto>(&sys, w_conn_unwatched.clone());
+        pcb_conn_unwatched.strong_refs.store(0, Ordering::Release);
+
+        {
+            let mut map = reg.proxies.lock().unwrap();
+            map.insert(w_ready.addr, Arc::clone(&pcb_ready));
+            map.insert(w_routed.addr, Arc::clone(&pcb_routed));
+            map.insert(w_conn_watched.addr, Arc::clone(&pcb_conn_watched));
+            map.insert(w_conn_unwatched.addr, Arc::clone(&pcb_conn_unwatched));
+        }
+
+        reg.promote_connecting_for_peer(peer, Arc::clone(&conn_new));
+
+        // All four unreferenced proxies must have GC'd cleanly after promotion.
+        assert!(reg.get_existing(w_ready.addr).is_none());
+        assert!(reg.get_existing(w_routed.addr).is_none());
+        assert!(reg.get_existing(w_conn_watched.addr).is_none());
+        assert!(reg.get_existing(w_conn_unwatched.addr).is_none());
+
+        // Read all emitted control frames on `conn_new` (bounded by a trailing Ping sentinel).
+        conn_new
+            .send_control_frame(&WireFrame::Ping { seq: 0x11B1 })
+            .unwrap();
+        let mut decoder = crate::remote::frame::FrameDecoder::new(sys.config().max_frame_size);
+        let mut watches: HashMap<ActorId, u64> = HashMap::new();
+        let mut unwatches: HashMap<ActorId, u64> = HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let raw = tokio::time::timeout(rem, decoder.read_next_frame(&mut s_new))
+                .await
+                .expect("timed out reading frames on conn_new")
+                .unwrap()
+                .expect("unexpected EOF on conn_new");
+            let mut dec = DecodeCtx::new(&sys);
+            match WireFrame::decode_raw(raw, &mut dec).unwrap() {
+                WireFrame::ProxyWatch {
+                    target, watch_seq, ..
+                } => {
+                    let prev = watches.insert(target, watch_seq.expect("watch_seq present"));
+                    assert!(prev.is_none(), "duplicate ProxyWatch for {target}");
+                }
+                WireFrame::ProxyUnwatch {
+                    target, watch_seq, ..
+                } => {
+                    let prev = unwatches.insert(target, watch_seq.expect("watch_seq present"));
+                    assert!(prev.is_none(), "duplicate ProxyUnwatch for {target}");
+                }
+                WireFrame::Ping { seq: 0x11B1 } => break,
+                _ => {}
+            }
+        }
+
+        // Actors 1001, 1002, 1003 (`watch_sent == true`) MUST each have emitted
+        // `ProxyWatch(w1)` followed by `ProxyUnwatch(w2)` with `w2 > w1` on `conn_new`.
+        for aid in [ActorId::new(1001), ActorId::new(1002), ActorId::new(1003)] {
+            let w_seq = watches
+                .get(&aid)
+                .copied()
+                .unwrap_or_else(|| panic!("W2R11-B1: missing ProxyWatch on conn_new for {aid}"));
+            let u_seq = unwatches
+                .get(&aid)
+                .copied()
+                .unwrap_or_else(|| panic!("W2R11-B1: missing ProxyUnwatch on conn_new for {aid}"));
+            assert!(
+                u_seq > w_seq,
+                "W2R11-B1: ProxyUnwatch ({u_seq}) must strictly follow ProxyWatch ({w_seq}) for {aid}"
+            );
+        }
+        // Actor 1004 (`watch_sent == false`) MUST NOT emit redundant watch/unwatch frames.
+        assert!(!watches.contains_key(&ActorId::new(1004)));
+        assert!(!unwatches.contains_key(&ActorId::new(1004)));
+
+        conn_old.close();
+        conn_new.close();
+        sys.shutdown().await.unwrap();
     }
 }

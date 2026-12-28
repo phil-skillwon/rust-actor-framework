@@ -1563,7 +1563,13 @@ impl RemoteManager {
                 .filter(|&prev_nh| prev_nh != next_hop_peer)
                 .and_then(|prev_nh| peers.get(&prev_nh).map(|rec| Arc::clone(&rec.active)));
             let no_direct = !peers.contains_key(&target_node);
-            let hop_live = peers.contains_key(&next_hop_peer);
+            // `W2R11-B2`: A closing `next_hop_peer` (`active.is_closed() == true`)
+            // awaiting `on_connection_closed` is NOT a live relay hop; treating it
+            // as live would wipe `connecting[target_node]` and cause
+            // `on_connection_closed` to tear down an active direct lazy dial!
+            let hop_live = peers
+                .get(&next_hop_peer)
+                .is_some_and(|rec| !rec.active.is_closed());
             if no_direct && hop_live {
                 connecting.remove(&target_node);
             }
@@ -12757,5 +12763,205 @@ mod tests {
         sys_a.shutdown().await.unwrap();
         sys_b1.shutdown().await.unwrap();
         sys_b2.shutdown().await.unwrap();
+    }
+
+    /// `W2R11-B2` regression: `add_route(target, closing_relay)` while
+    /// `peers[closing_relay].active.is_closed() == true` (before
+    /// `on_connection_closed(closing_relay)` acquires `peers.write()`) MUST:
+    /// 1. Preserve an active direct lazy dial (`connecting_nodes[target]`,
+    ///    `Connecting` proxy, and `monitor_node(target)`) both across `add_route`
+    ///    and across the subsequent `on_connection_closed(closing_relay)`.
+    /// 2. Immediately tear down existing `Routed` state when re-pointing a live
+    ///    route onto an already-closing relay without an active direct dial.
+    #[tokio::test]
+    async fn w2r11_b2_add_route_via_closing_relay_preserves_direct_dial_and_tears_down_old_route() {
+        use crate::remote::AdvertisedEndpoint;
+
+        let sys_a = ActorSystem::new(ActorSystemConfig {
+            allow_indirect_routing: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mgr = sys_a.remote_manager();
+
+        let spawn_dummy_conn = |peer: NodeId, nonce: u64, att: u64| {
+            let sys = sys_a.clone();
+            async move {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                let (c_res, s_res) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+                let (c, (_s, _)) = (c_res.unwrap(), s_res.unwrap());
+                let h = crate::remote::connection::ConnectionHandle::spawn_with_session(
+                    sys,
+                    peer,
+                    InstanceNonce::new(nonce),
+                    att,
+                    att,
+                    att,
+                    true,
+                    crate::remote::transport::TransportStream::Plain(c),
+                    FrameDecoder::new(64 * 1024),
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _, _| {}),
+                );
+                (h, addr)
+            }
+        };
+
+        let relay_closing = NodeId::new(0x0011_B201);
+        let relay_live = NodeId::new(0x0011_B202);
+        let target_dial = NodeId::new(0x0011_B203);
+        let target_routed = NodeId::new(0x0011_B204);
+
+        let (conn_closing, addr_closing) = spawn_dummy_conn(relay_closing, 201, 501).await;
+        let (conn_live, addr_live) = spawn_dummy_conn(relay_live, 202, 502).await;
+
+        {
+            let mut peers = mgr.peers.write().unwrap();
+            peers.insert(
+                relay_closing,
+                super::PeerRecord {
+                    peer_nonce: conn_closing.peer_nonce(),
+                    session_id: 501,
+                    initiator_attempt_id: 501,
+                    active: Arc::clone(&conn_closing),
+                    registered_endpoints: Vec::new(),
+                    registered_hosts: Mutex::new(Vec::new()),
+                },
+            );
+            peers.insert(
+                relay_live,
+                super::PeerRecord {
+                    peer_nonce: conn_live.peer_nonce(),
+                    session_id: 502,
+                    initiator_attempt_id: 502,
+                    active: Arc::clone(&conn_live),
+                    registered_endpoints: Vec::new(),
+                    registered_hosts: Mutex::new(Vec::new()),
+                },
+            );
+        }
+
+        // Simulate `relay_closing` already sealed closed before `on_connection_closed` runs.
+        conn_closing.close();
+        assert!(conn_closing.is_closed());
+
+        // ── Case 1: Active direct lazy dial to `target_dial` MUST survive
+        //    `add_route(target_dial, relay_closing)` + `on_connection_closed(relay_closing)`.
+        mgr.connecting_nodes
+            .lock()
+            .unwrap()
+            .insert(target_dial, 999);
+        let wire_dial = crate::codec::WireActorRef {
+            addr: crate::id::ActorAddr::new(target_dial, crate::id::ActorId::new(42)),
+            protocol_id: crate::id::ProtocolId::new(0x1234),
+            export_gen: crate::id::ExportGeneration::INITIAL,
+            endpoint: AdvertisedEndpoint::tcp(addr_closing),
+            advertised_host: None,
+        };
+        #[derive(Clone, Debug)]
+        struct DummyProto;
+        impl crate::protocol::Protocol for DummyProto {
+            const WIRE_NAME: &'static str = "raf.test.w2r11_b2.dummy";
+            const PROTOCOL_ID: crate::id::ProtocolId = crate::id::ProtocolId::new(0x1234);
+            const PROTOCOL_VERSION: crate::id::ProtocolVersion = crate::id::ProtocolVersion::V1;
+            const CODEC_ID: crate::id::CodecId = crate::id::CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(
+                p: crate::protocol::Payload<Self>,
+                _: Option<crate::request::promise::RawReplyRoute>,
+            ) -> Self {
+                match p {
+                    crate::protocol::Payload::Owned(v) => v,
+                    crate::protocol::Payload::Shared(s) => (*s).clone(),
+                }
+            }
+        }
+        let encode_dummy = |_: &DummyProto,
+                            _: &mut bytes::BytesMut,
+                            _: &mut EncodeCtx<'_>|
+         -> Result<crate::id::VariantId, ActorError> {
+            Ok(crate::id::VariantId::new(1))
+        };
+        let (proxy_dial, is_conn) = mgr
+            .proxy_registry()
+            .get_or_create_connecting_proxy::<DummyProto>(&sys_a, wire_dial, encode_dummy)
+            .unwrap();
+        assert!(is_conn);
+        let mon_fired = Arc::new(AtomicBool::new(false));
+        let mon_fired_cb = Arc::clone(&mon_fired);
+        let mon_id = crate::actor::lifecycle::allocate_node_monitor_id();
+        mgr.register_node_monitor(
+            sys_a.node_id(),
+            mon_id,
+            target_dial,
+            Box::new(move |_| {
+                mon_fired_cb.store(true, Ordering::Release);
+            }),
+        );
+
+        sys_a.add_route(target_dial, relay_closing).unwrap();
+        assert_eq!(
+            mgr.connecting_nodes
+                .lock()
+                .unwrap()
+                .get(&target_dial)
+                .copied(),
+            Some(999),
+            "W2R11-B2: add_route via closing relay must not wipe active direct lazy dial"
+        );
+        assert!(!proxy_dial.is_closed());
+        assert!(!mon_fired.load(Ordering::Acquire));
+
+        // ── Case 2: Re-pointing a LIVE route (`target_routed -> relay_live`) onto
+        //    `relay_closing` (with NO active direct dial) MUST immediately tear down
+        //    the `Routed` proxy to `target_routed`.
+        sys_a.add_route(target_routed, relay_live).unwrap();
+        let wire_routed = crate::codec::WireActorRef {
+            addr: crate::id::ActorAddr::new(target_routed, crate::id::ActorId::new(43)),
+            protocol_id: crate::id::ProtocolId::new(0x1234),
+            export_gen: crate::id::ExportGeneration::INITIAL,
+            endpoint: AdvertisedEndpoint::tcp(addr_live),
+            advertised_host: None,
+        };
+        let proxy_routed = mgr
+            .proxy_registry()
+            .get_or_create_routed_proxy::<DummyProto>(&sys_a, wire_routed, encode_dummy)
+            .unwrap();
+        assert!(!proxy_routed.is_closed());
+
+        sys_a.add_route(target_routed, relay_closing).unwrap();
+        assert!(
+            proxy_routed.is_closed(),
+            "W2R11-B2: re-pointing live route onto closing relay must immediately tear down routed proxy"
+        );
+
+        // Now run `on_connection_closed(relay_closing)`: `target_dial`'s direct
+        // lazy dial proxy & node monitor MUST still be preserved!
+        mgr.on_connection_closed_for_test(
+            &sys_a,
+            relay_closing,
+            conn_closing.attempt_id(),
+            ActorError::new(ErrorCode::RemoteLinkUnreachable),
+        );
+        assert_eq!(
+            mgr.connecting_nodes
+                .lock()
+                .unwrap()
+                .get(&target_dial)
+                .copied(),
+            Some(999),
+            "W2R11-B2: on_connection_closed(closing_relay) must preserve active direct lazy dial"
+        );
+        assert!(!proxy_dial.is_closed());
+        assert!(!mon_fired.load(Ordering::Acquire));
+
+        // Cleanup before shutdown.
+        mgr.demonitor_node(mon_id);
+        mgr.connecting_nodes.lock().unwrap().remove(&target_dial);
+        drop(proxy_dial);
+        drop(proxy_routed);
+        conn_live.close();
+        sys_a.shutdown().await.unwrap();
     }
 }

@@ -467,7 +467,9 @@ async fn run_probe_task<P: Protocol>(
                     }
                 }
                 if anchor.mailbox().has_envelopes() {
-                    unreachable_shutdown = true;
+                    if !draining {
+                        unreachable_shutdown = true;
+                    }
                     continue;
                 }
                 if draining {
@@ -651,8 +653,14 @@ mod tests {
         let watcher = ts.spawn_probe::<BasicProbeProto>().unwrap();
         let _mon = watcher.monitor(probe.actor_ref());
 
-        // Deliver `UserShutdown` directly and drop strong ref while checking
-        // `AlreadyClosed` preserves `ExitReason::UserShutdown`.
+        // Deliver a trailing business message + `UserShutdown` and drop strong ref
+        // so `AlreadyClosed` both drains the buffered message and preserves
+        // `ExitReason::UserShutdown` (never overwritten by `Unreachable`).
+        ts.system()
+            .async_client()
+            .mail(BasicProbeProto::Ping(99))
+            .send(probe.actor_ref())
+            .unwrap();
         let weak = probe.actor_ref().local_weak_header();
         weak.push_control(ControlSignal::UserShutdown);
         drop(probe);

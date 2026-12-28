@@ -147,7 +147,9 @@ fn with_protocol_key<R>(
     f: impl FnOnce(&metrics::Key) -> R,
 ) -> R {
     let idx = protocol_slot_index(kind, protocol);
-    PROTOCOL_KEY_CACHE.with(|cell| {
+    let mut f = Some(f);
+    match PROTOCOL_KEY_CACHE.try_with(|cell| {
+        let f = f.take().expect("closure invoked once");
         if let Ok(cache) = cell.try_borrow()
             && let Some(entry) = &cache[idx]
             && entry.kind == kind
@@ -172,7 +174,15 @@ fn with_protocol_key<R>(
             return f(&fallback);
         }
         f(&key)
-    })
+    }) {
+        Ok(res) => res,
+        Err(_) => {
+            // Thread-local storage is already torn down during OS thread exit;
+            // fall back without panicking.
+            let key = build_protocol_key(kind, protocol);
+            (f.take().expect("closure not invoked on TLS AccessError"))(&key)
+        }
+    }
 }
 
 #[cfg(feature = "metrics")]
@@ -183,7 +193,9 @@ fn with_panic_key<R>(
     f: impl FnOnce(&metrics::Key) -> R,
 ) -> R {
     let idx = panic_slot_index(protocol, hook);
-    PANIC_KEY_CACHE.with(|cell| {
+    let mut f = Some(f);
+    match PANIC_KEY_CACHE.try_with(|cell| {
+        let f = f.take().expect("closure invoked once");
         if let Ok(cache) = cell.try_borrow()
             && let Some(entry) = &cache[idx]
             && (std::ptr::eq(entry.protocol, protocol) || entry.protocol == protocol)
@@ -208,7 +220,13 @@ fn with_panic_key<R>(
             return f(&fallback);
         }
         f(&key)
-    })
+    }) {
+        Ok(res) => res,
+        Err(_) => {
+            let key = build_panic_key(protocol, hook);
+            (f.take().expect("closure not invoked on TLS AccessError"))(&key)
+        }
+    }
 }
 
 /// Per-actor lightweight batch telemetry tracker (`0`-byte ZST when
@@ -872,5 +890,48 @@ mod tests {
         assert_eq!(rec2.counter_value(&proc_key), 9);
         assert_eq!(rec2.counter_value(&full_key), 1);
         assert_eq!(rec2.counter_value(&panic_exit), 1);
+    }
+
+    #[test]
+    fn tel_r2_b1_key_cache_survives_os_thread_tls_teardown_without_panicking() {
+        struct DropTelemetryGuard;
+        impl Drop for DropTelemetryGuard {
+            fn drop(&mut self) {
+                // Invoked during OS thread TLS destruction — may execute after
+                // `PROTOCOL_KEY_CACHE` / `PANIC_KEY_CACHE` are already destroyed.
+                with_protocol_key(
+                    ProtocolMetricKind::ProcessedMessages,
+                    "test.telemetry.tls_drop",
+                    |k| {
+                        assert_eq!(k.name(), names::ACTOR_PROCESSED_MESSAGES_TOTAL);
+                    },
+                );
+                with_panic_key("test.telemetry.tls_drop", "drop", |k| {
+                    assert_eq!(k.name(), names::ACTOR_PANICS_TOTAL);
+                });
+            }
+        }
+        thread_local! {
+            static DROP_GUARD: std::cell::RefCell<Option<DropTelemetryGuard>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let handle = std::thread::spawn(|| {
+            // Initialize DROP_GUARD *before* touching `PROTOCOL_KEY_CACHE`/`PANIC_KEY_CACHE`
+            // so LIFO TLS destruction tears down the key caches first and then
+            // runs `DropTelemetryGuard::drop`.
+            DROP_GUARD.with(|slot| *slot.borrow_mut() = Some(DropTelemetryGuard));
+            with_protocol_key(
+                ProtocolMetricKind::ProcessedMessages,
+                "test.telemetry.tls_drop",
+                |k| assert_eq!(k.name(), names::ACTOR_PROCESSED_MESSAGES_TOTAL),
+            );
+            with_panic_key("test.telemetry.tls_drop", "drop", |k| {
+                assert_eq!(k.name(), names::ACTOR_PANICS_TOTAL)
+            });
+        });
+        handle
+            .join()
+            .expect("telemetry key cache must not panic during OS thread TLS destruction");
     }
 }

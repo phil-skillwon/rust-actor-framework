@@ -2164,6 +2164,101 @@ impl RemoteManager {
         }
     }
 
+    /// Sends pre-encoded `SpawnServ` control/response `bytes` to
+    /// `(peer, expected_nonce, expected_session_id)` without intermediate
+    /// copying, preserving `ErrorCode::FrameTooLarge` when wrapping in
+    /// `ReservedRouted` exceeds `max_frame_size` (`CW-B2`).
+    pub(crate) fn send_control_bytes_for_spawn(
+        &self,
+        sys: &ActorSystem,
+        peer: NodeId,
+        expected_nonce: Option<InstanceNonce>,
+        expected_session_id: Option<u64>,
+        allow_routed_fallback: bool,
+        bytes: Bytes,
+    ) -> Result<(), ActorError> {
+        let map_send_err = |err: SendError| {
+            let code = if err == SendError::NoRouteToReceivingNode {
+                ErrorCode::NoRouteToReceivingNode
+            } else {
+                ErrorCode::RemoteLinkUnreachable
+            };
+            ActorError::with_message(
+                code,
+                format!("failed to send SpawnServ control frame to {peer}: {err}"),
+            )
+        };
+        let Some(hop) = self.resolve_direct_or_indirect_hop(sys, peer) else {
+            return Err(map_send_err(if allow_routed_fallback {
+                SendError::NoRouteToReceivingNode
+            } else {
+                SendError::ProxyUnreachable
+            }));
+        };
+        match hop {
+            HopTarget::Direct(conn) => {
+                if expected_nonce.is_some_and(|n| conn.peer_nonce() != n)
+                    || expected_session_id
+                        .is_some_and(|sid| conn.session_id().is_some_and(|cs| cs != sid))
+                {
+                    return Err(map_send_err(SendError::ProxyUnreachable));
+                }
+                match conn.send_control_bytes_or_return(bytes) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                        let sid = expected_session_id.or_else(|| conn.session_id());
+                        if let Some(next) =
+                            self.get_connection_for_session(peer, conn.peer_nonce(), sid)
+                            && next.attempt_id() != conn.attempt_id()
+                        {
+                            return next
+                                .send_control_bytes_or_return(returned)
+                                .map_err(|(e, _)| map_send_err(e));
+                        }
+                        Err(map_send_err(SendError::ProxyUnreachable))
+                    }
+                    Err((e, _)) => Err(map_send_err(e)),
+                }
+            }
+            HopTarget::Indirect(relay_conn) => {
+                if !allow_routed_fallback {
+                    return Err(map_send_err(SendError::ProxyUnreachable));
+                }
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    sys.node_id(),
+                    peer,
+                    sys.config().max_route_hops,
+                    bytes,
+                    sys.config().max_frame_size,
+                )
+                .map_err(|(err, _)| err)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_session(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                            relay_conn.session_id(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| map_send_err(e));
+                        }
+                        Err(map_send_err(SendError::ProxyUnreachable))
+                    }
+                    Err((e, _)) => Err(map_send_err(e)),
+                }
+            }
+        }
+    }
+
     /// Sends a control/response frame either directly to `(peer, expected_nonce, expected_session_id)`
     /// or via a single atomic `resolve_direct_or_indirect_hop` lookup when
     /// `expected_nonce` is `None` (`S59`, `W2R2-P2`, `W2R6-B4`).

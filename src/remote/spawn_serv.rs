@@ -1479,22 +1479,87 @@ impl SpawnServ {
         priority: Priority,
         wire: WireActorRef,
     ) {
-        let mut payload = BytesMut::with_capacity(wire.encoded_len());
-        wire.encode_wire(&mut payload);
-        let _ = sys.remote_manager().send_control_frame_for_spawn(
-            sys,
-            peer,
-            peer_nonce,
-            expected_session_id,
-            allow_routed_fallback,
-            &WireFrame::ResponseOk(ResponseOkFrame {
-                source_actor: Some(ActorId::SPAWN_SERV),
-                dest_actor: dest_actor.unwrap_or(ActorId::SPAWN_SERV),
+        let dest = dest_actor.unwrap_or(ActorId::SPAWN_SERV);
+        let exact_resp_len = crate::remote::frame::FRAME_HEADER_LEN
+            .saturating_add(24)
+            .saturating_add(wire.encoded_len());
+        // `CW-B2`: Single-buffer `ResponseOk` encoding symmetric with
+        // `RegistryServ` (`W3R2-P1`, `W3R3-B1`): if direct framing or routed
+        // `+23 B` wrapping exceeds `max_frame_size`, immediately bounce a
+        // compact `ResponseErr(FrameTooLarge)` instead of silently dropping the
+        // reply and hanging duplicate/coalesced `remote_spawn` waiters until
+        // timeout (while leaving the already-independent `Completed` actor alive).
+        if exact_resp_len > sys.config().max_frame_size {
+            Self::send_err_now(
+                sys,
+                peer,
+                peer_nonce,
+                expected_session_id,
+                allow_routed_fallback,
+                dest_actor,
                 message_id,
                 priority,
-                payload: payload.freeze(),
-            }),
-        );
+                ActorError::new(ErrorCode::FrameTooLarge),
+            );
+            return;
+        }
+        let mut frame_buf = BytesMut::with_capacity(exact_resp_len);
+        let mut enc = EncodeCtx::new(sys);
+        match WireFrame::encode_response_ok_in_place(
+            &mut frame_buf,
+            &mut enc,
+            Some(ActorId::SPAWN_SERV),
+            dest,
+            message_id,
+            priority,
+            |dst, ctx| {
+                ctx.check_additional_budget(dst, wire.encoded_len())?;
+                wire.encode_wire(dst);
+                Ok(())
+            },
+        ) {
+            Ok(()) => {
+                if let Err(err) = sys.remote_manager().send_control_bytes_for_spawn(
+                    sys,
+                    peer,
+                    peer_nonce,
+                    expected_session_id,
+                    allow_routed_fallback,
+                    frame_buf.freeze(),
+                ) && err.code == ErrorCode::FrameTooLarge
+                {
+                    Self::send_err_now(
+                        sys,
+                        peer,
+                        peer_nonce,
+                        expected_session_id,
+                        allow_routed_fallback,
+                        dest_actor,
+                        message_id,
+                        priority,
+                        ActorError::new(ErrorCode::FrameTooLarge),
+                    );
+                }
+            }
+            Err(err) => {
+                let bounced = if err.code == ErrorCode::FrameTooLarge {
+                    ActorError::new(ErrorCode::FrameTooLarge)
+                } else {
+                    err
+                };
+                Self::send_err_now(
+                    sys,
+                    peer,
+                    peer_nonce,
+                    expected_session_id,
+                    allow_routed_fallback,
+                    dest_actor,
+                    message_id,
+                    priority,
+                    bounced,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4709,5 +4774,240 @@ mod tests {
         cli_rt.shutdown().await.unwrap();
         relay2.shutdown().await.unwrap();
         srv2.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "macros")]
+    #[tokio::test]
+    async fn cw_b2_spawn_serv_send_ok_now_bounces_oversized_routed_and_direct_replies() {
+        use super::{SpawnEntryState, SpawnKey, SpawnServ};
+        use crate::remote::AdvertisedEndpoint;
+
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let mk_node = |node: u64| {
+            let mut cfg = ActorSystemConfig {
+                application_id: ApplicationId::new(211),
+                max_frame_size: 256,
+                max_write_queue_bytes: 64 * 1024,
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            cfg.node_id_generator = Some(Arc::new(DeterministicIdentityGenerator::new(
+                node,
+                node * 100,
+            )));
+            ActorSystem::new(cfg).unwrap()
+        };
+
+        let srv = mk_node(21);
+        let relay = mk_node(22);
+        let cli = mk_node(23);
+
+        // 175-byte RFC 1123 hostname -> IPv4 WireActorRef is 215 B:
+        // - Direct ResponseOk = 8 + 24 + 215 = 247 B <= 256 B (fits!)
+        // - Routed ResponseOk = 247 + 23 = 270 B > 256 B (exceeds!)
+        let host_175 = format!(
+            "{}.{}.{}.example",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(45)
+        );
+        assert_eq!(host_175.len(), 175);
+        let ep_srv = srv
+            .open(ListenConfig::tcp(lo).with_advertised_host(host_175.clone(), 0))
+            .await
+            .unwrap();
+        let ep_relay = relay.open(ListenConfig::tcp(lo)).await.unwrap();
+
+        srv.register_factory(
+            "cw_b2_w",
+            |_args: ()| {
+                Ok(CounterActor {
+                    val: 42,
+                    gate: None,
+                })
+            },
+            FactoryOptions::event(),
+        )
+        .unwrap();
+
+        let _ = cli.connect(ep_srv.addr).await.unwrap();
+        let _ = relay.connect(ep_srv.addr).await.unwrap();
+        let relay_nid = cli.connect(ep_relay.addr).await.unwrap();
+        cli.add_route(srv.node_id(), relay_nid).unwrap();
+        srv.add_route(cli.node_id(), relay_nid).unwrap();
+
+        // 1) Real direct `remote_spawn` succeeds at 247 B <= 256 B and records
+        //    `SpawnEntryState::Completed { wire }` on `srv`.
+        let ok_actor = cli
+            .remote_spawn::<(), CounterProto>(srv.node_id(), "cw_b2_w", (), Duration::from_secs(2))
+            .await
+            .expect("247 B direct ResponseOk must succeed under max_frame_size = 256");
+        assert_eq!(
+            cli.async_client()
+                .mail(GetVal)
+                .request(&ok_actor, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            42
+        );
+        let spawned_addr = ok_actor.addr();
+        let (orig_key, orig_sig, completed_wire) = {
+            let st = srv.remote_manager().spawn_serv().entries.lock().unwrap();
+            st.map
+                .iter()
+                .find_map(|(&k, e)| match &e.state {
+                    SpawnEntryState::Completed { wire, .. } if wire.addr == spawned_addr => {
+                        Some((k, e.signature.clone(), wire.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("direct remote_spawn must record Completed entry on srv")
+        };
+        assert_eq!(orig_key.peer, cli.node_id());
+        assert_eq!(completed_wire.encoded_len(), 215);
+        assert!(
+            srv.find::<CounterProto>(completed_wire.addr).is_some(),
+            "completed actor must be alive on srv"
+        );
+
+        // Tear down the direct `cli <-> srv` link so traffic uses `cli <-> relay <-> srv`.
+        drop(ok_actor);
+        if let Some(dir_conn) = cli.remote_manager().get_connection(srv.node_id()) {
+            dir_conn.close();
+        }
+        if let Some(srv_dir) = srv.remote_manager().get_connection(cli.node_id()) {
+            srv_dir.close();
+        }
+        let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while cli.remote_manager().get_connection(srv.node_id()).is_some()
+            || srv.remote_manager().get_connection(cli.node_id()).is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < close_deadline,
+                "timed out waiting for direct connection teardown"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 2) Register a routed waiter AFTER direct link teardown, bind the
+        //    real `Completed { wire }` entry to `spawn_msg_id`, and send a real
+        //    routed duplicate `SpawnServ` request over `cli -> relay -> srv`.
+        //    `send_ok_now` must immediately bounce compact `ResponseErr(FrameTooLarge)`
+        //    over the relay instead of silently dropping the 270 B routed `ResponseOk`!
+        let (spawn_msg_id, rx_routed) = cli
+            .remote_manager()
+            .system_service_client()
+            .register_waiter(&cli, srv.node_id(), None, ActorId::SPAWN_SERV)
+            .unwrap();
+        {
+            let mut st = srv.remote_manager().spawn_serv().entries.lock().unwrap();
+            st.insert_entry(
+                SpawnKey {
+                    peer: cli.node_id(),
+                    peer_nonce: Some(cli.instance_nonce()),
+                    spawn_id: spawn_msg_id.as_raw(),
+                },
+                orig_sig,
+                SpawnEntryState::Completed {
+                    wire: completed_wire.clone(),
+                    finished_at: Instant::now(),
+                },
+            );
+        }
+
+        let mut req_buf = BytesMut::with_capacity(160);
+        let mut enc = EncodeCtx::new(&cli);
+        WireFrame::encode_request_in_place(
+            &mut req_buf,
+            &mut enc,
+            Some(ActorId::SPAWN_SERV),
+            ActorId::SPAWN_SERV,
+            ExportGeneration::INITIAL,
+            SPAWN_SERV_PROTOCOL_ID,
+            SPAWN_SERV_PROTOCOL_VERSION,
+            SPAWN_SERV_CODEC_ID,
+            spawn_msg_id,
+            Priority::High,
+            |dst, ctx| {
+                let fname = "cw_b2_w";
+                ctx.consume_collection_elements(fname.len())?;
+                crate::codec::wire_buf::put_u32_le(dst, fname.len() as u32);
+                crate::codec::wire_buf::put_bytes(dst, fname.as_bytes());
+                Option::<AdvertisedEndpoint>::None.wire_encode(dst, ctx)?;
+                <() as SpawnArgs>::ARGS_PROTOCOL_ID
+                    .as_u64()
+                    .wire_encode(dst, ctx)?;
+                <() as SpawnArgs>::ARGS_PROTOCOL_VERSION
+                    .as_u32()
+                    .wire_encode(dst, ctx)?;
+                <() as SpawnArgs>::ARGS_CODEC_ID
+                    .as_u16()
+                    .wire_encode(dst, ctx)?;
+                CounterProto::PROTOCOL_ID.as_u64().wire_encode(dst, ctx)?;
+                CounterProto::PROTOCOL_VERSION
+                    .as_u32()
+                    .wire_encode(dst, ctx)?;
+                CounterProto::CODEC_ID.as_u16().wire_encode(dst, ctx)?;
+                5_000u64.wire_encode(dst, ctx)?;
+                crate::codec::wire_buf::put_u32_le(dst, 0);
+                cli.instance_nonce().as_u64().wire_encode(dst, ctx)?;
+                Ok(VARIANT_REMOTE_SPAWN)
+            },
+        )
+        .unwrap();
+
+        cli.remote_manager()
+            .send_control_bytes_or_routed_session(&cli, srv.node_id(), None, None, req_buf.freeze())
+            .unwrap();
+        let routed_err = tokio::time::timeout(Duration::from_secs(2), rx_routed)
+            .await
+            .expect("CW-B2: routed Completed replay must fail fast instead of timing out")
+            .expect_err("270 B routed ResponseOk must return FrameTooLarge");
+        assert_eq!(routed_err.code, ErrorCode::FrameTooLarge);
+        assert!(
+            srv.find::<CounterProto>(completed_wire.addr).is_some(),
+            "CW-B2: oversized duplicate reply must NOT kill the already-independent actor"
+        );
+
+        // 3) Upfront direct `exact_resp_len > max_frame_size` branch in `send_ok_now`:
+        //    a 200-byte host yields `encoded_len = 241` -> `8 + 24 + 241 = 273 > 256`;
+        //    verify `send_ok_now` bounces `FrameTooLarge` immediately without pre-allocating.
+        let (direct_msg_id, rx_direct_oversized) = cli
+            .remote_manager()
+            .system_service_client()
+            .register_waiter(&cli, srv.node_id(), None, ActorId::SPAWN_SERV)
+            .unwrap();
+        let mut oversized_wire = completed_wire.clone();
+        oversized_wire.advertised_host = Some((
+            Arc::<str>::from(format!(
+                "{}.{}.{}.{}.example",
+                "x".repeat(50),
+                "y".repeat(50),
+                "z".repeat(50),
+                "w".repeat(39)
+            )),
+            ep_srv.addr.port(),
+        ));
+        assert!(8 + 24 + oversized_wire.encoded_len() > 256);
+        SpawnServ::send_ok_now(
+            &srv,
+            cli.node_id(),
+            Some(cli.instance_nonce()),
+            None,
+            true,
+            Some(ActorId::SPAWN_SERV),
+            direct_msg_id,
+            Priority::High,
+            oversized_wire,
+        );
+        let direct_err = tokio::time::timeout(Duration::from_secs(2), rx_direct_oversized)
+            .await
+            .expect("CW-B2: upfront oversized send_ok_now must bounce FrameTooLarge immediately")
+            .expect_err("273 B ResponseOk must return FrameTooLarge");
+        assert_eq!(direct_err.code, ErrorCode::FrameTooLarge);
+
+        cli.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 }

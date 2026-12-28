@@ -376,35 +376,51 @@ impl RegistryServ {
         let dest_actor = req.source_actor.unwrap_or(ActorId::REGISTRY_SERV);
         let reply_err = match Self::execute_request(sys, &req) {
             Ok(wire) => {
-                // `W3R2-P1`: Encode `ResponseOk` directly into a single pre-sized
-                // frame buffer without an intermediate payload `BytesMut`.
-                let mut frame_buf =
-                    BytesMut::with_capacity(FRAME_HEADER_LEN + 24 + wire.encoded_len());
-                let mut enc = EncodeCtx::new(sys);
-                match WireFrame::encode_response_ok_in_place(
-                    &mut frame_buf,
-                    &mut enc,
-                    Some(ActorId::REGISTRY_SERV),
-                    dest_actor,
-                    req.message_id,
-                    req.priority,
-                    |dst, ctx| {
-                        ctx.check_additional_budget(dst, wire.encoded_len())?;
-                        wire.encode_wire(dst);
-                        Ok(())
-                    },
-                ) {
-                    Ok(()) => {
-                        let _ = sys.remote_manager().send_control_bytes_or_routed_session(
+                let exact_resp_len = FRAME_HEADER_LEN
+                    .saturating_add(24)
+                    .saturating_add(wire.encoded_len());
+                if exact_resp_len > sys.config().max_frame_size {
+                    ActorError::new(ErrorCode::FrameTooLarge)
+                } else {
+                    // `W3R2-P1`: Encode `ResponseOk` directly into a single pre-sized
+                    // frame buffer without an intermediate payload `BytesMut`.
+                    let mut frame_buf = BytesMut::with_capacity(exact_resp_len);
+                    let mut enc = EncodeCtx::new(sys);
+                    match WireFrame::encode_response_ok_in_place(
+                        &mut frame_buf,
+                        &mut enc,
+                        Some(ActorId::REGISTRY_SERV),
+                        dest_actor,
+                        req.message_id,
+                        req.priority,
+                        |dst, ctx| {
+                            ctx.check_additional_budget(dst, wire.encoded_len())?;
+                            wire.encode_wire(dst);
+                            Ok(())
+                        },
+                    ) {
+                        Ok(()) => match sys.remote_manager().send_control_bytes_or_routed_session(
                             sys,
                             peer,
                             peer_nonce,
                             ingress_session_id,
                             frame_buf.freeze(),
-                        );
-                        return;
+                        ) {
+                            Ok(()) => return,
+                            // `W3R3-B1`: Routed `ResponseOk` may exceed `max_frame_size`
+                            // after adding the 23B `ReservedRouted` header; bounce a
+                            // compact `ResponseErr(FrameTooLarge)` immediately instead of
+                            // leaving the caller hanging until `remote_lookup_timeout`.
+                            Err(err) if err.code == ErrorCode::FrameTooLarge => {
+                                ActorError::new(ErrorCode::FrameTooLarge)
+                            }
+                            Err(_) => return,
+                        },
+                        Err(err) if err.code == ErrorCode::FrameTooLarge => {
+                            ActorError::new(ErrorCode::FrameTooLarge)
+                        }
+                        Err(err) => err,
                     }
-                    Err(err) => err,
                 }
             }
             Err(error) => error,
@@ -592,7 +608,21 @@ impl RegistryServ {
                 return Ok(resolved.wire);
             }
 
-            let payload_hint = bound_endpoint.wire_size_hint() + 4 + name.len() + 14;
+            if name.len() > crate::constants::MAX_COLLECTION_LEN {
+                return Err(ActorError::with_message(
+                    ErrorCode::CollectionTooLarge,
+                    format!(
+                        "remote_lookup name length {} exceeds MAX_COLLECTION_LEN ({})",
+                        name.len(),
+                        crate::constants::MAX_COLLECTION_LEN
+                    ),
+                ));
+            }
+            let payload_hint = bound_endpoint
+                .wire_size_hint()
+                .saturating_add(4)
+                .saturating_add(name.len())
+                .saturating_add(14);
             Self::send_registry_rpc(
                 sys,
                 peer_node_id,
@@ -650,6 +680,22 @@ impl RegistryServ {
             }
         };
 
+        // `W3R3-B2`: Validate exact total frame length BEFORE acquiring a
+        // waiter slot or pre-allocating `req_buf` so oversized requests never
+        // allocate unbounded heap buffers or churn `SystemServiceClient`.
+        let exact_frame_len = FRAME_HEADER_LEN
+            .saturating_add(46)
+            .saturating_add(payload_hint);
+        if exact_frame_len > sys.config().max_frame_size {
+            return Err(ActorError::with_message(
+                ErrorCode::FrameTooLarge,
+                format!(
+                    "RegistryServ request frame size {exact_frame_len} exceeds max_frame_size ({})",
+                    sys.config().max_frame_size
+                ),
+            ));
+        }
+
         let (msg_id, rx) = mgr.system_service_client().register_waiter(
             sys,
             peer,
@@ -660,7 +706,7 @@ impl RegistryServ {
         // into one pre-sized buffer so total frame length enforces
         // `max_frame_size` (preserving exact `FrameTooLarge`) with zero
         // intermediate payload copy.
-        let mut req_buf = BytesMut::with_capacity(FRAME_HEADER_LEN + 46 + payload_hint);
+        let mut req_buf = BytesMut::with_capacity(exact_frame_len);
         let mut enc = EncodeCtx::new(sys);
         WireFrame::encode_request_in_place(
             &mut req_buf,
@@ -1118,7 +1164,40 @@ mod tests {
         let ep_relay = relay.open(ListenConfig::tcp(lo)).await.unwrap();
 
         let actor = srv.spawn_ready(MiniActor).await.unwrap();
-        srv.publish_named("ok_svc", actor, ep_srv).await.unwrap();
+        srv.publish_named("ok_svc", actor.clone(), ep_srv)
+            .await
+            .unwrap();
+
+        // `W3R3-B1`: Listener with 175-byte DNS host -> `wire.encoded_len() = 215`,
+        // direct `ResponseOk` = `8 + 24 + 215 = 247 <= 256`,
+        // routed `ResponseOk` = `247 + 23 = 270 > 256` (must bounce `FrameTooLarge` fast!).
+        let routed_overflow_host =
+            format!("{}.{}.{}", "a".repeat(55), "b".repeat(55), "c".repeat(63));
+        assert_eq!(routed_overflow_host.len(), 175);
+        let ep_long_routed = srv
+            .open(ListenConfig::tcp(lo).with_advertised_host(routed_overflow_host, 0))
+            .await
+            .unwrap();
+        srv.publish_named("long_host_rt", actor.clone(), ep_long_routed)
+            .await
+            .unwrap();
+
+        // Listener with 187-byte DNS host -> `wire.encoded_len() = 227`,
+        // direct `ResponseOk` = `8 + 24 + 227 = 259 > 256` (must bounce compact `FrameTooLarge`!).
+        let direct_overflow_host = format!(
+            "{}.{}.{}.test",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60)
+        );
+        assert_eq!(direct_overflow_host.len(), 187);
+        let ep_long_direct = srv
+            .open(ListenConfig::tcp(lo).with_advertised_host(direct_overflow_host, 0))
+            .await
+            .unwrap();
+        srv.publish_named("long_host_dir", actor, ep_long_direct)
+            .await
+            .unwrap();
 
         // 1. Direct link: `name` of 200 bytes fits inner payload (< 256 B),
         //    but full `FrameHeader(8) + RequestFrame(46) + payload(219) = 273 > 256`!
@@ -1131,6 +1210,29 @@ mod tests {
             .await
             .expect_err("direct oversized lookup must return FrameTooLarge");
         assert_eq!(err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R3-B2`: Lookup name > MAX_COLLECTION_LEN is rejected upfront before pre-allocation.
+        let huge_name = "x".repeat(crate::constants::MAX_COLLECTION_LEN + 1);
+        let huge_err = cli
+            .remote_lookup::<MiniProto>(srv_nid, &huge_name)
+            .await
+            .expect_err("lookup name exceeding MAX_COLLECTION_LEN must return CollectionTooLarge");
+        assert_eq!(huge_err.code, ErrorCode::CollectionTooLarge);
+
+        // `W3R3-B1` (direct): `long_host_rt` fits direct `ResponseOk` (247 <= 256),
+        // while `long_host_dir` overflows direct `ResponseOk` (259 > 256) and bounces fast!
+        let _dir_long_ok = cli
+            .remote_lookup::<MiniProto>(srv_nid, "long_host_rt")
+            .await
+            .expect("175B advertised_host fits direct ResponseOk");
+        let dir_resp_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli.remote_lookup::<MiniProto>(srv_nid, "long_host_dir"),
+        )
+        .await
+        .expect("direct oversized ResponseOk must bounce fast without hanging")
+        .expect_err("direct oversized ResponseOk must return FrameTooLarge");
+        assert_eq!(dir_resp_err.code, ErrorCode::FrameTooLarge);
 
         // Link remains completely healthy and serves normal lookup immediately.
         let proxy = cli
@@ -1162,6 +1264,18 @@ mod tests {
             .await
             .expect_err("routed oversized lookup must return FrameTooLarge");
         assert_eq!(err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R3-B1` (routed): `long_host_rt` fits direct `ResponseOk` (247 <= 256),
+        // but wrapping in `ReservedRouted (+23 B = 270 > 256)` must immediately bounce
+        // compact `ResponseErr(FrameTooLarge)` instead of hanging until timeout!
+        let rt_resp_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli_r.remote_lookup::<MiniProto>(srv.node_id(), "long_host_rt"),
+        )
+        .await
+        .expect("W3R3-B1: routed oversized ResponseOk must bounce immediately without hanging")
+        .expect_err("W3R3-B1: routed oversized ResponseOk must return FrameTooLarge");
+        assert_eq!(rt_resp_err.code, ErrorCode::FrameTooLarge);
 
         // Routed path remains healthy and resolves `ok_svc` cleanly.
         let routed_proxy = cli_r

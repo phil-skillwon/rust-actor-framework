@@ -1712,6 +1712,36 @@ impl SpawnServ {
             None => None,
         };
 
+        // `W3R3-B2`: Validate `factory_name` length and exact total frame size
+        // BEFORE acquiring a waiter slot or pre-allocating `req_buf` so
+        // oversized requests fail with zero heap allocation and zero slab churn.
+        if factory_name.len() > crate::constants::MAX_COLLECTION_LEN {
+            return Err(ActorError::with_message(
+                ErrorCode::CollectionTooLarge,
+                format!(
+                    "factory name length {} exceeds MAX_COLLECTION_LEN ({})",
+                    factory_name.len(),
+                    crate::constants::MAX_COLLECTION_LEN
+                ),
+            ));
+        }
+        let exact_frame_len = crate::remote::frame::FRAME_HEADER_LEN
+            .saturating_add(46)
+            .saturating_add(4)
+            .saturating_add(factory_name.len())
+            .saturating_add(target_ep.wire_size_hint())
+            .saturating_add(48)
+            .saturating_add(args_bytes.len());
+        if exact_frame_len > sys.config().max_frame_size {
+            return Err(ActorError::with_message(
+                ErrorCode::FrameTooLarge,
+                format!(
+                    "SpawnServ request frame size {exact_frame_len} exceeds max_frame_size ({})",
+                    sys.config().max_frame_size
+                ),
+            ));
+        }
+
         let (msg_id, rx) = mgr.system_service_client().register_waiter(
             sys,
             peer_node_id,
@@ -1730,14 +1760,7 @@ impl SpawnServ {
         // 2. Use a fresh `EncodeCtx` and frame opaque `args_bytes` under
         //    `max_frame_size` (NOT `MAX_COLLECTION_LEN`) because inner
         //    `Args::encode_spawn_args` already enforced `MAX_COLLECTION_LEN`.
-        let est_frame_len = crate::remote::frame::FRAME_HEADER_LEN
-            + 46
-            + 4
-            + factory_name.len()
-            + target_ep.wire_size_hint()
-            + 48
-            + args_bytes.len();
-        let mut req_buf = BytesMut::with_capacity(est_frame_len);
+        let mut req_buf = BytesMut::with_capacity(exact_frame_len);
         let mut req_enc = EncodeCtx::new(sys);
         WireFrame::encode_request_in_place(
             &mut req_buf,
@@ -4527,6 +4550,21 @@ mod tests {
             .await
             .expect_err("W3R2-B2: direct oversized remote_spawn must return FrameTooLarge");
         assert_eq!(dir_err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R3-B2`: Factory name > MAX_COLLECTION_LEN is rejected upfront before pre-allocation.
+        let huge_factory = "f".repeat(crate::constants::MAX_COLLECTION_LEN + 1);
+        let huge_factory_err = cli_dir
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2_nid,
+                &huge_factory,
+                LargeBytesArgs {
+                    blob: bytes::Bytes::new(),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("W3R3-B2: oversized factory_name must return CollectionTooLarge");
+        assert_eq!(huge_factory_err.code, ErrorCode::CollectionTooLarge);
 
         // Same direct link remains healthy for a small spawn immediately afterwards.
         let ok_dir = cli_dir

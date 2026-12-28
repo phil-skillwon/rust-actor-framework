@@ -4,10 +4,32 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::runtime::clock::{Clock, Scheduled, TimerAction, TimerSlot};
+use crate::runtime::clock::{Clock, PaddedCancelledCounter, Scheduled, TimerAction, TimerSlot};
+
+const COMPACT_MIN_HEAP_LEN: usize = 256;
+
+fn maybe_compact_heap(
+    heap: &mut BinaryHeap<Reverse<MockTimerEntry>>,
+    cancelled_in_heap: &AtomicIsize,
+) {
+    let len = heap.len();
+    let cancelled = cancelled_in_heap.load(Ordering::Relaxed);
+    if len >= COMPACT_MIN_HEAP_LEN && cancelled > 0 && (cancelled as usize).saturating_mul(2) >= len
+    {
+        heap.retain(|entry| {
+            if entry.0.slot.is_cancelled() {
+                entry.0.slot.mark_removed_from_heap();
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
 
 struct MockTimerEntry {
     deadline: Instant,
@@ -48,8 +70,33 @@ struct MockClockState {
 ///
 /// Works both standalone (unit tests without Tokio) and injected into
 /// `ActorSystemConfig::clock` (automatically wired by [`crate::test_util::TestSystem`]).
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicUsize, Ordering};
+/// use std::time::Duration;
+/// use raf::Clock;
+/// use raf::test_util::MockClock;
+///
+/// let clock = MockClock::new();
+/// let hits = Arc::new(AtomicUsize::new(0));
+/// let hits_cb = Arc::clone(&hits);
+/// let _sched = clock.schedule(
+///     clock.now() + Duration::from_secs(10),
+///     Box::new(move || {
+///         hits_cb.fetch_add(1, Ordering::AcqRel);
+///     }),
+/// );
+/// assert_eq!(clock.pending_timers(), 1);
+/// assert_eq!(clock.advance_next(), Some(Duration::from_secs(10)));
+/// assert_eq!(hits.load(Ordering::Acquire), 1);
+/// assert_eq!(clock.pending_timers(), 0);
+/// ```
 pub struct MockClock {
     state: Mutex<MockClockState>,
+    cancelled_in_heap: Arc<PaddedCancelledCounter>,
 }
 
 impl MockClock {
@@ -61,6 +108,7 @@ impl MockClock {
                 next_seq: 1,
                 heap: BinaryHeap::new(),
             }),
+            cancelled_in_heap: Arc::new(PaddedCancelledCounter::new(0)),
         })
     }
 
@@ -133,7 +181,9 @@ impl MockClock {
                 let mut found = None;
                 while let Some(top) = state.heap.peek() {
                     if top.0.slot.is_cancelled() {
-                        state.heap.pop();
+                        if let Some(Reverse(entry)) = state.heap.pop() {
+                            entry.slot.mark_removed_from_heap();
+                        }
                         continue;
                     }
                     if top.0.deadline <= now {
@@ -168,14 +218,16 @@ impl MockClock {
     /// Returns `Some(elapsed_jump)` if a timer existed, or `None` if no live
     /// timers are scheduled.
     pub fn advance_next(&self) -> Option<Duration> {
-        let (jump, target) = {
+        let jump = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             while let Some(top) = state.heap.peek() {
                 if top.0.slot.is_cancelled() {
-                    state.heap.pop();
+                    if let Some(Reverse(entry)) = state.heap.pop() {
+                        entry.slot.mark_removed_from_heap();
+                    }
                 } else {
                     break;
                 }
@@ -185,20 +237,48 @@ impl MockClock {
             if next_dl > state.current {
                 state.current = next_dl;
             }
-            (jump, state.current)
+            jump
         };
-        let _ = self.advance_to(target);
+        let _ = self.trigger_due();
         Some(jump)
     }
 
-    /// Returns the number of live (non-cancelled) timers currently scheduled.
+    /// Returns the number of live (non-cancelled) timers currently scheduled
+    /// in `O(1)` time without scanning the heap.
     pub fn pending_timers(&self) -> usize {
-        let mut state = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.heap.retain(|e| !e.0.slot.is_cancelled());
-        state.heap.len()
+        let cancelled = self.cancelled_in_heap.load(Ordering::Relaxed).max(0) as usize;
+        state.heap.len().saturating_sub(cancelled)
+    }
+
+    /// Returns the raw number of entries currently stored in the timer heap
+    /// (including not-yet-compacted cancelled entries; intended for tests).
+    #[cfg(test)]
+    pub(crate) fn raw_heap_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .heap
+            .len()
+    }
+}
+
+impl Drop for MockClock {
+    fn drop(&mut self) {
+        let drained = std::mem::take(
+            &mut self
+                .state
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .heap,
+        );
+        for Reverse(entry) in drained {
+            entry.slot.mark_removed_from_heap();
+            entry.slot.cancel();
+        }
     }
 }
 
@@ -212,7 +292,7 @@ impl Clock for MockClock {
     }
 
     fn schedule(&self, deadline: Instant, action: TimerAction) -> Scheduled {
-        let slot = TimerSlot::new(action);
+        let slot = TimerSlot::new_tracked(action, Arc::clone(&self.cancelled_in_heap));
         let mut state = self
             .state
             .lock()
@@ -224,6 +304,7 @@ impl Clock for MockClock {
             seq,
             slot: Arc::clone(&slot),
         }));
+        maybe_compact_heap(&mut state.heap, &self.cancelled_in_heap);
         Scheduled::from_slot(slot)
     }
 }
@@ -233,5 +314,71 @@ impl fmt::Debug for MockClock {
         f.debug_struct("MockClock")
             .field("pending_timers", &self.pending_timers())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn tu_b3_mock_clock_compacts_cancelled_timers_o1_pending_and_drop_cleanup() {
+        let clock = MockClock::new();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let base = clock.now();
+
+        // Schedule 2,000 timers and cancel 1,990 before advancing time.
+        for i in 0..2_000u64 {
+            let fired_cb = Arc::clone(&fired);
+            let sched = clock.schedule(
+                base + Duration::from_secs(100 + i),
+                Box::new(move || {
+                    fired_cb.fetch_add(1, Ordering::AcqRel);
+                }),
+            );
+            if i < 1_990 {
+                sched.cancel();
+            }
+        }
+
+        // O(1) pending counter must report exact live count and heap must have compacted.
+        assert_eq!(clock.pending_timers(), 10);
+        assert!(
+            clock.raw_heap_len() < 300,
+            "expected cancelled entries to be lazily compacted, got raw_heap_len={}",
+            clock.raw_heap_len()
+        );
+
+        // `advance_next()` must skip cancelled slots and fire all 10 live timers in order.
+        let mut jumps = 0usize;
+        while clock.advance_next().is_some() {
+            jumps += 1;
+        }
+        assert_eq!(jumps, 10);
+        assert_eq!(fired.load(Ordering::Acquire), 10);
+        assert_eq!(clock.pending_timers(), 0);
+        assert_eq!(clock.raw_heap_len(), 0);
+
+        // Dropping MockClock with pending timers must cancel held Scheduled handles
+        // and immediately release captured payloads.
+        let captured = Arc::new(42u32);
+        let held_sched = {
+            let clock2 = MockClock::new();
+            let c = Arc::clone(&captured);
+            let s = clock2.schedule(
+                clock2.now() + Duration::from_secs(60),
+                Box::new(move || {
+                    let _ = c;
+                }),
+            );
+            assert_eq!(Arc::strong_count(&captured), 2);
+            s
+        };
+        assert!(held_sched.is_cancelled());
+        assert_eq!(Arc::strong_count(&captured), 1);
     }
 }

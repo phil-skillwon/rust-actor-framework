@@ -102,6 +102,23 @@ pub const fn tuple_spawn_args_id<const N: usize>(elements: [ProtocolId; N]) -> P
 /// zero-copy shared multicast fan-out.
 ///
 /// Does **not** require `M: Clone`.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use raf::protocol::Payload;
+///
+/// let owned = Payload::Owned(String::from("hello"));
+/// assert!(owned.is_owned());
+/// assert_eq!(owned.as_ref(), "hello");
+/// assert_eq!(owned.try_into_owned().unwrap(), "hello");
+///
+/// let shared = Payload::Shared(Arc::new(String::from("broadcast")));
+/// assert!(shared.is_shared());
+/// assert_eq!(shared.as_ref(), "broadcast");
+/// assert_eq!(shared.try_into_owned().unwrap(), "broadcast");
+/// ```
 #[derive(Debug)]
 pub enum Payload<M> {
     /// Exclusively owned message (used by unicast tell/request — zero `Arc` allocation).

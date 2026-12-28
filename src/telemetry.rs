@@ -40,13 +40,203 @@ pub mod names {
     pub const REMOTE_BYTES_TOTAL: &str = "raf.remote.bytes_total";
 }
 
+#[cfg(feature = "metrics")]
+static METADATA: metrics::Metadata<'static> =
+    metrics::Metadata::new(module_path!(), metrics::Level::INFO, Some(module_path!()));
+
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtocolMetricKind {
+    ProcessedMessages = 0,
+    BatchDuration = 1,
+    MailboxFull = 2,
+}
+
+#[cfg(feature = "metrics")]
+const PROTOCOL_KEY_CACHE_SLOTS: usize = 64;
+
+#[cfg(feature = "metrics")]
+const PANIC_KEY_CACHE_SLOTS: usize = 32;
+
+#[cfg(feature = "metrics")]
+struct CachedProtocolKey {
+    kind: ProtocolMetricKind,
+    protocol: &'static str,
+    key: metrics::Key,
+}
+
+#[cfg(feature = "metrics")]
+struct CachedPanicKey {
+    protocol: &'static str,
+    hook: &'static str,
+    key: metrics::Key,
+}
+
+#[cfg(feature = "metrics")]
+thread_local! {
+    static PROTOCOL_KEY_CACHE: std::cell::RefCell<[Option<CachedProtocolKey>; PROTOCOL_KEY_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; PROTOCOL_KEY_CACHE_SLOTS]) };
+    static PANIC_KEY_CACHE: std::cell::RefCell<[Option<CachedPanicKey>; PANIC_KEY_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([const { None }; PANIC_KEY_CACHE_SLOTS]) };
+}
+
+#[cfg(feature = "metrics")]
+#[inline]
+fn protocol_slot_index(kind: ProtocolMetricKind, protocol: &'static str) -> usize {
+    let mut h = (protocol.as_ptr().addr() as u64)
+        ^ ((protocol.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((kind as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h as usize) & (PROTOCOL_KEY_CACHE_SLOTS - 1)
+}
+
+#[cfg(feature = "metrics")]
+#[inline]
+fn panic_slot_index(protocol: &'static str, hook: &'static str) -> usize {
+    let mut h = (protocol.as_ptr().addr() as u64)
+        ^ ((protocol.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((hook.as_ptr().addr() as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+        ^ ((hook.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h as usize) & (PANIC_KEY_CACHE_SLOTS - 1)
+}
+
+#[cfg(feature = "metrics")]
+#[cold]
+#[inline(never)]
+fn build_protocol_key(kind: ProtocolMetricKind, protocol: &'static str) -> metrics::Key {
+    let name = match kind {
+        ProtocolMetricKind::ProcessedMessages => names::ACTOR_PROCESSED_MESSAGES_TOTAL,
+        ProtocolMetricKind::BatchDuration => names::ACTOR_BATCH_DURATION_SECONDS,
+        ProtocolMetricKind::MailboxFull => names::ACTOR_MAILBOX_FULL_REJECTIONS_TOTAL,
+    };
+    metrics::Key::from_parts(
+        metrics::KeyName::from_const_str(name),
+        vec![metrics::Label::from_static_parts("protocol", protocol)],
+    )
+}
+
+#[cfg(feature = "metrics")]
+#[cold]
+#[inline(never)]
+fn build_panic_key(protocol: &'static str, hook: &'static str) -> metrics::Key {
+    metrics::Key::from_parts(
+        metrics::KeyName::from_const_str(names::ACTOR_PANICS_TOTAL),
+        vec![
+            metrics::Label::from_static_parts("protocol", protocol),
+            metrics::Label::from_static_parts("hook", hook),
+        ],
+    )
+}
+
+/// Resolves an immutable, pre-hashed [`metrics::Key`] from the thread-local
+/// direct-mapped cache without allocating a `Vec<Label>` or recomputing
+/// `rapidhash` on cache hits.
+///
+/// Only the immutable `Key` is cached (never a recorder-bound handle), so
+/// global and thread-local recorder changes take effect immediately.
+#[cfg(feature = "metrics")]
+#[inline]
+fn with_protocol_key<R>(
+    kind: ProtocolMetricKind,
+    protocol: &'static str,
+    f: impl FnOnce(&metrics::Key) -> R,
+) -> R {
+    let idx = protocol_slot_index(kind, protocol);
+    let mut f = Some(f);
+    match PROTOCOL_KEY_CACHE.try_with(|cell| {
+        let f = f.take().expect("closure invoked once");
+        if let Ok(cache) = cell.try_borrow()
+            && let Some(entry) = &cache[idx]
+            && entry.kind == kind
+            && (std::ptr::eq(entry.protocol, protocol) || entry.protocol == protocol)
+        {
+            return f(&entry.key);
+        }
+        let key = build_protocol_key(kind, protocol);
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache[idx] = Some(CachedProtocolKey {
+                kind,
+                protocol,
+                key,
+            });
+            drop(cache);
+            if let Ok(cache) = cell.try_borrow()
+                && let Some(entry) = &cache[idx]
+            {
+                return f(&entry.key);
+            }
+            let fallback = build_protocol_key(kind, protocol);
+            return f(&fallback);
+        }
+        f(&key)
+    }) {
+        Ok(res) => res,
+        Err(_) => {
+            // Thread-local storage is already torn down during OS thread exit;
+            // fall back without panicking.
+            let key = build_protocol_key(kind, protocol);
+            (f.take().expect("closure not invoked on TLS AccessError"))(&key)
+        }
+    }
+}
+
+#[cfg(feature = "metrics")]
+#[inline]
+fn with_panic_key<R>(
+    protocol: &'static str,
+    hook: &'static str,
+    f: impl FnOnce(&metrics::Key) -> R,
+) -> R {
+    let idx = panic_slot_index(protocol, hook);
+    let mut f = Some(f);
+    match PANIC_KEY_CACHE.try_with(|cell| {
+        let f = f.take().expect("closure invoked once");
+        if let Ok(cache) = cell.try_borrow()
+            && let Some(entry) = &cache[idx]
+            && (std::ptr::eq(entry.protocol, protocol) || entry.protocol == protocol)
+            && (std::ptr::eq(entry.hook, hook) || entry.hook == hook)
+        {
+            return f(&entry.key);
+        }
+        let key = build_panic_key(protocol, hook);
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache[idx] = Some(CachedPanicKey {
+                protocol,
+                hook,
+                key,
+            });
+            drop(cache);
+            if let Ok(cache) = cell.try_borrow()
+                && let Some(entry) = &cache[idx]
+            {
+                return f(&entry.key);
+            }
+            let fallback = build_panic_key(protocol, hook);
+            return f(&fallback);
+        }
+        f(&key)
+    }) {
+        Ok(res) => res,
+        Err(_) => {
+            let key = build_panic_key(protocol, hook);
+            (f.take().expect("closure not invoked on TLS AccessError"))(&key)
+        }
+    }
+}
+
 /// Per-actor lightweight batch telemetry tracker (`0`-byte ZST when
 /// `feature = "metrics"` is disabled; lazily caches `Counter` and `Histogram`
-/// handles when enabled to eliminate per-batch global recorder lookups and
-/// `Vec<Label>` heap allocations).
+/// handles keyed by active recorder identity so late global/local recorder
+/// installation takes effect immediately on the next batch).
 #[cfg(feature = "metrics")]
 pub(crate) struct ActorBatchTelemetry {
     batch_seq: u32,
+    cached_recorder_addr: usize,
     processed_counter: Option<metrics::Counter>,
     batch_hist: Option<metrics::Histogram>,
 }
@@ -64,6 +254,7 @@ impl ActorBatchTelemetry {
         {
             Self {
                 batch_seq: 0,
+                cached_recorder_addr: 0,
                 processed_counter: None,
                 batch_hist: None,
             }
@@ -101,22 +292,28 @@ impl ActorBatchTelemetry {
         #[cfg(feature = "metrics")]
         {
             if processed > 0 {
-                let counter = self.processed_counter.get_or_insert_with(|| {
-                    metrics::counter!(
-                        "raf.actor.processed_messages_total",
-                        "protocol" => protocol
-                    )
-                });
-                counter.increment(processed as u64);
-                if let Some(started) = timer.0 {
-                    let hist = self.batch_hist.get_or_insert_with(|| {
-                        metrics::histogram!(
-                            "raf.actor.batch_duration_seconds",
-                            "protocol" => protocol
-                        )
+                metrics::with_recorder(|recorder| {
+                    let recorder_addr = std::ptr::from_ref(recorder).cast::<()>().addr();
+                    if self.cached_recorder_addr != recorder_addr {
+                        self.cached_recorder_addr = recorder_addr;
+                        self.processed_counter = None;
+                        self.batch_hist = None;
+                    }
+                    let counter = self.processed_counter.get_or_insert_with(|| {
+                        with_protocol_key(ProtocolMetricKind::ProcessedMessages, protocol, |key| {
+                            recorder.register_counter(key, &METADATA)
+                        })
                     });
-                    hist.record(started.elapsed().as_secs_f64());
-                }
+                    counter.increment(processed as u64);
+                    if let Some(started) = timer.0 {
+                        let hist = self.batch_hist.get_or_insert_with(|| {
+                            with_protocol_key(ProtocolMetricKind::BatchDuration, protocol, |key| {
+                                recorder.register_histogram(key, &METADATA)
+                            })
+                        });
+                        hist.record(started.elapsed().as_secs_f64());
+                    }
+                });
             }
         }
         #[cfg(not(feature = "metrics"))]
@@ -160,18 +357,20 @@ pub(crate) fn start_batch(_sample_mask: u32, _batch_seq: &mut u32) -> BatchTimer
 #[cfg(feature = "metrics")]
 pub(crate) fn finish_batch(protocol: &'static str, processed: usize, timer: BatchTimer) {
     if processed > 0 {
-        metrics::counter!(
-            "raf.actor.processed_messages_total",
-            "protocol" => protocol
-        )
-        .increment(processed as u64);
-        if let Some(started) = timer.0 {
-            metrics::histogram!(
-                "raf.actor.batch_duration_seconds",
-                "protocol" => protocol
-            )
-            .record(started.elapsed().as_secs_f64());
-        }
+        metrics::with_recorder(|recorder| {
+            with_protocol_key(ProtocolMetricKind::ProcessedMessages, protocol, |key| {
+                recorder
+                    .register_counter(key, &METADATA)
+                    .increment(processed as u64);
+            });
+            if let Some(started) = timer.0 {
+                with_protocol_key(ProtocolMetricKind::BatchDuration, protocol, |key| {
+                    recorder
+                        .register_histogram(key, &METADATA)
+                        .record(started.elapsed().as_secs_f64());
+                });
+            }
+        });
     }
 }
 
@@ -288,11 +487,11 @@ pub(crate) fn detached_task_finished() {
 pub(crate) fn record_processed_messages(protocol: &'static str, count: u64) {
     #[cfg(feature = "metrics")]
     if count > 0 {
-        metrics::counter!(
-            "raf.actor.processed_messages_total",
-            "protocol" => protocol
-        )
-        .increment(count);
+        with_protocol_key(ProtocolMetricKind::ProcessedMessages, protocol, |key| {
+            metrics::with_recorder(|recorder| {
+                recorder.register_counter(key, &METADATA).increment(count);
+            });
+        });
     }
     #[cfg(not(feature = "metrics"))]
     {
@@ -304,11 +503,11 @@ pub(crate) fn record_processed_messages(protocol: &'static str, count: u64) {
 #[inline(always)]
 pub(crate) fn record_mailbox_full(protocol: &'static str) {
     #[cfg(feature = "metrics")]
-    metrics::counter!(
-        "raf.actor.mailbox_full_rejections_total",
-        "protocol" => protocol
-    )
-    .increment(1);
+    with_protocol_key(ProtocolMetricKind::MailboxFull, protocol, |key| {
+        metrics::with_recorder(|recorder| {
+            recorder.register_counter(key, &METADATA).increment(1);
+        });
+    });
     #[cfg(not(feature = "metrics"))]
     let _ = protocol;
 }
@@ -317,12 +516,11 @@ pub(crate) fn record_mailbox_full(protocol: &'static str) {
 #[inline(always)]
 pub(crate) fn record_actor_panic(protocol: &'static str, hook: &'static str) {
     #[cfg(feature = "metrics")]
-    metrics::counter!(
-        "raf.actor.panics_total",
-        "protocol" => protocol,
-        "hook" => hook
-    )
-    .increment(1);
+    with_panic_key(protocol, hook, |key| {
+        metrics::with_recorder(|recorder| {
+            recorder.register_counter(key, &METADATA).increment(1);
+        });
+    });
     #[cfg(not(feature = "metrics"))]
     let _ = (protocol, hook);
 }
@@ -473,4 +671,267 @@ pub(crate) fn record_remote_frame(direction: &'static str, lane: &'static str, b
     }
     #[cfg(not(feature = "metrics"))]
     let _ = (direction, lane, bytes);
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    struct CountFn(Arc<AtomicU64>);
+    impl metrics::CounterFn for CountFn {
+        fn increment(&self, v: u64) {
+            self.0.fetch_add(v, Ordering::Relaxed);
+        }
+        fn absolute(&self, v: u64) {
+            self.0.store(v, Ordering::Relaxed);
+        }
+    }
+
+    struct HistFn(Arc<AtomicU64>);
+    impl metrics::HistogramFn for HistFn {
+        fn record(&self, _v: f64) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct MapRecorder {
+        counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
+        hists: Mutex<HashMap<String, Arc<AtomicU64>>>,
+        reentrant_probe: AtomicBool,
+    }
+
+    impl MapRecorder {
+        fn new(reentrant_probe: bool) -> Self {
+            Self {
+                counters: Mutex::new(HashMap::new()),
+                hists: Mutex::new(HashMap::new()),
+                reentrant_probe: AtomicBool::new(reentrant_probe),
+            }
+        }
+
+        fn key_id(key: &metrics::Key) -> String {
+            let mut out = key.name().to_string();
+            for label in key.labels() {
+                out.push('|');
+                out.push_str(label.key());
+                out.push('=');
+                out.push_str(label.value());
+            }
+            out
+        }
+
+        fn counter_value(&self, id: &str) -> u64 {
+            self.counters
+                .lock()
+                .unwrap()
+                .get(id)
+                .map_or(0, |a| a.load(Ordering::Relaxed))
+        }
+
+        fn hist_count(&self, id: &str) -> u64 {
+            self.hists
+                .lock()
+                .unwrap()
+                .get(id)
+                .map_or(0, |a| a.load(Ordering::Relaxed))
+        }
+    }
+
+    impl metrics::Recorder for MapRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            if self.reentrant_probe.swap(false, Ordering::AcqRel) {
+                // Re-entrantly invoke another telemetry key cache miss while an
+                // outer `with_protocol_key` borrow is active — must never panic!
+                record_mailbox_full("reentrant.nested.proto");
+            }
+            let id = Self::key_id(key);
+            let slot = self
+                .counters
+                .lock()
+                .unwrap()
+                .entry(id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .clone();
+            metrics::Counter::from_arc(Arc::new(CountFn(slot)))
+        }
+
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+
+        fn register_histogram(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            let id = Self::key_id(key);
+            let slot = self
+                .hists
+                .lock()
+                .unwrap()
+                .entry(id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                .clone();
+            metrics::Histogram::from_arc(Arc::new(HistFn(slot)))
+        }
+    }
+
+    #[test]
+    fn tel_b1_actor_batch_telemetry_rebinds_when_recorder_changes() {
+        const PROTO: &str = "test.telemetry.rebind";
+        let mut tracker = ActorBatchTelemetry::new();
+
+        // Batch 1 runs BEFORE any recorder is installed (`NoopRecorder`).
+        let t0 = tracker.start_batch(0);
+        tracker.finish_batch(PROTO, 5, t0);
+
+        // Batch 2 runs under recorder A — must NOT remain pinned to `Counter::noop()`.
+        let rec_a = MapRecorder::new(false);
+        metrics::with_local_recorder(&rec_a, || {
+            let t1 = tracker.start_batch(0);
+            tracker.finish_batch(PROTO, 7, t1);
+            let t2 = tracker.start_batch(0);
+            tracker.finish_batch(PROTO, 3, t2);
+        });
+
+        // Batch 3 runs under recorder B (distinct stack address) — must rebind again.
+        let rec_b = MapRecorder::new(false);
+        metrics::with_local_recorder(&rec_b, || {
+            let t3 = tracker.start_batch(0);
+            tracker.finish_batch(PROTO, 11, t3);
+        });
+
+        let proc_key = format!("{}|protocol={PROTO}", names::ACTOR_PROCESSED_MESSAGES_TOTAL);
+        let hist_key = format!("{}|protocol={PROTO}", names::ACTOR_BATCH_DURATION_SECONDS);
+        assert_eq!(rec_a.counter_value(&proc_key), 10);
+        assert_eq!(rec_a.hist_count(&hist_key), 2);
+        assert_eq!(rec_b.counter_value(&proc_key), 11);
+        assert_eq!(rec_b.hist_count(&hist_key), 1);
+    }
+
+    #[test]
+    fn tel_p1_key_cache_handles_recorder_switch_and_reentrancy_without_stale_handles() {
+        const PROTO: &str = "test.telemetry.key_cache";
+        let rec1 = MapRecorder::new(true);
+        let rec2 = MapRecorder::new(false);
+
+        metrics::with_local_recorder(&rec1, || {
+            for _ in 0..16 {
+                record_processed_messages(PROTO, 2);
+                record_mailbox_full(PROTO);
+            }
+            record_actor_panic(PROTO, "handler");
+            let mut seq = 0u32;
+            let t = start_batch(0, &mut seq);
+            finish_batch(PROTO, 4, t);
+        });
+
+        metrics::with_local_recorder(&rec2, || {
+            record_processed_messages(PROTO, 9);
+            record_mailbox_full(PROTO);
+            record_actor_panic(PROTO, "on_exit");
+        });
+
+        let proc_key = format!("{}|protocol={PROTO}", names::ACTOR_PROCESSED_MESSAGES_TOTAL);
+        let full_key = format!(
+            "{}|protocol={PROTO}",
+            names::ACTOR_MAILBOX_FULL_REJECTIONS_TOTAL
+        );
+        let nested_full = format!(
+            "{}|protocol=reentrant.nested.proto",
+            names::ACTOR_MAILBOX_FULL_REJECTIONS_TOTAL
+        );
+        let panic_handler = format!(
+            "{}|protocol={PROTO}|hook=handler",
+            names::ACTOR_PANICS_TOTAL
+        );
+        let panic_exit = format!(
+            "{}|protocol={PROTO}|hook=on_exit",
+            names::ACTOR_PANICS_TOTAL
+        );
+        let hist_key = format!("{}|protocol={PROTO}", names::ACTOR_BATCH_DURATION_SECONDS);
+
+        assert_eq!(rec1.counter_value(&proc_key), 36);
+        assert_eq!(rec1.counter_value(&full_key), 16);
+        assert_eq!(rec1.counter_value(&nested_full), 1);
+        assert_eq!(rec1.counter_value(&panic_handler), 1);
+        assert_eq!(rec1.hist_count(&hist_key), 1);
+
+        assert_eq!(rec2.counter_value(&proc_key), 9);
+        assert_eq!(rec2.counter_value(&full_key), 1);
+        assert_eq!(rec2.counter_value(&panic_exit), 1);
+    }
+
+    #[test]
+    fn tel_r2_b1_key_cache_survives_os_thread_tls_teardown_without_panicking() {
+        struct DropTelemetryGuard;
+        impl Drop for DropTelemetryGuard {
+            fn drop(&mut self) {
+                // Invoked during OS thread TLS destruction — may execute after
+                // `PROTOCOL_KEY_CACHE` / `PANIC_KEY_CACHE` are already destroyed.
+                with_protocol_key(
+                    ProtocolMetricKind::ProcessedMessages,
+                    "test.telemetry.tls_drop",
+                    |k| {
+                        assert_eq!(k.name(), names::ACTOR_PROCESSED_MESSAGES_TOTAL);
+                    },
+                );
+                with_panic_key("test.telemetry.tls_drop", "drop", |k| {
+                    assert_eq!(k.name(), names::ACTOR_PANICS_TOTAL);
+                });
+            }
+        }
+        thread_local! {
+            static DROP_GUARD: std::cell::RefCell<Option<DropTelemetryGuard>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let handle = std::thread::spawn(|| {
+            // Initialize DROP_GUARD *before* touching `PROTOCOL_KEY_CACHE`/`PANIC_KEY_CACHE`
+            // so LIFO TLS destruction tears down the key caches first and then
+            // runs `DropTelemetryGuard::drop`.
+            DROP_GUARD.with(|slot| *slot.borrow_mut() = Some(DropTelemetryGuard));
+            with_protocol_key(
+                ProtocolMetricKind::ProcessedMessages,
+                "test.telemetry.tls_drop",
+                |k| assert_eq!(k.name(), names::ACTOR_PROCESSED_MESSAGES_TOTAL),
+            );
+            with_panic_key("test.telemetry.tls_drop", "drop", |k| {
+                assert_eq!(k.name(), names::ACTOR_PANICS_TOTAL)
+            });
+        });
+        handle
+            .join()
+            .expect("telemetry key cache must not panic during OS thread TLS destruction");
+    }
 }

@@ -39,6 +39,45 @@ use crate::test_util::{MockClock, TestSystem};
 ///   [`Self::step_one`], [`Self::drain_idle`], or [`Self::advance_and_drain`];
 /// - Between steps, [`Self::actor`] and [`Self::actor_mut`] give direct `&A` /
 ///   `&mut A` access to private state fields and [`crate::Stash`] contents.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use raf::prelude::*;
+/// use raf::test_util::{TestActorHarness, TestSystem};
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.test_util.harness")]
+/// enum CounterProto {
+///     Add(i64),
+/// }
+///
+/// struct Counter(i64);
+/// impl Actor for Counter {
+///     type Protocol = CounterProto;
+/// }
+/// impl CounterProtoHandler for Counter {
+///     fn handle_add(&mut self, _ctx: &mut Context<Self>, v: i64) {
+///         self.0 += v;
+///     }
+/// }
+///
+/// let ts = TestSystem::new();
+/// let mut harness = TestActorHarness::start(&ts, Counter(0)).unwrap();
+/// harness.push(CounterProto::Add(10)).unwrap();
+/// harness.push(CounterProto::Add(32)).unwrap();
+/// assert!(harness.step_one());
+/// assert_eq!(harness.actor().0, 10);
+/// assert!(harness.step_one());
+/// assert_eq!(harness.actor().0, 42);
+/// harness.stop(ExitReason::Normal);
+/// ts.shutdown().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct TestActorHarness<A: Actor + HandlerDispatch> {
     rt_handle: Handle,
     clock: std::sync::Arc<MockClock>,
@@ -207,15 +246,14 @@ impl<A: Actor + HandlerDispatch> TestActorHarness<A> {
     /// cooperative tasks so due timers enqueue into this actor's mailbox, and
     /// drains up to `max_steps` resulting items.
     ///
+    /// Runs `MockClock` advancement inside the test Tokio runtime so timer
+    /// callbacks always observe an active Tokio context and large durations
+    /// (such as `Duration::MAX`) cannot overflow Tokio's virtual clock.
+    ///
     /// Returns the number of actor steps executed.
     pub fn advance_and_drain(&mut self, dur: Duration, max_steps: usize) -> usize {
-        let _ = self.clock.advance(dur);
-        self.rt_handle.block_on(async {
-            tokio::time::advance(dur).await;
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-            }
-        });
+        self.rt_handle
+            .block_on(crate::test_util::advance_clocks_async(&self.clock, dur, 4));
         self.drain_idle(max_steps)
     }
 
@@ -463,6 +501,154 @@ mod tests {
             out, 160,
             "20 trailing sync tells (+40) must all execute in order after AsyncCompute"
         );
+        ts.shutdown().unwrap();
+    }
+
+    #[test]
+    fn tu_b1_harness_advance_duration_max_and_tokio_context_callback() {
+        use crate::runtime::clock::Clock;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ts = TestSystem::new();
+        let mut harness = TestActorHarness::start(
+            &ts,
+            StashGateActor {
+                unlocked: true,
+                sum: 0,
+                ticks: 0,
+                exited: None,
+                stash: Stash::new(16),
+            },
+        )
+        .unwrap();
+
+        let in_rt = Arc::new(AtomicBool::new(false));
+        let in_rt_cb = Arc::clone(&in_rt);
+        let dl = ts.clock().now() + Duration::from_secs(7200);
+        let _sched = ts.clock().schedule(
+            dl,
+            Box::new(move || {
+                in_rt_cb.store(
+                    tokio::runtime::Handle::try_current().is_ok(),
+                    Ordering::Release,
+                );
+            }),
+        );
+
+        // Must never panic on `Duration::MAX`, must run callbacks inside Tokio runtime,
+        // and must deliver `on_start`'s 10s DelayedTick into the harnessed actor.
+        let steps = harness.advance_and_drain(Duration::MAX, 8);
+        assert_eq!(steps, 1);
+        assert_eq!(harness.actor().ticks, 1);
+        assert!(
+            in_rt.load(Ordering::Acquire),
+            "MockClock callback inside advance_and_drain must observe Tokio runtime context"
+        );
+        // Repeated `Duration::MAX` advance must stay overflow-safe.
+        assert_eq!(harness.advance_and_drain(Duration::MAX, 8), 0);
+
+        harness.stop(ExitReason::Normal);
+        ts.shutdown().unwrap();
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn tel_b1_harness_step_one_records_handler_panic_metric() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(raf::Protocol, Clone, Debug)]
+        #[protocol(name = "test.harness.panic_metric")]
+        enum PanicProto {
+            Boom,
+        }
+
+        struct PanicActor;
+        impl Actor for PanicActor {
+            type Protocol = PanicProto;
+        }
+        impl PanicProtoHandler for PanicActor {
+            fn handle_boom(&mut self, _ctx: &mut Context<Self>) {
+                panic!("harness handler boom");
+            }
+        }
+
+        struct PanicCounterFn(Arc<AtomicU64>);
+        impl metrics::CounterFn for PanicCounterFn {
+            fn increment(&self, v: u64) {
+                self.0.fetch_add(v, Ordering::Relaxed);
+            }
+            fn absolute(&self, v: u64) {
+                self.0.store(v, Ordering::Relaxed);
+            }
+        }
+        struct PanicRecorder(Arc<AtomicU64>);
+        impl metrics::Recorder for PanicRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                if key.name() == crate::telemetry::names::ACTOR_PANICS_TOTAL
+                    && key
+                        .labels()
+                        .any(|l| l.key() == "hook" && l.value() == "handler")
+                {
+                    metrics::Counter::from_arc(Arc::new(PanicCounterFn(Arc::clone(&self.0))))
+                } else {
+                    metrics::Counter::noop()
+                }
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let hits = Arc::new(AtomicU64::new(0));
+        let recorder = PanicRecorder(Arc::clone(&hits));
+        let ts = TestSystem::new();
+        let mut harness = TestActorHarness::start(&ts, PanicActor).unwrap();
+        harness.push(PanicProto::Boom).unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            assert!(harness.step_one());
+        });
+        assert!(harness.is_terminated());
+        assert!(matches!(harness.exit_reason(), Some(ExitReason::Panic(_))));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
         ts.shutdown().unwrap();
     }
 }

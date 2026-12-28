@@ -2244,6 +2244,7 @@ impl RemoteManager {
     /// Sends a control/response frame either directly to `(peer, expected_nonce)`
     /// or via a single atomic `resolve_direct_or_indirect_hop` lookup when
     /// `expected_nonce` is `None` (`S59`, `W2R2-P2`).
+    #[cfg(test)]
     pub(crate) fn send_control_frame_or_routed(
         &self,
         sys: &ActorSystem,
@@ -2252,6 +2253,101 @@ impl RemoteManager {
         frame: &WireFrame,
     ) -> Result<(), SendError> {
         self.send_control_frame_or_routed_session(sys, peer, expected_nonce, None, frame)
+    }
+
+    /// Sends a pre-encoded control/response frame (`bytes`) either directly to
+    /// `(peer, expected_nonce, expected_session_id)` or via a single atomic
+    /// `resolve_direct_or_indirect_hop` lookup when `expected_nonce` is `None`
+    /// (`W3R2-B2`, `W3R2-P1`).
+    ///
+    /// Avoids a second wire-frame buffer allocation/copy and preserves
+    /// `ErrorCode::FrameTooLarge` when wrapping in `ReservedRouted` exceeds
+    /// `max_frame_size`.
+    pub(crate) fn send_control_bytes_or_routed_session(
+        &self,
+        sys: &ActorSystem,
+        peer: NodeId,
+        expected_nonce: Option<InstanceNonce>,
+        expected_session_id: Option<u64>,
+        bytes: Bytes,
+    ) -> Result<(), ActorError> {
+        let map_send_err = |err: SendError| {
+            let code = if err == SendError::NoRouteToReceivingNode {
+                ErrorCode::NoRouteToReceivingNode
+            } else {
+                ErrorCode::RemoteLinkUnreachable
+            };
+            ActorError::with_message(
+                code,
+                format!("failed to send control frame to {peer}: {err}"),
+            )
+        };
+        if let Some(nonce) = expected_nonce {
+            return self
+                .send_control_outbound_to_peer_session(
+                    peer,
+                    nonce,
+                    expected_session_id,
+                    OutboundFrame::Contiguous(bytes),
+                )
+                .map_err(map_send_err);
+        }
+        let Some(hop) = self.resolve_direct_or_indirect_hop(sys, peer) else {
+            return Err(ActorError::with_message(
+                ErrorCode::NoRouteToReceivingNode,
+                format!("no active connection or static route to node {peer}"),
+            ));
+        };
+        match hop {
+            HopTarget::Direct(conn) => match conn.send_control_bytes_or_return(bytes) {
+                Ok(()) => Ok(()),
+                Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                    if let Some(next) =
+                        self.get_connection_for_session(peer, conn.peer_nonce(), conn.session_id())
+                        && next.attempt_id() != conn.attempt_id()
+                    {
+                        return next
+                            .send_control_bytes_or_return(returned)
+                            .map_err(|(e, _)| map_send_err(e));
+                    }
+                    Err(map_send_err(SendError::ProxyUnreachable))
+                }
+                Err((e, _)) => Err(map_send_err(e)),
+            },
+            HopTarget::Indirect(relay_conn) => {
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    sys.node_id(),
+                    peer,
+                    sys.config().max_route_hops,
+                    bytes,
+                    sys.config().max_frame_size,
+                )
+                .map_err(|(err, _)| err)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_session(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                            relay_conn.session_id(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| map_send_err(e));
+                        }
+                        Err(map_send_err(SendError::ProxyUnreachable))
+                    }
+                    Err((e, _)) => Err(map_send_err(e)),
+                }
+            }
+        }
     }
 
     /// System-free fallback used by `ExportTable` lifecycle hooks to deliver

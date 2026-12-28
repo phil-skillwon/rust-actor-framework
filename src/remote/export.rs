@@ -1953,9 +1953,11 @@ impl ExportTable {
             st.terminate_hooked.remove(&actor_id);
 
             let Some(rec) = st.records.remove(&actor_id) else {
-                let _ = self.remove_hot_target(actor_id);
+                let dropped_hot = self.remove_hot_target(actor_id);
                 let _ = self.take_watchers_for_actor(actor_id);
                 st.maybe_shrink();
+                drop(st);
+                drop(dropped_hot);
                 return;
             };
             let dropped_hot = self.remove_hot_target(actor_id);

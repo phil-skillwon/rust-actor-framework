@@ -1428,7 +1428,13 @@ impl SpawnServ {
         let reply_ver = ProtocolVersion::new(u32::wire_decode(&mut src, &mut dec)?);
         let reply_codec = CodecId::new(u16::wire_decode(&mut src, &mut dec)?);
         let timeout_ms = u64::wire_decode(&mut src, &mut dec)?;
-        let args_bytes = Bytes::wire_decode(&mut src, &mut dec)?;
+        // Opaque `args_bytes` wrapper: bounded strictly by `max_frame_size`
+        // (already validated by `FrameDecoder`) rather than `MAX_COLLECTION_LEN`,
+        // while inner `Args::decode_spawn_args` enforces `MAX_COLLECTION_LEN`
+        // and `MAX_NESTING_DEPTH` on actual user collections (`W3R2-B1`).
+        let args_len = crate::codec::wire_buf::get_u32_le(&mut src)? as usize;
+        let raw_args = crate::codec::wire_buf::take_slice(&mut src, args_len)?;
+        let args_bytes = dec.slice_or_copy(raw_args);
         let requester_nonce = if src.is_empty() {
             None
         } else if src.len() == 8 {
@@ -1544,7 +1550,9 @@ impl SpawnServ {
         }
 
         // Encode spawn arguments upfront (rejecting private ActorRef args immediately!).
-        let mut args_buf = BytesMut::with_capacity(64);
+        // Start with an empty `BytesMut` so `()` does zero allocations and large
+        // payloads reserve their exact size once without a throwaway 64B alloc (`W3R2-P1`).
+        let mut args_buf = BytesMut::new();
         let mut enc = EncodeCtx::new(sys);
         args.encode_spawn_args(&mut args_buf, &mut enc)?;
         let args_bytes = args_buf.freeze();
@@ -1704,98 +1712,101 @@ impl SpawnServ {
             None => None,
         };
 
-        // Encode SpawnServ request payload with a fresh `EncodeCtx` so outer
-        // `args_bytes` framing does NOT double-deduct `remaining_elements`
-        // already consumed when encoding `args` (`REM-B20`), and encode
-        // `factory_name: &str` directly without allocating a temporary `String`.
-        let mut req_enc = EncodeCtx::new(sys);
-        let mut req_payload = BytesMut::with_capacity(96 + factory_name.len() + args_bytes.len());
-        req_enc.consume_collection_elements(factory_name.len())?;
-        let fname_bytes = 4usize.saturating_add(factory_name.len());
-        req_enc.check_additional_budget(&req_payload, fname_bytes)?;
-        crate::codec::wire_buf::put_u32_le(&mut req_payload, factory_name.len() as u32);
-        crate::codec::wire_buf::put_bytes(&mut req_payload, factory_name.as_bytes());
-        target_ep.wire_encode(&mut req_payload, &mut req_enc)?;
-        Args::ARGS_PROTOCOL_ID
-            .as_u64()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-        Args::ARGS_PROTOCOL_VERSION
-            .as_u32()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-        Args::ARGS_CODEC_ID
-            .as_u16()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-        P::PROTOCOL_ID
-            .as_u64()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-        P::PROTOCOL_VERSION
-            .as_u32()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-        P::CODEC_ID
-            .as_u16()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-        let remaining_ms = match remaining {
-            Some(r) => r.as_millis().max(1).min(u128::from(u64::MAX)) as u64,
-            None => u64::MAX,
-        };
-        remaining_ms.wire_encode(&mut req_payload, &mut req_enc)?;
-        args_bytes.wire_encode(&mut req_payload, &mut req_enc)?;
-        // Embed requester incarnation nonce so routed spawns carry exact
-        // transport-independent identity across path switches and restarts (`R08`).
-        sys.instance_nonce()
-            .as_u64()
-            .wire_encode(&mut req_payload, &mut req_enc)?;
-
         let (msg_id, rx) = mgr.system_service_client().register_waiter(
             sys,
             peer_node_id,
             peer_nonce,
             ActorId::SPAWN_SERV,
         )?;
-        let req_frame = WireFrame::Request(RequestFrame {
-            source_actor: Some(ActorId::SPAWN_SERV),
-            dest_actor: ActorId::SPAWN_SERV,
-            export_gen: ExportGeneration::INITIAL,
-            protocol_id: SPAWN_SERV_PROTOCOL_ID,
-            protocol_version: SPAWN_SERV_PROTOCOL_VERSION,
-            codec_id: SPAWN_SERV_CODEC_ID,
-            variant_id: VARIANT_REMOTE_SPAWN,
-            message_id: msg_id,
-            priority: Priority::High,
-            payload: req_payload.freeze(),
-        });
+        let remaining_ms = match remaining {
+            Some(r) => r.as_millis().max(1).min(u128::from(u64::MAX)) as u64,
+            None => u64::MAX,
+        };
+        // `REM-B20`, `W3R2-B1`, `W3R2-B2`, `W3R2-P1`:
+        // 1. Encode the full `Request` wire frame directly into one pre-sized buffer
+        //    via `WireFrame::encode_request_in_place` so we eliminate intermediate
+        //    `req_payload` + `send_control_frame` copies AND enforce `max_frame_size`
+        //    on the true total frame length (preserving `ErrorCode::FrameTooLarge`).
+        // 2. Use a fresh `EncodeCtx` and frame opaque `args_bytes` under
+        //    `max_frame_size` (NOT `MAX_COLLECTION_LEN`) because inner
+        //    `Args::encode_spawn_args` already enforced `MAX_COLLECTION_LEN`.
+        let est_frame_len = crate::remote::frame::FRAME_HEADER_LEN
+            + 46
+            + 4
+            + factory_name.len()
+            + target_ep.wire_size_hint()
+            + 48
+            + args_bytes.len();
+        let mut req_buf = BytesMut::with_capacity(est_frame_len);
+        let mut req_enc = EncodeCtx::new(sys);
+        WireFrame::encode_request_in_place(
+            &mut req_buf,
+            &mut req_enc,
+            Some(ActorId::SPAWN_SERV),
+            ActorId::SPAWN_SERV,
+            ExportGeneration::INITIAL,
+            SPAWN_SERV_PROTOCOL_ID,
+            SPAWN_SERV_PROTOCOL_VERSION,
+            SPAWN_SERV_CODEC_ID,
+            msg_id,
+            Priority::High,
+            |dst, enc| {
+                enc.consume_collection_elements(factory_name.len())?;
+                let fname_bytes = 4usize.saturating_add(factory_name.len());
+                enc.check_additional_budget(dst, fname_bytes)?;
+                crate::codec::wire_buf::put_u32_le(dst, factory_name.len() as u32);
+                crate::codec::wire_buf::put_bytes(dst, factory_name.as_bytes());
+                target_ep.wire_encode(dst, enc)?;
+                Args::ARGS_PROTOCOL_ID.as_u64().wire_encode(dst, enc)?;
+                Args::ARGS_PROTOCOL_VERSION.as_u32().wire_encode(dst, enc)?;
+                Args::ARGS_CODEC_ID.as_u16().wire_encode(dst, enc)?;
+                P::PROTOCOL_ID.as_u64().wire_encode(dst, enc)?;
+                P::PROTOCOL_VERSION.as_u32().wire_encode(dst, enc)?;
+                P::CODEC_ID.as_u16().wire_encode(dst, enc)?;
+                remaining_ms.wire_encode(dst, enc)?;
+                let args_wire_bytes = 4usize.saturating_add(args_bytes.len());
+                enc.check_additional_budget(dst, args_wire_bytes)?;
+                crate::codec::wire_buf::put_u32_le(dst, args_bytes.len() as u32);
+                crate::codec::wire_buf::put_bytes(dst, &args_bytes);
+                // Embed requester incarnation nonce so routed spawns carry exact
+                // transport-independent identity across path switches and restarts (`R08`).
+                sys.instance_nonce().as_u64().wire_encode(dst, enc)?;
+                Ok(VARIANT_REMOTE_SPAWN)
+            },
+        )?;
+        let encoded_req = req_buf.freeze();
 
         let sent_routed = direct_conn.is_none();
-        let send_res = if let Some(ref conn) = direct_conn {
-            match conn.send_control_frame(&req_frame) {
-                Ok(()) => Ok(()),
-                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_session(
-                    peer_node_id,
-                    peer_nonce.expect("direct nonce present"),
-                    conn.session_id(),
-                    &req_frame,
-                ),
-                Err(err) => Err(err),
+        if let Some(ref conn) = direct_conn {
+            match conn.send_control_bytes_or_return(encoded_req) {
+                Ok(()) => {}
+                Err((_, returned)) if conn.is_writes_retired() => {
+                    mgr.send_control_bytes_or_routed_session(
+                        sys,
+                        peer_node_id,
+                        Some(peer_nonce.expect("direct nonce present")),
+                        conn.session_id(),
+                        returned,
+                    )?;
+                }
+                Err((err, _)) => {
+                    let code = if err == crate::error::SendError::NoRouteToReceivingNode {
+                        ErrorCode::NoRouteToReceivingNode
+                    } else {
+                        ErrorCode::RemoteLinkUnreachable
+                    };
+                    return Err(ActorError::with_message(
+                        code,
+                        format!("failed to send remote_spawn request to {peer_node_id}: {err}"),
+                    ));
+                }
             }
         } else {
-            // `W2R3-B13`: Use `send_control_frame_or_routed` so if a direct
-            // connection came up after `resolve_direct_or_indirect_hop`, the
-            // request travels directly instead of being wrapped in
-            // `ReservedRouted` and dropped by the peer's `W2-B1` RPF guard
-            // (`R08` embeds `requester_nonce` in `req_payload`, keeping
-            // `SpawnKey` identical across direct and routed delivery).
-            mgr.send_control_frame_or_routed(sys, peer_node_id, None, &req_frame)
-        };
-        if let Err(err) = send_res {
-            let code = if err == crate::error::SendError::NoRouteToReceivingNode {
-                ErrorCode::NoRouteToReceivingNode
-            } else {
-                ErrorCode::RemoteLinkUnreachable
-            };
-            return Err(ActorError::with_message(
-                code,
-                format!("failed to send remote_spawn request to {peer_node_id}: {err}"),
-            ));
+            // `W2R3-B13` & `W3R2-B2`: Route pre-encoded bytes directly if a
+            // direct link opened after `resolve_direct_or_indirect_hop`, or
+            // zero-copy wrap via `split_encoded_for_routed` preserving exact
+            // `FrameTooLarge` when routed framing exceeds `max_frame_size`.
+            mgr.send_control_bytes_or_routed_session(sys, peer_node_id, None, None, encoded_req)?;
         }
 
         // ATOMIC coordination (SPEC §15.5): `biased` select guarantees receiving
@@ -4321,5 +4332,272 @@ mod tests {
 
         cli.shutdown().await.unwrap();
         srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w3r2_b1_and_b2_large_spawn_args_over_1m_bytes_and_frame_too_large_direct_routed() {
+        // ── 1. `W3R2-B1`: Valid `SpawnArgs` whose serialized byte length exceeds
+        //       `MAX_COLLECTION_LEN (1_000_000)` while its real collection element
+        //       count stays well below `MAX_COLLECTION_LEN`:
+        //       (a) `Vec<u64>` with 150_000 elements -> 1_200_004 bytes (> 1_000_000);
+        //       (b) `Bytes` with 999_990 bytes + 20-byte `factory_name`
+        //           -> `20 + (4 + 999_990) = 1_000_014 > 1_000_000`.
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        struct U64VecArgs(Vec<u64>);
+
+        impl SpawnArgs for U64VecArgs {
+            const ARGS_PROTOCOL_ID: ProtocolId =
+                stable_protocol_id("raf.test.spawn_serv.w3r2_b1.u64_vec_args");
+            const ARGS_CODEC_ID: CodecId = CodecId::RAF_BINARY;
+
+            fn encode_spawn_args(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                self.0.wire_encode(dst, ctx)
+            }
+
+            fn decode_spawn_args(
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self(Vec::<u64>::wire_decode(src, ctx)?))
+            }
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        struct LargeBytesArgs {
+            #[serde(skip)]
+            blob: bytes::Bytes,
+        }
+
+        impl SpawnArgs for LargeBytesArgs {
+            const ARGS_PROTOCOL_ID: ProtocolId =
+                stable_protocol_id("raf.test.spawn_serv.w3r2_b1.large_bytes_args");
+            const ARGS_CODEC_ID: CodecId = CodecId::RAF_BINARY;
+
+            fn encode_spawn_args(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                self.blob.wire_encode(dst, ctx)
+            }
+
+            fn decode_spawn_args(
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self {
+                    blob: bytes::Bytes::wire_decode(src, ctx)?,
+                })
+            }
+        }
+
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let srv = ActorSystem::new(ActorSystemConfig {
+            application_id: ApplicationId::new(209),
+            ..Default::default()
+        })
+        .unwrap();
+        let cli = ActorSystem::new(ActorSystemConfig {
+            application_id: ApplicationId::new(209),
+            ..Default::default()
+        })
+        .unwrap();
+        let ep_srv = srv.open(ListenConfig::tcp(lo)).await.unwrap();
+
+        srv.register_factory(
+            "vec_sum_worker",
+            |args: U64VecArgs| {
+                let sum = args.0.len() as i64 + args.0.first().copied().unwrap_or(0) as i64;
+                Ok(CounterActor {
+                    val: sum,
+                    gate: None,
+                })
+            },
+            FactoryOptions::event(),
+        )
+        .unwrap();
+        srv.register_factory(
+            "w3r2_b1_long_factory",
+            |args: LargeBytesArgs| {
+                Ok(CounterActor {
+                    val: args.blob.len() as i64,
+                    gate: None,
+                })
+            },
+            FactoryOptions::event(),
+        )
+        .unwrap();
+
+        // (a) 150_000 u64s = 1_200_004 encoded bytes (> MAX_COLLECTION_LEN = 1_000_000)
+        let mut big_vec = vec![0u64; 150_000];
+        big_vec[0] = 7;
+        let a_vec = cli
+            .remote_spawn::<U64VecArgs, CounterProto>(
+                ep_srv,
+                "vec_sum_worker",
+                U64VecArgs(big_vec),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("W3R2-B1: 1.2 MiB Vec<u64> (150k elems) SpawnArgs must succeed");
+        let got_vec = cli
+            .async_client()
+            .mail(GetVal)
+            .request(&a_vec, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(got_vec, 150_007);
+
+        // (b) 999_990 bytes + 20-byte factory_name = 1_000_014 > MAX_COLLECTION_LEN
+        let near_cap = bytes::Bytes::from(vec![0x5Au8; 999_990]);
+        let a_blob = cli
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                ep_srv,
+                "w3r2_b1_long_factory",
+                LargeBytesArgs { blob: near_cap },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("W3R2-B1: 999_990-byte Bytes + 20B factory_name must succeed");
+        let got_blob = cli
+            .async_client()
+            .mail(GetVal)
+            .request(&a_blob, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(got_blob, 999_990);
+
+        drop(a_vec);
+        drop(a_blob);
+        cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
+
+        // ── 2. `W3R2-B2`: Boundary `max_frame_size = 512` on both direct and
+        //       routed `remote_spawn` must preserve `ErrorCode::FrameTooLarge`
+        //       (never misreporting `RemoteLinkUnreachable`) and leave links healthy!
+        let mk_small = |node: u64| {
+            let mut cfg = ActorSystemConfig {
+                application_id: ApplicationId::new(210),
+                max_frame_size: 512,
+                max_write_queue_bytes: 64 * 1024,
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            cfg.node_id_generator = Some(Arc::new(DeterministicIdentityGenerator::new(
+                node,
+                node * 100,
+            )));
+            ActorSystem::new(cfg).unwrap()
+        };
+        let srv2 = mk_small(11);
+        let relay2 = mk_small(12);
+        let cli_dir = mk_small(13);
+        let cli_rt = mk_small(14);
+        let ep_srv2 = srv2.open(ListenConfig::tcp(lo)).await.unwrap();
+        let ep_relay2 = relay2.open(ListenConfig::tcp(lo)).await.unwrap();
+
+        srv2.register_factory(
+            "bytes_w",
+            |args: LargeBytesArgs| {
+                Ok(CounterActor {
+                    val: args.blob.len() as i64,
+                    gate: None,
+                })
+            },
+            FactoryOptions::event(),
+        )
+        .unwrap();
+
+        // Direct link: 430-byte blob fits inside `512` for inner payload (~495 B)
+        // but total `FrameHeader(8) + RequestFrame(46) + payload(~495) = ~549 > 512`!
+        let srv2_nid = cli_dir.connect(ep_srv2.addr).await.unwrap();
+        let dir_err = cli_dir
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2_nid,
+                "bytes_w",
+                LargeBytesArgs {
+                    blob: bytes::Bytes::from(vec![1u8; 430]),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("W3R2-B2: direct oversized remote_spawn must return FrameTooLarge");
+        assert_eq!(dir_err.code, ErrorCode::FrameTooLarge);
+
+        // Same direct link remains healthy for a small spawn immediately afterwards.
+        let ok_dir = cli_dir
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2_nid,
+                "bytes_w",
+                LargeBytesArgs {
+                    blob: bytes::Bytes::from_static(b"tiny"),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cli_dir
+                .async_client()
+                .mail(GetVal)
+                .request(&ok_dir, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            4
+        );
+
+        // Routed link (`cli_rt -> relay2 -> srv2`):
+        // 385-byte blob produces direct frame `8 + 46 + (4+7 + 1 + 48 + 4+385) = 503 <= 512`,
+        // but wrapping in `ReservedRouted (+23 B)` produces `526 > 512`!
+        let _ = relay2.connect(ep_srv2.addr).await.unwrap();
+        let relay2_nid = cli_rt.connect(ep_relay2.addr).await.unwrap();
+        cli_rt.add_route(srv2.node_id(), relay2_nid).unwrap();
+        srv2.add_route(cli_rt.node_id(), relay2_nid).unwrap();
+
+        let rt_err = cli_rt
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2.node_id(),
+                "bytes_w",
+                LargeBytesArgs {
+                    blob: bytes::Bytes::from(vec![2u8; 385]),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("W3R2-B2: routed oversized remote_spawn must return FrameTooLarge");
+        assert_eq!(rt_err.code, ErrorCode::FrameTooLarge);
+
+        // Same routed path remains healthy for a small routed spawn immediately afterwards.
+        let ok_rt = cli_rt
+            .remote_spawn::<LargeBytesArgs, CounterProto>(
+                srv2.node_id(),
+                "bytes_w",
+                LargeBytesArgs {
+                    blob: bytes::Bytes::from_static(b"ok!"),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cli_rt
+                .async_client()
+                .mail(GetVal)
+                .request(&ok_rt, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            3
+        );
+
+        drop(ok_dir);
+        drop(ok_rt);
+        cli_dir.shutdown().await.unwrap();
+        cli_rt.shutdown().await.unwrap();
+        relay2.shutdown().await.unwrap();
+        srv2.shutdown().await.unwrap();
     }
 }

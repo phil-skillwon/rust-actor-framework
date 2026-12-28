@@ -64,10 +64,67 @@ const fn is_local_node_tagged(raw: u64) -> bool {
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
+/// High-water peak thresholds for tombstone-safe monitor map hysteresis shrinking (`EXT-B5`).
+const MONITOR_MAP_EMPTY_SHRINK_PEAK: usize = 64;
+const MONITOR_MAP_SPARSE_SHRINK_PEAK: usize = 256;
+
+struct PeakTrackedMap<K, V> {
+    map: HashMap<K, V>,
+    peak: usize,
+}
+
+impl<K: Eq + std::hash::Hash, V> PeakTrackedMap<K, V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            peak: 0,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: K, value: V) {
+        self.map.insert(key, value);
+        let len = self.map.len();
+        if len > self.peak {
+            self.peak = len;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.map.remove(key)?;
+        if self.map.is_empty() {
+            if self.peak > MONITOR_MAP_EMPTY_SHRINK_PEAK {
+                self.map.shrink_to_fit();
+                self.peak = 0;
+            }
+        } else if self.peak > MONITOR_MAP_SPARSE_SHRINK_PEAK
+            && self.map.len().saturating_mul(4) < self.peak
+        {
+            let target = self.map.len().saturating_mul(2);
+            self.map.shrink_to(target);
+            self.peak = target;
+        }
+        Some(removed)
+    }
+}
+
+#[cfg(feature = "remote")]
+struct FailPeerEvent {
+    peer: NodeId,
+    scope: crate::request::pending::PeerRequestFailScope,
+    error: RequestError,
+}
+
 enum RouterEvent {
     Response(ResponseEnvelope),
-    Down(Down),
-    NodeDown(NodeMonitorId, NodeDown),
+    /// Cold-path remote peer disconnect / incarnation reap event routed through
+    /// `ShardedMpsc` and drained strictly AFTER all already-queued `Response`
+    /// envelopes across every producer sub-queue (`EXT-B2`), boxed so `RouterEvent`
+    /// stays tightly sized to `ResponseEnvelope` (`EXT-P2`).
+    #[cfg(feature = "remote")]
+    FailPeer(Box<FailPeerEvent>),
 }
 
 struct ClientPendingSlot {
@@ -129,8 +186,8 @@ pub(crate) struct AsyncClientInner {
     system: ActorSystem,
     shard_mask: usize,
     shards: Box<[CachePadded<Mutex<SlotGenSlab<ClientPendingSlot>>>]>,
-    monitors: Mutex<HashMap<MonitorId, MonitorWaitSlot>>,
-    node_monitors: Mutex<HashMap<NodeMonitorId, NodeMonitorWaitSlot>>,
+    monitors: Mutex<PeakTrackedMap<MonitorId, MonitorWaitSlot>>,
+    node_monitors: Mutex<PeakTrackedMap<NodeMonitorId, NodeMonitorWaitSlot>>,
     /// Clone-group-wide shared user pending counter (requests + monitors),
     /// padded onto its own cache line to prevent false sharing with `keepalive_count`.
     group_user_active: CachePadded<AtomicUsize>,
@@ -143,7 +200,10 @@ pub(crate) struct AsyncClientInner {
     closed: AtomicBool,
     router_alive: AtomicBool,
     events_tx: ShardedMpscSender<RouterEvent>,
-    router_wake: SingleConsumerWaker,
+    /// Cache-line isolated from `closed` and `events_tx` so high-frequency
+    /// producer `wake()` / consumer `notified()` transitions never false-share
+    /// with immutable producer reads or straddle two 64-byte lines (`EXT-P2`).
+    router_wake: CachePadded<SingleConsumerWaker>,
 }
 
 struct ClientEndpointTarget(Weak<AsyncClientInner>);
@@ -167,7 +227,19 @@ impl ResponseEndpoint for ClientEndpointTarget {
         error: RequestError,
     ) {
         if let Some(client) = self.0.upgrade() {
-            client.fail_requests_for_peer_incarnation(peer, scope, error);
+            // `EXT-B2`: Route through `ShardedMpsc` so any `ResponseOk` pushed
+            // before TCP FIN is guaranteed to drain before synthetic failure
+            // (direct fallback only when the router is already closed/stopped).
+            if client.closed.load(Ordering::Acquire) || !client.router_alive.load(Ordering::Acquire)
+            {
+                client.fail_requests_for_peer_incarnation(peer, scope, error);
+            } else {
+                client.push_router_event(RouterEvent::FailPeer(Box::new(FailPeerEvent {
+                    peer,
+                    scope,
+                    error,
+                })));
+            }
         }
     }
 
@@ -208,19 +280,21 @@ impl AsyncClientInner {
             system,
             shard_mask: num_shards - 1,
             shards,
-            monitors: Mutex::new(HashMap::new()),
-            node_monitors: Mutex::new(HashMap::new()),
+            monitors: Mutex::new(PeakTrackedMap::new()),
+            node_monitors: Mutex::new(PeakTrackedMap::new()),
             group_user_active: CachePadded(AtomicUsize::new(0)),
             group_internal_active: CachePadded(AtomicUsize::new(0)),
             keepalive_count: CachePadded(AtomicUsize::new(1)),
             closed: AtomicBool::new(false),
             router_alive: AtomicBool::new(true),
             events_tx,
-            router_wake: SingleConsumerWaker::new(),
+            router_wake: CachePadded(SingleConsumerWaker::new()),
         });
 
-        // `GLM-BUG-28`: Never register in `EndpointDirectory` or spawn a router task
-        // onto an already-shutdown `ActorSystem`.
+        // `GLM-BUG-28` & `EXT-B3`: Never register in `EndpointDirectory` or
+        // spawn a router task onto an already-shutdown `ActorSystem`. Re-check
+        // after `register_external` (which issues `fence(SeqCst)` paired with
+        // `SYS_SHUTDOWN`'s `SeqCst` store) to close the TOCTOU window completely.
         if inner.system.is_fully_shutdown() {
             inner.closed.store(true, Ordering::Release);
             inner.router_alive.store(false, Ordering::Release);
@@ -231,6 +305,13 @@ impl AsyncClientInner {
             .system
             .endpoint_dir()
             .register_external(addr.actor_id, ClientEndpointTarget(Arc::downgrade(&inner)));
+
+        if inner.system.is_fully_shutdown() {
+            inner.system.endpoint_dir().remove(addr.actor_id);
+            inner.closed.store(true, Ordering::Release);
+            inner.router_alive.store(false, Ordering::Release);
+            return inner;
+        }
 
         let router_inner = Arc::clone(&inner);
         inner
@@ -250,7 +331,7 @@ impl AsyncClientInner {
     fn dec_keepalive(&self) {
         if self.keepalive_count.0.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.closed.store(true, Ordering::Release);
-            self.router_wake.wake();
+            self.router_wake.0.wake();
         }
     }
 
@@ -302,7 +383,7 @@ impl AsyncClientInner {
             return;
         }
         let _ = self.events_tx.push(ev);
-        self.router_wake.wake();
+        self.router_wake.0.wake();
     }
 
     fn allocate_request(
@@ -518,8 +599,8 @@ impl AsyncClientInner {
         // strictly outside locks (`R07`).
         let mut detached_monitors = Vec::new();
         {
-            let mut map = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
-            for (&id, slot) in map.iter_mut() {
+            let mut state = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+            for (&id, slot) in state.map.iter_mut() {
                 if slot.delivered.is_some() || slot.failed.is_some() {
                     continue;
                 }
@@ -536,8 +617,8 @@ impl AsyncClientInner {
         }
         let mut detached_node_monitors = Vec::new();
         {
-            let mut map = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-            for (&id, slot) in map.iter_mut() {
+            let mut state = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
+            for (&id, slot) in state.map.iter_mut() {
                 if slot.delivered.is_some() || slot.failed.is_some() {
                     continue;
                 }
@@ -708,8 +789,8 @@ impl AsyncClientInner {
 
     fn complete_down(&self, down: Down) {
         let waker = {
-            let mut map = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(slot) = map.get_mut(&down.monitor_id) else {
+            let mut state = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(slot) = state.map.get_mut(&down.monitor_id) else {
                 return;
             };
             if slot.delivered.is_some() || slot.failed.is_some() {
@@ -723,14 +804,14 @@ impl AsyncClientInner {
             slot.waker.take()
         };
         if let Some(w) = waker {
-            w.wake();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || w.wake()));
         }
     }
 
     fn complete_node_down(&self, id: NodeMonitorId, nd: NodeDown) {
         let waker = {
-            let mut map = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(slot) = map.get_mut(&id) else {
+            let mut state = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(slot) = state.map.get_mut(&id) else {
                 return;
             };
             if slot.delivered.is_some() || slot.failed.is_some() {
@@ -744,7 +825,7 @@ impl AsyncClientInner {
             slot.waker.take()
         };
         if let Some(w) = waker {
-            w.wake();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || w.wake()));
         }
     }
 
@@ -774,8 +855,11 @@ impl AsyncClientInner {
 
         // 2. Unregister any unawaited monitors from targets and release quotas.
         let leftover_monitors: Vec<(MonitorId, MonitorWaitSlot)> = {
-            let mut map = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
-            map.drain()
+            let mut state = self.monitors.lock().unwrap_or_else(|p| p.into_inner());
+            state.peak = 0;
+            state
+                .map
+                .drain()
                 .map(|(id, mut slot)| {
                     if !slot.quota_released {
                         slot.quota_released = true;
@@ -792,8 +876,11 @@ impl AsyncClientInner {
 
         // 3. Unregister and release any unawaited node monitors.
         let leftover_node_monitors: Vec<(NodeMonitorId, NodeMonitorWaitSlot)> = {
-            let mut map = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-            map.drain()
+            let mut state = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
+            state.peak = 0;
+            state
+                .map
+                .drain()
                 .map(|(id, mut slot)| {
                     if !slot.quota_released {
                         slot.quota_released = true;
@@ -835,33 +922,72 @@ async fn run_response_router(
     };
 
     const ROUTER_YIELD_BATCH: usize = 64;
+    #[cfg(feature = "remote")]
+    let max_fail_defer_batches = (inner.group_user_limit / ROUTER_YIELD_BATCH).max(2);
+    // Reused batch buffer amortizes `ShardedMpsc` consumer `head_idx` stores
+    // across up to 64 responses per sub-queue with zero steady-state allocations (`EXT-P2`).
+    let mut batch: Vec<RouterEvent> = Vec::with_capacity(ROUTER_YIELD_BATCH);
+    #[cfg(feature = "remote")]
+    let mut deferred_fails: Vec<Box<FailPeerEvent>> = Vec::new();
+    #[cfg(feature = "remote")]
+    let mut fail_defer_batches = 0usize;
 
     loop {
-        let mut processed = 0usize;
-        while let Some(ev) = events_rx.pop() {
-            // Isolate user `R::drop` / custom `Waker::wake` panics so one
-            // panicking reply can NEVER kill the shared router for sibling
-            // `AsyncClient` clones!
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match ev {
-                    RouterEvent::Response(resp) => inner.complete_response(resp),
-                    RouterEvent::Down(down) => inner.complete_down(down),
-                    RouterEvent::NodeDown(id, nd) => inner.complete_node_down(id, nd),
-                }))
-            {
-                let panic_err = crate::error::PanicError::from_panic_payload(&*payload);
-                log::error!(
-                    "AsyncClient({}) response-router isolated panic while delivering event: {panic_err}",
-                    inner.addr,
-                );
-            }
-            processed += 1;
-            if processed >= ROUTER_YIELD_BATCH {
-                break;
+        batch.clear();
+        let popped = events_rx.pop_bulk(&mut batch, ROUTER_YIELD_BATCH);
+        for ev in batch.drain(..) {
+            match ev {
+                RouterEvent::Response(resp) => {
+                    // Isolate user `R::drop` / custom `Waker::wake` panics so one
+                    // panicking reply can NEVER kill the shared router for sibling
+                    // `AsyncClient` clones!
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            inner.complete_response(resp)
+                        }))
+                    {
+                        let panic_err = crate::error::PanicError::from_panic_payload(&*payload);
+                        log::error!(
+                            "AsyncClient({}) response-router isolated panic while delivering event: {panic_err}",
+                            inner.addr,
+                        );
+                    }
+                }
+                #[cfg(feature = "remote")]
+                RouterEvent::FailPeer(fp) => {
+                    deferred_fails.push(fp);
+                }
             }
         }
 
-        if processed >= ROUTER_YIELD_BATCH {
+        #[cfg(feature = "remote")]
+        if !deferred_fails.is_empty() {
+            // `EXT-B2`: Only execute deferred `FailPeer` once a FULL empty sweep
+            // (`popped == 0`) confirms every `ResponseOk` pushed before TCP FIN
+            // across every producer sub-queue has been delivered (bounded by
+            // `max_fail_defer_batches` so infinite unrelated traffic cannot starve it).
+            if popped == 0 {
+                fail_defer_batches = 0;
+                for fp in deferred_fails.drain(..) {
+                    inner.fail_requests_for_peer_incarnation(fp.peer, fp.scope, fp.error);
+                }
+            } else {
+                fail_defer_batches += 1;
+                if fail_defer_batches >= max_fail_defer_batches {
+                    fail_defer_batches = 0;
+                    for fp in deferred_fails.drain(..) {
+                        inner.fail_requests_for_peer_incarnation(fp.peer, fp.scope, fp.error);
+                    }
+                } else {
+                    if popped >= ROUTER_YIELD_BATCH {
+                        tokio::task::yield_now().await;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if popped >= ROUTER_YIELD_BATCH {
             tokio::task::yield_now().await;
             continue;
         }
@@ -873,7 +999,7 @@ async fn run_response_router(
         // `SingleConsumerWaker::notified()` forms a full `SeqCst` Dekker pair
         // with producer `wake()` (binary permit + cached `Waker::wake_by_ref`),
         // eliminating `Notify` mutex locking and `Waker::clone` churn.
-        inner.router_wake.notified().await;
+        inner.router_wake.0.notified().await;
     }
     drop(_cleanup_guard);
 }
@@ -949,6 +1075,49 @@ impl ReplySink for ClientReplySink {
 /// Once the last `AsyncClient` clone and all in-flight [`ClientRequestFuture`]s
 /// are dropped, the `response-router` task stops automatically and cleans up
 /// residual monitors and quotas.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Echo(u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.external.async_client")]
+/// enum EchoProto {
+///     #[request(reply = u32)]
+///     Echo(Echo),
+/// }
+///
+/// struct EchoActor;
+/// impl Actor for EchoActor { type Protocol = EchoProto; }
+/// impl EchoProtoHandler for EchoActor {
+///     fn handle_echo(&mut self, _ctx: &mut Context<Self>, msg: Echo) -> u32 {
+///         msg.0
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys.spawn_ready(EchoActor).await.unwrap();
+///     let client = sys.async_client();
+///     let reply = client
+///         .mail(Echo(99))
+///         .request(&actor, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(reply, 99);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct AsyncClient {
     inner: Arc<AsyncClientInner>,
 }
@@ -1014,17 +1183,17 @@ impl AsyncClient {
         let id = allocate_monitor_id();
         let target = who.monitor_target();
         {
-            let mut map = self
+            let mut state = self
                 .inner
                 .monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if self.inner.system.is_fully_shutdown() || self.inner.closed.load(Ordering::Acquire) {
-                drop(map);
+                drop(state);
                 self.inner.release_quota(QuotaClass::User);
                 return MonitorId::new(id.as_u64() | SHUTDOWN_TAG);
             }
-            map.insert(
+            state.insert(
                 id,
                 MonitorWaitSlot {
                     target,
@@ -1041,44 +1210,57 @@ impl AsyncClient {
             id,
             Priority::Normal,
             Box::new(move |down, _prio| {
+                // `EXT-B2`: Deliver `Down` synchronously outside all target locks
+                // so a graceful Phase-1 exit can never be overwritten by Step-5
+                // `fail_all_pending(SystemShutdown)` while sitting in `ShardedMpsc`.
                 if let Some(client) = weak_client.upgrade() {
-                    client.push_router_event(RouterEvent::Down(down));
+                    client.complete_down(down);
                 }
             }),
         );
 
-        // `G17-BUG-19`: Re-check after installing the target callback outside
-        // the lock so concurrent `demonitor`, `fail_all_pending`, router exit,
-        // or full shutdown can never leave an orphaned callback or leaked quota.
-        let (should_detach, wake_waiter) = {
-            let mut map = self
+        // `G17-BUG-19` & `EXT-B4`: Re-check after installing the target callback
+        // outside the lock; if shutdown or router teardown raced before `id` was
+        // returned, remove the slot immediately and return `SHUTDOWN_TAG` so zero
+        // zombie slots remain and `wait_down` never reports `BrokenPromise`.
+        let (should_detach, shutdown_tagged) = {
+            let mut state = self
                 .inner
                 .monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            match map.get_mut(&id) {
-                None => (true, None),
-                Some(slot) if slot.failed.is_some() => (true, None),
+            match state.map.get(&id) {
+                None => (true, true),
+                Some(slot) if slot.failed.is_some() => {
+                    if let Some(mut removed) = state.remove(&id)
+                        && !removed.quota_released
+                    {
+                        removed.quota_released = true;
+                        self.inner.release_quota(QuotaClass::User);
+                    }
+                    (true, true)
+                }
                 Some(slot)
                     if slot.delivered.is_none()
                         && (self.inner.system.is_fully_shutdown()
                             || self.inner.closed.load(Ordering::Acquire)) =>
                 {
-                    slot.failed = Some(RequestError::SystemShutdown);
-                    if !slot.quota_released {
-                        slot.quota_released = true;
+                    if let Some(mut removed) = state.remove(&id)
+                        && !removed.quota_released
+                    {
+                        removed.quota_released = true;
                         self.inner.release_quota(QuotaClass::User);
                     }
-                    (true, slot.waker.take())
+                    (true, true)
                 }
-                Some(_) => (false, None),
+                Some(_) => (false, false),
             }
         };
         if should_detach {
             who.monitor_target().remove_monitor_entry(id);
         }
-        if let Some(w) = wake_waiter {
-            w.wake();
+        if shutdown_tagged {
+            return MonitorId::new(id.as_u64() | SHUTDOWN_TAG);
         }
         id
     }
@@ -1096,12 +1278,12 @@ impl AsyncClient {
             return;
         }
         let removed = {
-            let mut map = self
+            let mut state = self
                 .inner
                 .monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            map.remove(&id)
+            state.remove(&id)
         };
         if let Some(mut slot) = removed {
             if !slot.quota_released {
@@ -1110,7 +1292,7 @@ impl AsyncClient {
             }
             slot.target.remove_monitor_entry(id);
             if let Some(w) = slot.waker.take() {
-                w.wake();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || w.wake()));
             }
         }
     }
@@ -1131,16 +1313,16 @@ impl AsyncClient {
         }
 
         poll_fn(|cx| {
-            let mut map = self
+            let mut state = self
                 .inner
                 .monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(slot) = map.get_mut(&id) else {
+            let Some(slot) = state.map.get_mut(&id) else {
                 return Poll::Ready(Err(RequestError::BrokenPromise));
             };
             if let Some(down) = slot.delivered.take() {
-                let mut removed = map.remove(&id).expect("slot present");
+                let mut removed = state.remove(&id).expect("slot present");
                 if !removed.quota_released {
                     removed.quota_released = true;
                     self.inner.release_quota(QuotaClass::User);
@@ -1148,22 +1330,22 @@ impl AsyncClient {
                 return Poll::Ready(Ok(down));
             }
             if let Some(err) = slot.failed.take() {
-                let mut removed = map.remove(&id).expect("slot present");
+                let mut removed = state.remove(&id).expect("slot present");
                 if !removed.quota_released {
                     removed.quota_released = true;
                     self.inner.release_quota(QuotaClass::User);
                 }
-                drop(map);
+                drop(state);
                 removed.target.remove_monitor_entry(id);
                 return Poll::Ready(Err(err));
             }
             if self.inner.system.is_fully_shutdown() {
-                let mut removed = map.remove(&id).expect("slot present");
+                let mut removed = state.remove(&id).expect("slot present");
                 if !removed.quota_released {
                     removed.quota_released = true;
                     self.inner.release_quota(QuotaClass::User);
                 }
-                drop(map);
+                drop(state);
                 removed.target.remove_monitor_entry(id);
                 return Poll::Ready(Err(RequestError::SystemShutdown));
             }
@@ -1171,7 +1353,7 @@ impl AsyncClient {
                 Some(existing) if existing.will_wake(cx.waker()) => None,
                 w => w.replace(cx.waker().clone()),
             };
-            drop(map);
+            drop(state);
             drop(replaced);
             Poll::Pending
         })
@@ -1181,8 +1363,8 @@ impl AsyncClient {
     /// Registers a node disconnect monitor on `node_id`.
     ///
     /// If `node_id` is neither connected nor connecting (including when the
-    /// `remote` transport is disabled), immediately queues a [`NodeDown`]
-    /// notification via the `response-router` (SPEC §12.2 / S21).
+    /// `remote` transport is disabled), immediately delivers a [`NodeDown`]
+    /// notification (SPEC §12.2 / S21).
     pub fn monitor_node(&self, node_id: NodeId) -> NodeMonitorId {
         if node_id == self.inner.system.node_id() {
             return NodeMonitorId::new(allocate_node_monitor_id().as_u64() | LOCAL_NODE_TAG);
@@ -1196,17 +1378,17 @@ impl AsyncClient {
 
         let id = allocate_node_monitor_id();
         {
-            let mut map = self
+            let mut state = self
                 .inner
                 .node_monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if self.inner.system.is_shutting_down() || self.inner.closed.load(Ordering::Acquire) {
-                drop(map);
+                drop(state);
                 self.inner.release_quota(QuotaClass::User);
                 return NodeMonitorId::new(id.as_u64() | SHUTDOWN_TAG);
             }
-            map.insert(
+            state.insert(
                 id,
                 NodeMonitorWaitSlot {
                     delivered: None,
@@ -1222,41 +1404,53 @@ impl AsyncClient {
             id,
             node_id,
             Box::new(move |nd| {
+                // `EXT-B2`: Deliver `NodeDown` synchronously outside all manager
+                // locks so already-fired `NodeDown` notifications can never be
+                // overwritten by concurrent shutdown `fail_all_pending`.
                 if let Some(client) = weak_client.upgrade() {
-                    client.push_router_event(RouterEvent::NodeDown(id, nd));
+                    client.complete_node_down(id, nd);
                 }
             }),
         );
 
-        let (should_detach, wake_waiter) = {
-            let mut map = self
+        let (should_detach, shutdown_tagged) = {
+            let mut state = self
                 .inner
                 .node_monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            match map.get_mut(&id) {
-                None => (true, None),
-                Some(slot) if slot.failed.is_some() => (true, None),
+            match state.map.get(&id) {
+                None => (true, true),
+                Some(slot) if slot.failed.is_some() => {
+                    if let Some(mut removed) = state.remove(&id)
+                        && !removed.quota_released
+                    {
+                        removed.quota_released = true;
+                        self.inner.release_quota(QuotaClass::User);
+                    }
+                    (true, true)
+                }
                 Some(slot)
                     if slot.delivered.is_none()
                         && (self.inner.system.is_shutting_down()
                             || self.inner.closed.load(Ordering::Acquire)) =>
                 {
-                    slot.failed = Some(RequestError::SystemShutdown);
-                    if !slot.quota_released {
-                        slot.quota_released = true;
+                    if let Some(mut removed) = state.remove(&id)
+                        && !removed.quota_released
+                    {
+                        removed.quota_released = true;
                         self.inner.release_quota(QuotaClass::User);
                     }
-                    (true, slot.waker.take())
+                    (true, true)
                 }
-                Some(_) => (false, None),
+                Some(_) => (false, false),
             }
         };
         if should_detach {
             self.inner.system.demonitor_node(id);
         }
-        if let Some(w) = wake_waiter {
-            w.wake();
+        if shutdown_tagged {
+            return NodeMonitorId::new(id.as_u64() | SHUTDOWN_TAG);
         }
         id
     }
@@ -1277,12 +1471,12 @@ impl AsyncClient {
         }
         self.inner.system.demonitor_node(id);
         let removed = {
-            let mut map = self
+            let mut state = self
                 .inner
                 .node_monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            map.remove(&id)
+            state.remove(&id)
         };
         if let Some(mut slot) = removed {
             if !slot.quota_released {
@@ -1290,7 +1484,7 @@ impl AsyncClient {
                 self.inner.release_quota(QuotaClass::User);
             }
             if let Some(w) = slot.waker.take() {
-                w.wake();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || w.wake()));
             }
         }
     }
@@ -1315,16 +1509,16 @@ impl AsyncClient {
         }
 
         poll_fn(|cx| {
-            let mut map = self
+            let mut state = self
                 .inner
                 .node_monitors
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(slot) = map.get_mut(&id) else {
+            let Some(slot) = state.map.get_mut(&id) else {
                 return Poll::Ready(Err(RequestError::BrokenPromise));
             };
             if let Some(nd) = slot.delivered.take() {
-                let mut removed = map.remove(&id).expect("slot present");
+                let mut removed = state.remove(&id).expect("slot present");
                 if !removed.quota_released {
                     removed.quota_released = true;
                     self.inner.release_quota(QuotaClass::User);
@@ -1332,22 +1526,22 @@ impl AsyncClient {
                 return Poll::Ready(Ok(nd));
             }
             if let Some(err) = slot.failed.take() {
-                let mut removed = map.remove(&id).expect("slot present");
+                let mut removed = state.remove(&id).expect("slot present");
                 if !removed.quota_released {
                     removed.quota_released = true;
                     self.inner.release_quota(QuotaClass::User);
                 }
-                drop(map);
+                drop(state);
                 self.inner.system.demonitor_node(id);
                 return Poll::Ready(Err(err));
             }
             if self.inner.system.is_fully_shutdown() {
-                let mut removed = map.remove(&id).expect("slot present");
+                let mut removed = state.remove(&id).expect("slot present");
                 if !removed.quota_released {
                     removed.quota_released = true;
                     self.inner.release_quota(QuotaClass::User);
                 }
-                drop(map);
+                drop(state);
                 self.inner.system.demonitor_node(id);
                 return Poll::Ready(Err(RequestError::SystemShutdown));
             }
@@ -1355,11 +1549,30 @@ impl AsyncClient {
                 Some(existing) if existing.will_wake(cx.waker()) => None,
                 w => w.replace(cx.waker().clone()),
             };
-            drop(map);
+            drop(state);
             drop(replaced);
             Poll::Pending
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn monitor_map_capacities(&self) -> (usize, usize) {
+        let m = self
+            .inner
+            .monitors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .capacity();
+        let nm = self
+            .inner
+            .node_monitors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .capacity();
+        (m, nm)
     }
 }
 
@@ -1560,10 +1773,14 @@ impl<'a, M> ClientMailBuilder<'a, M> {
             drop(slot_guard);
             return ClientRequestFuture::immediate_err(req_err);
         }
-        if let Some(deadline) = timeout_deadline {
+        // `EXT-P1`: Attach the timeout `Scheduled` directly to `ClientRequestFuture`
+        // rather than re-locking the shard mutex (`attach_timeout`), halving
+        // send-path shard locks and offloading `TimerSlot::cancel()` off the
+        // single `response-router` task onto parallel caller tasks.
+        let timeout_sched = timeout_deadline.map(|deadline| {
             let clock = self.inner.system.clock();
             let weak_client = Arc::downgrade(self.inner);
-            let sched = clock.schedule(
+            clock.schedule(
                 deadline,
                 Box::new(move || {
                     if let Some(client) = weak_client.upgrade() {
@@ -1575,15 +1792,15 @@ impl<'a, M> ClientMailBuilder<'a, M> {
                         )));
                     }
                 }),
-            );
-            self.inner.attach_timeout(mid, sched);
-        }
+            )
+        });
         let _ = slot_guard.mid.take();
 
         self.inner.inc_keepalive();
         ClientRequestFuture::pending(
             Arc::clone(self.inner),
             mid,
+            timeout_sched,
             #[cfg(feature = "remote")]
             target.remote_reply_decoder(),
         )
@@ -1719,6 +1936,7 @@ impl<'a, M> ClientMailBuilder<'a, M> {
             fan_out.push_client_slot(ClientRequestFuture::pending(
                 Arc::clone(self.inner),
                 committed_mid,
+                None,
                 #[cfg(feature = "remote")]
                 target.remote_reply_decoder(),
             ));
@@ -2017,6 +2235,7 @@ impl<'a, M> ClientDelayedMailBuilder<'a, M> {
         ClientRequestFuture::pending(
             Arc::clone(self.inner),
             mid,
+            None,
             #[cfg(feature = "remote")]
             target.remote_reply_decoder(),
         )
@@ -2028,6 +2247,9 @@ enum ClientFutureState {
     Pending {
         inner: Arc<AsyncClientInner>,
         message_id: MessageId,
+        /// Non-delayed request timeout stored inline on the future (`EXT-P1`,
+        /// `+0 B` enum growth because `ImmediateErr` is already larger).
+        timeout: Option<Scheduled>,
     },
     Done,
 }
@@ -2063,10 +2285,15 @@ impl<R: Send + 'static> ClientRequestFuture<R> {
     fn pending(
         inner: Arc<AsyncClientInner>,
         message_id: MessageId,
+        timeout: Option<Scheduled>,
         #[cfg(feature = "remote")] remote_decoder: RemoteReplyDecodeFn<R>,
     ) -> Self {
         Self {
-            state: ClientFutureState::Pending { inner, message_id },
+            state: ClientFutureState::Pending {
+                inner,
+                message_id,
+                timeout,
+            },
             #[cfg(feature = "remote")]
             remote_decoder: Some(remote_decoder),
             _reply: PhantomData,
@@ -2084,10 +2311,15 @@ impl<R: Send + 'static> ClientRequestFuture<R> {
                 self.state = ClientFutureState::Done;
                 Some(Err(err))
             }
-            ClientFutureState::Pending { inner, message_id } => {
+            ClientFutureState::Pending {
+                inner, message_id, ..
+            } => {
                 let res = inner.try_take_ready_request_slot(*message_id)?;
                 let old = std::mem::replace(&mut self.state, ClientFutureState::Done);
-                if let ClientFutureState::Pending { inner, .. } = old {
+                if let ClientFutureState::Pending { inner, timeout, .. } = old {
+                    if let Some(t) = timeout {
+                        t.cancel();
+                    }
                     inner.dec_keepalive();
                 }
                 Some(match res {
@@ -2138,13 +2370,18 @@ impl<R: Send + 'static> Future for ClientRequestFuture<R> {
                 this.state = ClientFutureState::Done;
                 Poll::Ready(Err(err))
             }
-            ClientFutureState::Pending { inner, message_id } => {
+            ClientFutureState::Pending {
+                inner, message_id, ..
+            } => {
                 let mid = *message_id;
                 match inner.poll_request_slot(mid, cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(res) => {
                         let old = std::mem::replace(&mut this.state, ClientFutureState::Done);
-                        if let ClientFutureState::Pending { inner, .. } = old {
+                        if let ClientFutureState::Pending { inner, timeout, .. } = old {
+                            if let Some(t) = timeout {
+                                t.cancel();
+                            }
                             inner.dec_keepalive();
                         }
                         match res {
@@ -2192,7 +2429,15 @@ impl<R: Send + 'static> Drop for ClientRequestFuture<R> {
     #[inline]
     fn drop(&mut self) {
         let old = std::mem::replace(&mut self.state, ClientFutureState::Done);
-        if let ClientFutureState::Pending { inner, message_id } = old {
+        if let ClientFutureState::Pending {
+            inner,
+            message_id,
+            timeout,
+        } = old
+        {
+            if let Some(t) = timeout {
+                t.cancel();
+            }
             inner.cancel_request(message_id);
             inner.dec_keepalive();
         }
@@ -2209,5 +2454,330 @@ impl<R: Send + 'static> fmt::Debug for ClientRequestFuture<R> {
                 .finish(),
             ClientFutureState::Done => f.write_str("ClientRequestFuture(Done)"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RequestMessage;
+    use crate::actor::{Actor, Context, HandlerDispatch};
+    use crate::config::ActorSystemConfig;
+    use crate::error::ExitReason;
+    #[cfg(feature = "remote")]
+    use crate::id::ActorId;
+    use crate::id::{CodecId, ProtocolId, ProtocolVersion, VariantId};
+    use crate::protocol::Payload;
+
+    #[derive(Clone, Debug)]
+    struct TestEcho(u64);
+
+    #[derive(Clone, Debug)]
+    enum ExtClientProto {
+        Echo(TestEcho),
+    }
+
+    impl Protocol for ExtClientProto {
+        const WIRE_NAME: &'static str = "test.external.client_audit";
+        const PROTOCOL_ID: ProtocolId = ProtocolId::new(0xE500_0002);
+        const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+        const CODEC_ID: CodecId = CodecId::new(1);
+        type BlockingMessage = Self;
+
+        fn into_blocking_message(payload: Payload<Self>, _reply: Option<RawReplyRoute>) -> Self {
+            match payload {
+                Payload::Owned(m) => m,
+                Payload::Shared(a) => (*a).clone(),
+            }
+        }
+    }
+
+    impl RequestMessage<ExtClientProto> for TestEcho {
+        const VARIANT_ID: VariantId = VariantId::new(1);
+        type Reply = u64;
+        fn into_protocol(self) -> ExtClientProto {
+            ExtClientProto::Echo(self)
+        }
+    }
+
+    struct EchoActor;
+
+    impl Actor for EchoActor {
+        type Protocol = ExtClientProto;
+    }
+
+    impl HandlerDispatch for EchoActor {
+        const IS_SYNC: bool = true;
+
+        fn dispatch_sync(
+            &mut self,
+            _ctx: &mut Context<Self>,
+            payload: Payload<Self::Protocol>,
+            reply_route: Option<RawReplyRoute>,
+        ) {
+            let msg = match payload {
+                Payload::Owned(m) => m,
+                Payload::Shared(a) => (*a).clone(),
+            };
+            match msg {
+                ExtClientProto::Echo(TestEcho(v)) => {
+                    if let Some(route) = reply_route {
+                        route.deliver(v);
+                    }
+                }
+            }
+        }
+
+        async fn dispatch_async(
+            &mut self,
+            ctx: &mut Context<Self>,
+            payload: Payload<Self::Protocol>,
+            reply_route: Option<RawReplyRoute>,
+        ) {
+            self.dispatch_sync(ctx, payload, reply_route);
+        }
+    }
+
+    #[tokio::test]
+    async fn ext_b2_async_client_down_and_node_down_survive_immediate_fail_all_pending() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let dead_actor = sys.spawn_ready(EchoActor).await.unwrap();
+        let client = sys.async_client();
+
+        // Terminate `dead_actor` first so `monitor(&dead_actor)` fires synchronously.
+        let m_live = client.monitor(&dead_actor);
+        dead_actor.kill();
+        let down_live = client.wait_down(m_live).await.unwrap();
+        assert_eq!(down_live.reason, ExitReason::Kill);
+
+        // Register monitors that fire synchronously (`dead_actor` & unconnected node),
+        // then immediately run `fail_all_pending(SystemShutdown)` without yielding to
+        // `response-router` — both MUST still deliver `Ok(Down)` / `Ok(NodeDown)`!
+        let m_dead = client.monitor(&dead_actor);
+        let nm_unconn = client.monitor_node(NodeId::new(777_777));
+        client.inner.fail_all_pending(RequestError::SystemShutdown);
+
+        let down = client
+            .wait_down(m_dead)
+            .await
+            .expect("synchronously delivered Down must survive immediate fail_all_pending");
+        assert_eq!(down.source, dead_actor.addr());
+        let nd = client
+            .wait_node_down(nm_unconn)
+            .await
+            .expect("synchronously delivered NodeDown must survive immediate fail_all_pending");
+        assert_eq!(nd.node_id, NodeId::new(777_777));
+        assert_eq!(nd.error.code, ErrorCode::NoRouteToReceivingNode);
+        assert_eq!(client.active_pending_requests(), 0);
+
+        drop(client);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn ext_b2_async_client_remote_response_ok_beats_cross_thread_fail_peer() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let client = sys.async_client();
+        let peer = NodeId::new(42_042);
+
+        // Repeat 32 times across two distinct OS threads (distinct `ShardedMpsc`
+        // sub-queues) with strict happens-before ordering: thread 1 pushes
+        // `ResponseOk`, signals thread 2, thread 2 immediately triggers
+        // `fail_requests_for_peer_incarnation`. `ResponseOk` MUST win 32/32!
+        for iter in 0..32u64 {
+            let mid = client
+                .inner
+                .allocate_request(QuotaClass::User, Some(peer), None)
+                .unwrap();
+            client.inner.inc_keepalive();
+            let fut = ClientRequestFuture::<u64>::pending(
+                Arc::clone(&client.inner),
+                mid,
+                None,
+                |_src, _dec| unreachable!("local boxed u64 reply"),
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let sys1 = sys.internal_view();
+            let client_actor_id = client.addr().actor_id;
+            let t1 = std::thread::spawn(move || {
+                assert!(sys1.endpoint_dir().deliver_response(
+                    client_actor_id,
+                    ResponseEnvelope::new(
+                        mid,
+                        Some(ActorAddr::new(peer, ActorId::new(100))),
+                        Priority::Normal,
+                        Ok(Box::new(10_000 + iter)),
+                    ),
+                ));
+                let _ = tx.send(());
+            });
+            let sys2 = sys.internal_view();
+            let t2 = std::thread::spawn(move || {
+                rx.recv().unwrap();
+                sys2.endpoint_dir().fail_requests_for_peer_incarnation(
+                    peer,
+                    crate::request::pending::PeerRequestFailScope::All,
+                    RequestError::RemoteLinkUnreachable,
+                );
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let val = fut
+                .await
+                .expect("ResponseOk pushed before FailPeer must win across sub-queues");
+            assert_eq!(val, 10_000 + iter);
+        }
+
+        // Verify a genuinely unanswered request still fails promptly on `FailPeer`.
+        let orphan_mid = client
+            .inner
+            .allocate_request(QuotaClass::User, Some(peer), None)
+            .unwrap();
+        client.inner.inc_keepalive();
+        let orphan_fut = ClientRequestFuture::<u64>::pending(
+            Arc::clone(&client.inner),
+            orphan_mid,
+            None,
+            |_src, _dec| unreachable!("never decoded"),
+        );
+        sys.endpoint_dir().fail_requests_for_peer_incarnation(
+            peer,
+            crate::request::pending::PeerRequestFailScope::All,
+            RequestError::RemoteLinkUnreachable,
+        );
+        assert_eq!(orphan_fut.await, Err(RequestError::RemoteLinkUnreachable));
+        assert_eq!(client.active_pending_requests(), 0);
+
+        drop(client);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ext_b3_and_b4_shutdown_client_and_monitor_race_leave_zero_leaks() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let live_actor = sys.spawn_ready(EchoActor).await.unwrap();
+        let client = sys.async_client();
+
+        // Shut down `sys` while `client` is still held alive (`endpoint_dir.len() == 1`).
+        // Creating `late_client` after shutdown MUST NOT register in `EndpointDirectory`
+        // or spawn a `response-router` task (`EXT-B3`).
+        sys.shutdown().await.unwrap();
+        let before = sys.endpoint_dir().len();
+        assert_eq!(before, 1);
+
+        let late_client = sys.async_client();
+        assert!(!late_client.is_router_alive());
+        assert_eq!(sys.endpoint_dir().len(), before);
+        assert_eq!(late_client.active_pending_requests(), 0);
+
+        let mid = client.monitor(&live_actor);
+        assert!(is_shutdown_tagged(mid.as_u64()));
+        assert_eq!(
+            client.wait_down(mid).await,
+            Err(RequestError::SystemShutdown)
+        );
+
+        let nmid = client.monitor_node(NodeId::new(12345));
+        assert!(is_shutdown_tagged(nmid.as_u64()));
+        assert_eq!(
+            client.wait_node_down(nmid).await,
+            Err(RequestError::SystemShutdown)
+        );
+        assert_eq!(client.active_pending_requests(), 0);
+        assert_eq!(client.monitor_map_capacities(), (0, 0));
+
+        drop(late_client);
+        drop(client);
+        // Once the pre-shutdown `client` drops, its router exits and removes its entry.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sys.endpoint_dir().len() != 0 && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sys.endpoint_dir().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn ext_b5_async_client_monitor_maps_shrink_after_burst() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let target = sys.spawn_ready(EchoActor).await.unwrap();
+        let client = sys.async_client();
+
+        // Burst > 64 then clear -> shrinks to 0.
+        let ids: Vec<MonitorId> = (0..120).map(|_| client.monitor(&target)).collect();
+        assert_eq!(client.active_pending_requests(), 120);
+        let (cap_peak, _) = client.monitor_map_capacities();
+        assert!(cap_peak >= 120);
+        for id in ids {
+            client.demonitor(id);
+        }
+        assert_eq!(client.active_pending_requests(), 0);
+        let (cap_after, _) = client.monitor_map_capacities();
+        assert_eq!(cap_after, 0, "empty monitor map must shrink to fit");
+
+        // Sparse burst > 256 -> shrinks below peak while non-empty.
+        let ids2: Vec<MonitorId> = (0..300).map(|_| client.monitor(&target)).collect();
+        let (cap_big, _) = client.monitor_map_capacities();
+        assert!(cap_big >= 300);
+        for id in &ids2[..250] {
+            client.demonitor(*id);
+        }
+        let (cap_sparse, _) = client.monitor_map_capacities();
+        assert!(
+            cap_sparse < cap_big,
+            "sparse monitor map should shrink from {cap_big}, got {cap_sparse}"
+        );
+        for id in &ids2[250..] {
+            client.demonitor(*id);
+        }
+        assert_eq!(client.active_pending_requests(), 0);
+
+        drop(client);
+        drop(target);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ext_p1_p2_layout_and_inline_timeout_cancellation() {
+        assert!(
+            std::mem::align_of::<AsyncClientInner>() >= 64,
+            "AsyncClientInner must be 64-byte aligned for CachePadded isolation"
+        );
+        assert_eq!(
+            std::mem::size_of::<ClientFutureState>(),
+            std::mem::size_of::<Option<RequestError>>() + 8,
+            "inline Option<Scheduled> in ClientFutureState::Pending must add 0 bytes vs ImmediateErr"
+        );
+        assert!(
+            std::mem::size_of::<RouterEvent>() <= std::mem::size_of::<ResponseEnvelope>() + 8,
+            "RouterEvent must stay compact without Down/NodeDown bloat (got {} vs {})",
+            std::mem::size_of::<RouterEvent>(),
+            std::mem::size_of::<ResponseEnvelope>(),
+        );
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let target = sys.spawn_ready(EchoActor).await.unwrap();
+        let client = sys.async_client();
+
+        // Normal timed request cancels inline timeout cleanly on reply.
+        let reply = client
+            .mail(TestEcho(42))
+            .request(&target, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(reply, 42);
+
+        // Dropped timed request cancels both inline timeout and pending slot.
+        let dropped_fut = client
+            .mail(TestEcho(99))
+            .request(&target, Duration::from_secs(60));
+        drop(dropped_fut);
+        assert_eq!(client.active_pending_requests(), 0);
+
+        drop(client);
+        drop(target);
+        sys.shutdown().await.unwrap();
     }
 }

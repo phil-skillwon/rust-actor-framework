@@ -31,6 +31,52 @@ const QUOTA_EXCEEDED_TAG: u64 = 1u64 << 63;
 const SHUTDOWN_TAG: u64 = 1u64 << 62;
 const LOCAL_NODE_TAG: u64 = 1u64 << 61;
 
+/// High-water peak thresholds for tombstone-safe monitor map hysteresis shrinking (`EXT-B5`).
+const MONITOR_MAP_EMPTY_SHRINK_PEAK: usize = 64;
+const MONITOR_MAP_SPARSE_SHRINK_PEAK: usize = 256;
+
+struct PeakTrackedMap<K, V> {
+    map: HashMap<K, V>,
+    peak: usize,
+}
+
+impl<K: Eq + std::hash::Hash, V> PeakTrackedMap<K, V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            peak: 0,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: K, value: V) {
+        self.map.insert(key, value);
+        let len = self.map.len();
+        if len > self.peak {
+            self.peak = len;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.map.remove(key)?;
+        if self.map.is_empty() {
+            if self.peak > MONITOR_MAP_EMPTY_SHRINK_PEAK {
+                self.map.shrink_to_fit();
+                self.peak = 0;
+            }
+        } else if self.peak > MONITOR_MAP_SPARSE_SHRINK_PEAK
+            && self.map.len().saturating_mul(4) < self.peak
+        {
+            let target = self.map.len().saturating_mul(2);
+            self.map.shrink_to(target);
+            self.peak = target;
+        }
+        Some(removed)
+    }
+}
+
 #[inline]
 const fn is_quota_tagged(raw: u64) -> bool {
     (raw & QUOTA_EXCEEDED_TAG) != 0
@@ -56,10 +102,15 @@ struct ScopedInbox {
     node_downs: std::sync::OnceLock<ConcurrentQueue<(NodeMonitorId, NodeDown)>>,
     closed: AtomicBool,
     parker: Arc<BlockingParker>,
+    /// Shared clock & shutdown flag stored once per `ScopedActor` rather than
+    /// cloned into every `ScopedReplySink` (`EXT-P3`), eliminating 4 atomic
+    /// refcount operations per local request and shrinking `ScopedReplySink`.
+    clock: Arc<dyn Clock>,
+    system_shutdown: Arc<AtomicU8>,
 }
 
 impl ScopedInbox {
-    fn new() -> Arc<Self> {
+    fn new(system: &ActorSystem) -> Arc<Self> {
         Arc::new(Self {
             responses_high: std::sync::OnceLock::new(),
             responses_normal: ConcurrentQueue::unbounded(),
@@ -67,6 +118,8 @@ impl ScopedInbox {
             node_downs: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
             parker: Arc::new(BlockingParker::new()),
+            clock: Arc::clone(system.clock()),
+            system_shutdown: system.shutdown_flag(),
         })
     }
 
@@ -124,8 +177,6 @@ struct ScopedReplySink {
     original_sender: ActorAddr,
     responder: Option<ActorAddr>,
     priority: Priority,
-    clock: Arc<dyn Clock>,
-    system_shutdown: Arc<AtomicU8>,
 }
 
 impl ReplySink for ScopedReplySink {
@@ -168,12 +219,14 @@ impl ReplySink for ScopedReplySink {
 
     #[inline]
     fn clock(&self) -> Option<Arc<dyn Clock>> {
-        Some(Arc::clone(&self.clock))
+        self.weak_inbox.upgrade().map(|i| Arc::clone(&i.clock))
     }
 
     #[inline]
     fn is_system_shutting_down(&self) -> bool {
-        self.system_shutdown.load(Ordering::Acquire) == crate::runtime::system::SYS_SHUTDOWN
+        self.weak_inbox.upgrade().is_none_or(|i| {
+            i.system_shutdown.load(Ordering::Acquire) == crate::runtime::system::SYS_SHUTDOWN
+        })
     }
 }
 
@@ -196,15 +249,59 @@ struct ScopedNodeMonitorSlot {
 /// [`crate::BlockingRequestHandle`], and blocking `monitor` / `wait_down` /
 /// `monitor_node` / `wait_node_down`. Automatically cancels remaining waits and
 /// releases quotas on [`Drop`].
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Add { a: i64, b: i64 }
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.external.scoped_actor")]
+/// enum CalcProto {
+///     #[request(reply = i64)]
+///     Add(Add),
+/// }
+///
+/// struct Calc;
+/// impl Actor for Calc { type Protocol = CalcProto; }
+/// impl CalcProtoHandler for Calc {
+///     fn handle_add(&mut self, _ctx: &mut Context<Self>, msg: Add) -> i64 {
+///         msg.a + msg.b
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let calc = sys.block_on(sys.spawn_ready(Calc)).unwrap();
+/// {
+///     let scoped = sys.scoped();
+///     let sum = scoped
+///         .mail(Add { a: 19, b: 23 })
+///         .request(&calc, Duration::from_secs(5))
+///         .receive()
+///         .unwrap();
+///     assert_eq!(sum, 42);
+/// }
+/// drop(calc);
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct ScopedActor {
     addr: ActorAddr,
     system: ActorSystem,
     inbox: Arc<ScopedInbox>,
-    parker_slot: usize,
+    parker_slot: Option<usize>,
     requester: Arc<LocalRequesterCell>,
     monitor_quota_active: Cell<usize>,
-    monitors: RefCell<HashMap<MonitorId, ScopedMonitorSlot>>,
-    node_monitors: RefCell<HashMap<NodeMonitorId, ScopedNodeMonitorSlot>>,
+    monitors: RefCell<PeakTrackedMap<MonitorId, ScopedMonitorSlot>>,
+    node_monitors: RefCell<PeakTrackedMap<NodeMonitorId, ScopedNodeMonitorSlot>>,
 }
 
 struct ScopedEndpointTarget {
@@ -231,11 +328,14 @@ impl ResponseEndpoint for ScopedEndpointTarget {
         error: RequestError,
     ) {
         if let (Some(inbox), Some(req)) = (self.inbox.upgrade(), self.requester.upgrade()) {
+            // `EXT-B2`: Enqueue synthetic disconnect failures at `Priority::Normal`
+            // so earlier `Priority::High` replies in `responses_high` AND earlier
+            // `Priority::Normal` replies ahead in `responses_normal` both win FIFO.
             for id in req.pending_ids_for_peer_incarnation(peer, scope) {
                 inbox.push_response(ResponseEnvelope::new(
                     id,
                     None,
-                    Priority::High,
+                    Priority::Normal,
                     Err(error.clone()),
                 ));
             }
@@ -244,11 +344,13 @@ impl ResponseEndpoint for ScopedEndpointTarget {
 
     fn fail_all_pending(&self, error: RequestError) {
         if let (Some(inbox), Some(req)) = (self.inbox.upgrade(), self.requester.upgrade()) {
+            // `EXT-B2`: Enqueue at `Priority::Normal` so already-queued `ResponseOk`
+            // envelopes (both `High` and `Normal`) are drained before `SystemShutdown`.
             for id in req.all_pending_ids() {
                 inbox.push_response(ResponseEnvelope::new(
                     id,
                     None,
-                    Priority::High,
+                    Priority::Normal,
                     Err(error.clone()),
                 ));
             }
@@ -288,15 +390,31 @@ impl ScopedActor {
             Arc::clone(system.pending_quota()),
         ));
         requester.enable_ready_queue();
-        let inbox = ScopedInbox::new();
-        let parker_slot = system.register_scoped_parker(Arc::downgrade(&inbox.parker));
-        system.endpoint_dir().register_external(
-            addr.actor_id,
-            ScopedEndpointTarget {
-                inbox: Arc::downgrade(&inbox),
-                requester: Arc::downgrade(&requester),
-            },
-        );
+        let inbox = ScopedInbox::new(&system);
+        // `EXT-B3`: Never register in `active_scoped_parkers` or `EndpointDirectory`
+        // on an already-shutdown `ActorSystem`, and close the TOCTOU window via
+        // post-registration re-check paired with `register_external`'s `SeqCst` fence.
+        let parker_slot = if system.is_fully_shutdown() {
+            inbox.closed.store(true, Ordering::Release);
+            None
+        } else {
+            let slot = system.register_scoped_parker(Arc::downgrade(&inbox.parker));
+            system.endpoint_dir().register_external(
+                addr.actor_id,
+                ScopedEndpointTarget {
+                    inbox: Arc::downgrade(&inbox),
+                    requester: Arc::downgrade(&requester),
+                },
+            );
+            if system.is_fully_shutdown() {
+                inbox.closed.store(true, Ordering::Release);
+                system.endpoint_dir().remove(addr.actor_id);
+                system.unregister_scoped_parker(slot);
+                None
+            } else {
+                Some(slot)
+            }
+        };
         Self {
             addr,
             system,
@@ -304,8 +422,8 @@ impl ScopedActor {
             parker_slot,
             requester,
             monitor_quota_active: Cell::new(0),
-            monitors: RefCell::new(HashMap::new()),
-            node_monitors: RefCell::new(HashMap::new()),
+            monitors: RefCell::new(PeakTrackedMap::new()),
+            node_monitors: RefCell::new(PeakTrackedMap::new()),
         }
     }
 
@@ -350,8 +468,8 @@ impl ScopedActor {
         }
         if let Some(downs) = self.inbox.downs.get() {
             while let Ok(down) = downs.pop() {
-                let mut map = self.monitors.borrow_mut();
-                if let Some(slot) = map.get_mut(&down.monitor_id)
+                let mut state = self.monitors.borrow_mut();
+                if let Some(slot) = state.map.get_mut(&down.monitor_id)
                     && slot.delivered.is_none()
                 {
                     slot.delivered = Some(down);
@@ -364,8 +482,8 @@ impl ScopedActor {
         }
         if let Some(node_downs) = self.inbox.node_downs.get() {
             while let Ok((id, nd)) = node_downs.pop() {
-                let mut map = self.node_monitors.borrow_mut();
-                if let Some(slot) = map.get_mut(&id)
+                let mut state = self.node_monitors.borrow_mut();
+                if let Some(slot) = state.map.get_mut(&id)
                     && slot.delivered.is_none()
                 {
                     slot.delivered = Some(nd);
@@ -414,9 +532,13 @@ impl ScopedActor {
         if self.system.is_fully_shutdown() {
             self.drain_inbox();
             let detach = {
-                let mut map = self.monitors.borrow_mut();
-                if map.get(&id).is_some_and(|slot| slot.delivered.is_none()) {
-                    map.remove(&id)
+                let mut state = self.monitors.borrow_mut();
+                if state
+                    .map
+                    .get(&id)
+                    .is_some_and(|slot| slot.delivered.is_none())
+                {
+                    state.remove(&id)
                 } else {
                     None
                 }
@@ -505,7 +627,13 @@ impl ScopedActor {
             self.inbox.parker.wait();
             self.system.clock().now() < dl
         } else {
-            self.inbox.parker.wait_until(dl)
+            // `EXT-B1`: Check real-clock deadline both before and after
+            // `BlockingParker::wait_until(dl)` so stale or continuous unrelated
+            // `PARKER_NOTIFIED` wakeups can never livelock past `dl`.
+            if Instant::now() >= dl {
+                return false;
+            }
+            self.inbox.parker.wait_until(dl) && Instant::now() < dl
         }
     }
 
@@ -525,12 +653,12 @@ impl ScopedActor {
         loop {
             self.drain_inbox();
             {
-                let mut map = self.monitors.borrow_mut();
-                let Some(slot) = map.get_mut(&id) else {
+                let mut state = self.monitors.borrow_mut();
+                let Some(slot) = state.map.get_mut(&id) else {
                     return Err(RequestError::BrokenPromise);
                 };
                 if let Some(down) = slot.delivered.take() {
-                    let mut removed = map.remove(&id).expect("slot present");
+                    let mut removed = state.remove(&id).expect("slot present");
                     if !removed.quota_released {
                         removed.quota_released = true;
                         self.release_monitor_quota();
@@ -538,12 +666,12 @@ impl ScopedActor {
                     return Ok(down);
                 }
                 if self.system.is_fully_shutdown() {
-                    let mut removed = map.remove(&id).expect("slot present");
+                    let mut removed = state.remove(&id).expect("slot present");
                     if !removed.quota_released {
                         removed.quota_released = true;
                         self.release_monitor_quota();
                     }
-                    drop(map);
+                    drop(state);
                     // `WL-B4`: Detach callback from surviving (e.g. cross-system)
                     // target strictly outside the borrow before returning.
                     removed.target.remove_monitor_entry(id);
@@ -553,11 +681,11 @@ impl ScopedActor {
 
             if !self.park_until_deadline(deadline, &mut custom_timer) {
                 self.drain_inbox();
-                let mut map = self.monitors.borrow_mut();
-                if let Some(slot) = map.get_mut(&id)
+                let mut state = self.monitors.borrow_mut();
+                if let Some(slot) = state.map.get_mut(&id)
                     && let Some(down) = slot.delivered.take()
                 {
-                    let mut removed = map.remove(&id).expect("slot present");
+                    let mut removed = state.remove(&id).expect("slot present");
                     if !removed.quota_released {
                         removed.quota_released = true;
                         self.release_monitor_quota();
@@ -606,9 +734,13 @@ impl ScopedActor {
         if self.system.is_shutting_down() {
             self.drain_inbox();
             let detach = {
-                let mut map = self.node_monitors.borrow_mut();
-                if map.get(&id).is_some_and(|slot| slot.delivered.is_none()) {
-                    map.remove(&id)
+                let mut state = self.node_monitors.borrow_mut();
+                if state
+                    .map
+                    .get(&id)
+                    .is_some_and(|slot| slot.delivered.is_none())
+                {
+                    state.remove(&id)
                 } else {
                     None
                 }
@@ -703,12 +835,12 @@ impl ScopedActor {
         loop {
             self.drain_inbox();
             {
-                let mut map = self.node_monitors.borrow_mut();
-                let Some(slot) = map.get_mut(&id) else {
+                let mut state = self.node_monitors.borrow_mut();
+                let Some(slot) = state.map.get_mut(&id) else {
                     return Err(RequestError::BrokenPromise);
                 };
                 if let Some(nd) = slot.delivered.take() {
-                    let mut removed = map.remove(&id).expect("slot present");
+                    let mut removed = state.remove(&id).expect("slot present");
                     if !removed.quota_released {
                         removed.quota_released = true;
                         self.release_monitor_quota();
@@ -716,12 +848,12 @@ impl ScopedActor {
                     return Ok(nd);
                 }
                 if self.system.is_fully_shutdown() {
-                    let mut removed = map.remove(&id).expect("slot present");
+                    let mut removed = state.remove(&id).expect("slot present");
                     if !removed.quota_released {
                         removed.quota_released = true;
                         self.release_monitor_quota();
                     }
-                    drop(map);
+                    drop(state);
                     self.system.demonitor_node(id);
                     return Err(RequestError::SystemShutdown);
                 }
@@ -729,11 +861,11 @@ impl ScopedActor {
 
             if !self.park_until_deadline(deadline, &mut custom_timer) {
                 self.drain_inbox();
-                let mut map = self.node_monitors.borrow_mut();
-                if let Some(slot) = map.get_mut(&id)
+                let mut state = self.node_monitors.borrow_mut();
+                if let Some(slot) = state.map.get_mut(&id)
                     && let Some(nd) = slot.delivered.take()
                 {
-                    let mut removed = map.remove(&id).expect("slot present");
+                    let mut removed = state.remove(&id).expect("slot present");
                     if !removed.quota_released {
                         removed.quota_released = true;
                         self.release_monitor_quota();
@@ -743,6 +875,14 @@ impl ScopedActor {
                 return Err(RequestError::Timeout);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn monitor_map_capacities(&self) -> (usize, usize) {
+        (
+            self.monitors.borrow().map.capacity(),
+            self.node_monitors.borrow().map.capacity(),
+        )
     }
 }
 
@@ -779,8 +919,6 @@ impl BlockingMailEndpoint for ScopedActor {
             original_sender: self.addr,
             responder,
             priority,
-            clock: Arc::clone(self.system.clock()),
-            system_shutdown: self.system.shutdown_flag(),
         })
     }
 
@@ -884,12 +1022,14 @@ impl BlockingMailEndpoint for ScopedActor {
 impl Drop for ScopedActor {
     fn drop(&mut self) {
         self.inbox.closed.store(true, Ordering::Release);
-        self.system.unregister_scoped_parker(self.parker_slot);
-        self.system.endpoint_dir().remove(self.addr.actor_id);
+        if let Some(slot) = self.parker_slot {
+            self.system.unregister_scoped_parker(slot);
+            self.system.endpoint_dir().remove(self.addr.actor_id);
+        }
         self.requester.cancel_all_pending();
 
         let leftover_monitors: Vec<(MonitorId, ScopedMonitorSlot)> =
-            self.monitors.get_mut().drain().collect();
+            self.monitors.get_mut().map.drain().collect();
         for (id, mut slot) in leftover_monitors {
             if !slot.quota_released {
                 slot.quota_released = true;
@@ -899,7 +1039,7 @@ impl Drop for ScopedActor {
         }
 
         let leftover_node_monitors: Vec<(NodeMonitorId, ScopedNodeMonitorSlot)> =
-            self.node_monitors.get_mut().drain().collect();
+            self.node_monitors.get_mut().map.drain().collect();
         for (id, mut slot) in leftover_node_monitors {
             self.system.demonitor_node(id);
             if !slot.quota_released {
@@ -915,5 +1055,278 @@ impl fmt::Debug for ScopedActor {
         f.debug_struct("ScopedActor")
             .field("addr", &self.addr)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RequestMessage;
+    use crate::actor::{Actor, Context, HandlerDispatch};
+    use crate::config::ActorSystemConfig;
+    use crate::error::ExitReason;
+    use crate::id::{ActorId, CodecId, ProtocolId, ProtocolVersion, VariantId};
+    use crate::protocol::Payload;
+    use crate::request::pending::QuotaClass;
+
+    #[derive(Clone, Debug)]
+    struct TestEcho(u64);
+
+    #[derive(Clone, Debug)]
+    enum ExtScopedProto {
+        Echo(TestEcho),
+    }
+
+    impl Protocol for ExtScopedProto {
+        const WIRE_NAME: &'static str = "test.external.scoped_audit";
+        const PROTOCOL_ID: ProtocolId = ProtocolId::new(0xE500_0001);
+        const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+        const CODEC_ID: CodecId = CodecId::new(1);
+        type BlockingMessage = Self;
+
+        fn into_blocking_message(payload: Payload<Self>, _reply: Option<RawReplyRoute>) -> Self {
+            match payload {
+                Payload::Owned(m) => m,
+                Payload::Shared(a) => (*a).clone(),
+            }
+        }
+    }
+
+    impl RequestMessage<ExtScopedProto> for TestEcho {
+        const VARIANT_ID: VariantId = VariantId::new(1);
+        type Reply = u64;
+        fn into_protocol(self) -> ExtScopedProto {
+            ExtScopedProto::Echo(self)
+        }
+    }
+
+    struct EchoActor;
+
+    impl Actor for EchoActor {
+        type Protocol = ExtScopedProto;
+    }
+
+    impl HandlerDispatch for EchoActor {
+        const IS_SYNC: bool = true;
+
+        fn dispatch_sync(
+            &mut self,
+            _ctx: &mut Context<Self>,
+            payload: Payload<Self::Protocol>,
+            reply_route: Option<RawReplyRoute>,
+        ) {
+            let msg = match payload {
+                Payload::Owned(m) => m,
+                Payload::Shared(a) => (*a).clone(),
+            };
+            match msg {
+                ExtScopedProto::Echo(TestEcho(v)) => {
+                    if let Some(route) = reply_route {
+                        route.deliver(v);
+                    }
+                }
+            }
+        }
+
+        async fn dispatch_async(
+            &mut self,
+            ctx: &mut Context<Self>,
+            payload: Payload<Self::Protocol>,
+            reply_route: Option<RawReplyRoute>,
+        ) {
+            self.dispatch_sync(ctx, payload, reply_route);
+        }
+    }
+
+    #[test]
+    fn ext_b1_real_clock_wait_down_and_node_down_respect_deadline_under_continuous_wakeups() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let target = sys.block_on(sys.spawn_ready(EchoActor)).unwrap();
+        let scoped = sys.scoped();
+
+        let mon_id = scoped.monitor(&target);
+        let local_mon_id = scoped.monitor_node(sys.node_id());
+
+        // Continuously wake `scoped.inbox.parker` from another thread to simulate
+        // constant unrelated inbox events (late replies, sibling monitors, etc.).
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let parker_bg = Arc::clone(&scoped.inbox.parker);
+        let waker_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                parker_bg.wake();
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        });
+
+        let t0 = Instant::now();
+        let res_actor = scoped.wait_down_timeout(mon_id, Duration::from_millis(25));
+        assert_eq!(res_actor, Err(RequestError::Timeout));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "wait_down_timeout livelocked past deadline under continuous unrelated wakeups"
+        );
+
+        let t1 = Instant::now();
+        let res_local = scoped.wait_node_down_timeout(local_mon_id, Duration::from_millis(25));
+        assert_eq!(res_local, Err(RequestError::Timeout));
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "wait_node_down_timeout livelocked past deadline under continuous unrelated wakeups"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        waker_thread.join().unwrap();
+
+        // Stale permit left over from prior activity must not delay `Duration::ZERO` timeout.
+        scoped.inbox.parker.wake();
+        assert_eq!(
+            scoped.wait_down_timeout(mon_id, Duration::ZERO),
+            Err(RequestError::Timeout)
+        );
+
+        // Monitor must remain armed and still deliver `Down` when target actually exits.
+        target.kill();
+        let down = scoped
+            .wait_down_timeout(mon_id, Duration::from_secs(5))
+            .expect("target kill must deliver Down");
+        assert_eq!(down.source, target.addr());
+        assert_eq!(down.reason, ExitReason::Kill);
+
+        drop(scoped);
+        drop(target);
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn ext_b2_scoped_synthetic_failures_do_not_overtake_queued_normal_response_ok() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let scoped = sys.scoped();
+        let remote_peer = NodeId::new(9_099);
+
+        // 1. Shutdown `fail_all_pending` must not overtake an earlier Normal `ResponseOk`.
+        let mid1 = scoped
+            .requester
+            .allocate(QuotaClass::User, Some(sys.node_id()), None)
+            .unwrap();
+        let target_ep = ScopedEndpointTarget {
+            inbox: Arc::downgrade(&scoped.inbox),
+            requester: Arc::downgrade(&scoped.requester),
+        };
+        assert!(target_ep.deliver_response(ResponseEnvelope::new(
+            mid1,
+            Some(ActorAddr::new(sys.node_id(), ActorId::new(10))),
+            Priority::Normal,
+            Ok(Box::new(777u64)),
+        )));
+        target_ep.fail_all_pending(RequestError::SystemShutdown);
+
+        let boxed = scoped.wait_for_response(mid1).expect("ResponseOk must win");
+        assert_eq!(*boxed.downcast::<u64>().unwrap(), 777u64);
+
+        // 2. Remote peer disconnect `fail_requests_for_peer_incarnation` must not overtake
+        //    an earlier Normal `ResponseOk` already pushed into `ScopedInbox`.
+        #[cfg(feature = "remote")]
+        {
+            let mid2 = scoped
+                .requester
+                .allocate_with_nonce(QuotaClass::User, Some(remote_peer), None, None)
+                .unwrap();
+            assert!(target_ep.deliver_response(ResponseEnvelope::new(
+                mid2,
+                Some(ActorAddr::new(remote_peer, ActorId::new(20))),
+                Priority::Normal,
+                Ok(Box::new(888u64)),
+            )));
+            target_ep.fail_requests_for_peer_incarnation(
+                remote_peer,
+                crate::request::pending::PeerRequestFailScope::All,
+                RequestError::RemoteLinkUnreachable,
+            );
+            let boxed2 = scoped
+                .wait_for_response(mid2)
+                .expect("remote ResponseOk must beat later disconnect failure");
+            assert_eq!(*boxed2.downcast::<u64>().unwrap(), 888u64);
+        }
+        let _ = remote_peer;
+
+        assert_eq!(scoped.active_pending_requests(), 0);
+        drop(scoped);
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn ext_b3_scoped_after_shutdown_skips_registration_and_sync_request_fast_fails() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let target = sys.block_on(sys.spawn_ready(EchoActor)).unwrap();
+        sys.shutdown_blocking().unwrap();
+
+        assert_eq!(sys.endpoint_dir().len(), 0);
+        let scoped = sys.scoped();
+        assert!(scoped.parker_slot.is_none());
+        assert_eq!(sys.endpoint_dir().len(), 0);
+        assert_eq!(
+            scoped
+                .mail(TestEcho(1))
+                .request(&target, Duration::from_secs(1))
+                .receive(),
+            Err(RequestError::SystemShutdown)
+        );
+        drop(scoped);
+
+        assert_eq!(
+            crate::external::sync_request(&target, TestEcho(2), Duration::from_secs(1)),
+            Err(RequestError::SystemShutdown)
+        );
+        assert_eq!(sys.endpoint_dir().len(), 0);
+    }
+
+    #[test]
+    fn ext_b5_and_p3_scoped_monitor_map_shrinks_and_reply_sink_compact() {
+        assert!(
+            std::mem::size_of::<ScopedReplySink>() <= 64,
+            "ScopedReplySink should fit inside a 64-byte allocator class, got {}",
+            std::mem::size_of::<ScopedReplySink>()
+        );
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let target = sys.block_on(sys.spawn_ready(EchoActor)).unwrap();
+        let scoped = sys.scoped();
+
+        // Burst above empty-shrink peak (> 64), then clear -> capacity shrinks to 0.
+        let ids: Vec<MonitorId> = (0..120).map(|_| scoped.monitor(&target)).collect();
+        assert_eq!(scoped.active_pending_requests(), 120);
+        let (cap_peak, _) = scoped.monitor_map_capacities();
+        assert!(cap_peak >= 120);
+        for id in ids {
+            scoped.demonitor(id);
+        }
+        assert_eq!(scoped.active_pending_requests(), 0);
+        let (cap_after, _) = scoped.monitor_map_capacities();
+        assert_eq!(
+            cap_after, 0,
+            "empty monitor map must reclaim burst capacity"
+        );
+
+        // Sparse burst above 256 -> shrink_to(2 * remaining).
+        let ids2: Vec<MonitorId> = (0..300).map(|_| scoped.monitor(&target)).collect();
+        let (cap_big, _) = scoped.monitor_map_capacities();
+        assert!(cap_big >= 300);
+        for id in &ids2[..250] {
+            scoped.demonitor(*id);
+        }
+        let (cap_sparse, _) = scoped.monitor_map_capacities();
+        assert!(
+            cap_sparse < cap_big,
+            "sparse monitor map should shrink from {cap_big}, got {cap_sparse}"
+        );
+        for id in &ids2[250..] {
+            scoped.demonitor(*id);
+        }
+        assert_eq!(scoped.active_pending_requests(), 0);
+
+        drop(scoped);
+        drop(target);
+        sys.shutdown_blocking().unwrap();
     }
 }

@@ -22,6 +22,42 @@ pub use scoped_actor::ScopedActor;
 /// For high-frequency synchronous calls, reuse a [`ScopedActor`] (`system.scoped()`);
 /// for asynchronous code, use [`AsyncClient`] (`system.async_client()`).
 ///
+/// # Example
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Debug)]
+/// struct Double(u32);
+///
+/// #[derive(Protocol, Debug)]
+/// #[protocol(name = "doctest.external.sync_request")]
+/// enum MathProto {
+///     #[request(reply = u32)]
+///     Double(Double),
+/// }
+///
+/// struct MathActor;
+/// impl Actor for MathActor { type Protocol = MathProto; }
+/// impl MathProtoHandler for MathActor {
+///     fn handle_double(&mut self, _ctx: &mut Context<Self>, msg: Double) -> u32 {
+///         msg.0 * 2
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// let actor = sys.block_on(sys.spawn_ready(MathActor)).unwrap();
+/// assert_eq!(sync_request(&actor, Double(21), Duration::from_secs(5)).unwrap(), 42);
+/// drop(actor);
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
+///
 /// # Panics (Debug Builds)
 ///
 /// Triggers a `debug_assert!` if accidentally called from inside an event-based
@@ -45,6 +81,9 @@ where
     let Some(sys) = who.owner_system() else {
         return Err(RequestError::SystemShutdown);
     };
+    if sys.is_fully_shutdown() {
+        return Err(RequestError::SystemShutdown);
+    }
     let scoped = sys.scoped();
     scoped.mail(msg).request(who, timeout).receive()
 }

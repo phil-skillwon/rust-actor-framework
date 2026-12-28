@@ -28,8 +28,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use crate::actor::OneWayTarget;
 use crate::error::{ActorError, ErrorCode, SendError};
 use crate::io::{
-    AcceptId, BoundedIoWriteQueue, CachePadded, ConnId, DetachOnDrop, IoCloseReason,
-    ReadControlHandle, ReadPolicy, allocate_accept_id, allocate_conn_id,
+    AcceptId, BoundedIoWriteQueue, CachePadded, ConnId, DetachOnDrop, HARD_MAX_IO_FRAME_LEN,
+    IoCloseReason, ReadControlHandle, ReadPolicy, allocate_accept_id, allocate_conn_id,
     connect_tcp_host_happy_eyeballs, extract_frame,
 };
 use crate::request::anon_mail;
@@ -106,6 +106,33 @@ impl IoReadHalf {
     }
 }
 
+/// Compact stack slice array width for small plain-TCP vectored write batches (`IO-P1`).
+const SMALL_IO_SLICE_BATCH: usize = 16;
+
+/// Single-writer progress counter update inside `run_tcp_writer_loop` (`IO-P2`):
+/// eliminates per-syscall `LOCK XADD` while remaining visible to the same task's
+/// stall-deadline checks (`GLM-BUG-22`).
+#[inline]
+fn bump_write_progress(progress: &std::sync::atomic::AtomicU64) {
+    let next = progress.load(Ordering::Relaxed).wrapping_add(1);
+    progress.store(next, Ordering::Relaxed);
+}
+
+/// Outcome of attempting a synchronous non-blocking plain-TCP write batch (`IO-P1`).
+enum PlainTryWriteResult {
+    /// Entire batch was written to the kernel socket synchronously.
+    Complete,
+    /// Socket hit `WouldBlock` (possibly after partial progress) or stream is
+    /// TLS; caller finishes writing starting at `(frame_idx, frame_offset)` via
+    /// the guarded async slow path.
+    Fallback {
+        frame_idx: usize,
+        frame_offset: usize,
+    },
+    /// Fatal socket write error.
+    Error(io::Error),
+}
+
 impl IoWriteHalf {
     #[inline]
     fn needs_flush(&self) -> bool {
@@ -116,18 +143,24 @@ impl IoWriteHalf {
         }
     }
 
-    /// Zero-copy vectored write across `batch` on plain TCP sockets (`S3P-14`),
-    /// bumping `progress` on every non-zero syscall so `peer_eof` stall timers
-    /// distinguish active slow drains from true zero-window stalls (`GLM-BUG-22`).
-    async fn write_plain_vectored_all(
+    /// Synchronous non-blocking plain-TCP batch write fast path (`IO-P1`):
+    /// avoids constructing/pinning `write_coalesced_batch` + `poll_writer_io_with_guards`
+    /// Futures (and large `[IoSlice; 64]` stack frames on small batches) when the
+    /// kernel TCP send buffer has space (the 99.9% common case).
+    fn try_write_plain_batch(
         &mut self,
         batch: &[Bytes],
         progress: &std::sync::atomic::AtomicU64,
-    ) -> Option<io::Result<()>> {
+    ) -> PlainTryWriteResult {
         let w = match self {
             Self::Plain(w) => w,
             #[cfg(feature = "tls")]
-            Self::Tls(_) => return None,
+            Self::Tls(_) => {
+                return PlainTryWriteResult::Fallback {
+                    frame_idx: 0,
+                    frame_offset: 0,
+                };
+            }
         };
         let mut frame_idx = 0usize;
         let mut frame_offset = 0usize;
@@ -139,16 +172,115 @@ impl IoWriteHalf {
             if frame_idx >= batch.len() {
                 break;
             }
-            let mut slices = [io::IoSlice::new(&[]); WRITER_FLUSH_BATCH];
             let count = (batch.len() - frame_idx).min(WRITER_FLUSH_BATCH);
-            slices[0] = io::IoSlice::new(&batch[frame_idx][frame_offset..]);
-            for (slot, b) in slices[1..count]
-                .iter_mut()
-                .zip(&batch[frame_idx + 1..frame_idx + count])
-            {
-                *slot = io::IoSlice::new(b);
+            let res = if count == 1 {
+                w.try_write(&batch[frame_idx][frame_offset..])
+            } else if count <= SMALL_IO_SLICE_BATCH {
+                let mut slices = [io::IoSlice::new(&[]); SMALL_IO_SLICE_BATCH];
+                slices[0] = io::IoSlice::new(&batch[frame_idx][frame_offset..]);
+                for (slot, b) in slices[1..count]
+                    .iter_mut()
+                    .zip(&batch[frame_idx + 1..frame_idx + count])
+                {
+                    *slot = io::IoSlice::new(b);
+                }
+                w.try_write_vectored(&slices[..count])
+            } else {
+                let mut slices = [io::IoSlice::new(&[]); WRITER_FLUSH_BATCH];
+                slices[0] = io::IoSlice::new(&batch[frame_idx][frame_offset..]);
+                for (slot, b) in slices[1..count]
+                    .iter_mut()
+                    .zip(&batch[frame_idx + 1..frame_idx + count])
+                {
+                    *slot = io::IoSlice::new(b);
+                }
+                w.try_write_vectored(&slices[..count])
+            };
+            let n = match res {
+                Ok(0) => {
+                    return PlainTryWriteResult::Error(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write TCP batch",
+                    ));
+                }
+                Ok(n) => {
+                    bump_write_progress(progress);
+                    n
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return PlainTryWriteResult::Fallback {
+                        frame_idx,
+                        frame_offset,
+                    };
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return PlainTryWriteResult::Error(e),
+            };
+            let mut rem = n;
+            while rem > 0 && frame_idx < batch.len() {
+                let avail = batch[frame_idx].len() - frame_offset;
+                if rem >= avail {
+                    rem -= avail;
+                    frame_idx += 1;
+                    frame_offset = 0;
+                } else {
+                    frame_offset += rem;
+                    rem = 0;
+                }
             }
-            let n = match w.write_vectored(&slices[..count]).await {
+        }
+        PlainTryWriteResult::Complete
+    }
+
+    /// Zero-copy vectored write across `batch` starting at `(frame_idx, frame_offset)`
+    /// on plain TCP sockets (`S3P-14`, `IO-P1`), bumping `progress` on every
+    /// non-zero syscall so `peer_eof` stall timers distinguish active slow
+    /// drains from true zero-window stalls (`GLM-BUG-22`).
+    async fn write_plain_vectored_from(
+        &mut self,
+        batch: &[Bytes],
+        mut frame_idx: usize,
+        mut frame_offset: usize,
+        progress: &std::sync::atomic::AtomicU64,
+    ) -> Option<io::Result<()>> {
+        let w = match self {
+            Self::Plain(w) => w,
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => return None,
+        };
+        while frame_idx < batch.len() {
+            while frame_idx < batch.len() && frame_offset >= batch[frame_idx].len() {
+                frame_idx += 1;
+                frame_offset = 0;
+            }
+            if frame_idx >= batch.len() {
+                break;
+            }
+            let count = (batch.len() - frame_idx).min(WRITER_FLUSH_BATCH);
+            let res = if count == 1 {
+                w.write(&batch[frame_idx][frame_offset..]).await
+            } else if count <= SMALL_IO_SLICE_BATCH {
+                let mut slices = [io::IoSlice::new(&[]); SMALL_IO_SLICE_BATCH];
+                slices[0] = io::IoSlice::new(&batch[frame_idx][frame_offset..]);
+                for (slot, b) in slices[1..count]
+                    .iter_mut()
+                    .zip(&batch[frame_idx + 1..frame_idx + count])
+                {
+                    *slot = io::IoSlice::new(b);
+                }
+                w.write_vectored(&slices[..count]).await
+            } else {
+                let mut slices = [io::IoSlice::new(&[]); WRITER_FLUSH_BATCH];
+                slices[0] = io::IoSlice::new(&batch[frame_idx][frame_offset..]);
+                for (slot, b) in slices[1..count]
+                    .iter_mut()
+                    .zip(&batch[frame_idx + 1..frame_idx + count])
+                {
+                    *slot = io::IoSlice::new(b);
+                }
+                w.write_vectored(&slices[..count]).await
+            };
+            let n = match res {
                 Ok(0) => {
                     return Some(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -156,7 +288,7 @@ impl IoWriteHalf {
                     )));
                 }
                 Ok(n) => {
-                    progress.fetch_add(1, Ordering::Release);
+                    bump_write_progress(progress);
                     n
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -197,7 +329,7 @@ impl IoWriteHalf {
                     ));
                 }
                 Ok(written) => {
-                    progress.fetch_add(1, Ordering::Release);
+                    bump_write_progress(progress);
                     src = &src[written..];
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -238,6 +370,17 @@ pub(crate) fn configure_tcp_stream(stream: &TcpStream, nodelay: bool) -> Result<
 // ── Public Configuration & Event Types ───────────────────────────────────────
 
 /// Per-connection configuration for [`TcpClient`] (and accepted `TcpServer` connections).
+///
+/// # Examples
+///
+/// ```
+/// use raf::io::{ReadPolicy, TcpConnConfig};
+///
+/// let mut cfg = TcpConnConfig::default();
+/// cfg.read_policy = ReadPolicy::AtMost(16 * 1024);
+/// cfg.read_buffer_capacity = 32 * 1024;
+/// assert!(cfg.validate().is_ok());
+/// ```
 #[derive(Debug)]
 pub struct TcpConnConfig {
     /// Initial stream framing / chunking strategy (default: `ReadPolicy::AtMost(64 KiB)`).
@@ -290,10 +433,13 @@ impl TcpConnConfig {
     /// Validates all configuration bounds before establishing a connection.
     pub fn validate(&self) -> Result<(), ActorError> {
         self.read_policy.validate()?;
-        if self.read_buffer_capacity == 0 || self.read_buffer_capacity > isize::MAX as usize {
+        if self.read_buffer_capacity == 0 || self.read_buffer_capacity > HARD_MAX_IO_FRAME_LEN {
             return Err(ActorError::with_message(
                 ErrorCode::InvalidArgument,
-                "TcpConnConfig::read_buffer_capacity must be within 1..=isize::MAX",
+                format!(
+                    "TcpConnConfig::read_buffer_capacity {} must be within 1..={HARD_MAX_IO_FRAME_LEN}",
+                    self.read_buffer_capacity
+                ),
             ));
         }
         if self.max_write_queue_frames == 0
@@ -1002,8 +1148,15 @@ fn attach_and_spawn_tcp_writer<S: TcpEventSink>(
     inner.set_target_detach(detach_guard);
 
     let (read_half, write_half) = stream.into_split();
+    // Construct `WriterExitCleanup` OUTSIDE `run_tcp_writer_loop` so even a
+    // pre-first-poll `abort()` during `ActorSystem::shutdown()` deterministically
+    // marks `writer_exited`, closes `write_queue`, and detaches target termination
+    // (`IO-B3`, symmetric with `UdpWriterExitGuard`).
+    let exit_cleanup = WriterExitCleanup {
+        inner: Arc::clone(inner),
+    };
     let writer_ok = system.spawn_io_task(run_tcp_writer_loop(
-        Arc::clone(inner),
+        exit_cleanup,
         write_half,
         server_close,
         permit_guard,
@@ -1139,37 +1292,53 @@ async fn bounded_graceful_shutdown_write(
     }
 }
 
-/// Writes `batch` onto `write_half`, always coalescing consecutive small frames
-/// into chunks of up to `WRITER_COALESCE_MAX_BYTES` (`64 KiB`) even when the
-/// last popped frame pushes `batch_bytes` slightly above `64 KiB`.
-async fn write_coalesced_batch(
+/// Writes `batch` starting at `(frame_idx, frame_offset)` onto `write_half`,
+/// always coalescing consecutive small TLS frames into chunks of up to
+/// `WRITER_COALESCE_MAX_BYTES` (`64 KiB`) and using vectored writes on plain TCP.
+async fn write_coalesced_batch_from(
     write_half: &mut IoWriteHalf,
     batch: &[Bytes],
+    frame_idx: usize,
+    frame_offset: usize,
     coalesce_buf: &mut Vec<u8>,
     force_flush: bool,
     progress: &std::sync::atomic::AtomicU64,
 ) -> io::Result<()> {
-    if batch.len() == 1 {
-        write_half.write_all(&batch[0], progress).await?;
-    } else if let Some(res) = write_half.write_plain_vectored_all(batch, progress).await {
+    if batch.len() == 1 && frame_idx == 0 {
+        let slice = &batch[0][frame_offset.min(batch[0].len())..];
+        if !slice.is_empty() {
+            write_half.write_all(slice, progress).await?;
+        }
+    } else if let Some(res) = write_half
+        .write_plain_vectored_from(batch, frame_idx, frame_offset, progress)
+        .await
+    {
         res?;
     } else {
         coalesce_buf.clear();
-        for frame in batch {
-            if frame.len() >= WRITER_COALESCE_MAX_BYTES {
+        for (i, frame) in batch.iter().enumerate().skip(frame_idx) {
+            let slice = if i == frame_idx {
+                &frame[frame_offset.min(frame.len())..]
+            } else {
+                &frame[..]
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            if slice.len() >= WRITER_COALESCE_MAX_BYTES {
                 if !coalesce_buf.is_empty() {
                     write_half.write_all(coalesce_buf, progress).await?;
                     coalesce_buf.clear();
                 }
-                write_half.write_all(frame, progress).await?;
+                write_half.write_all(slice, progress).await?;
             } else {
                 if !coalesce_buf.is_empty()
-                    && coalesce_buf.len() + frame.len() > WRITER_COALESCE_MAX_BYTES
+                    && coalesce_buf.len() + slice.len() > WRITER_COALESCE_MAX_BYTES
                 {
                     write_half.write_all(coalesce_buf, progress).await?;
                     coalesce_buf.clear();
                 }
-                coalesce_buf.extend_from_slice(frame);
+                coalesce_buf.extend_from_slice(slice);
             }
         }
         if !coalesce_buf.is_empty() {
@@ -1178,9 +1347,21 @@ async fn write_coalesced_batch(
     }
     if force_flush || write_half.needs_flush() {
         write_half.flush().await?;
-        progress.fetch_add(1, Ordering::Release);
+        bump_write_progress(progress);
     }
     Ok(())
+}
+
+/// Writes `batch` from the start onto `write_half`.
+#[inline]
+async fn write_coalesced_batch(
+    write_half: &mut IoWriteHalf,
+    batch: &[Bytes],
+    coalesce_buf: &mut Vec<u8>,
+    force_flush: bool,
+    progress: &std::sync::atomic::AtomicU64,
+) -> io::Result<()> {
+    write_coalesced_batch_from(write_half, batch, 0, 0, coalesce_buf, force_flush, progress).await
 }
 
 /// Maximum grace window for flushing already-queued outbound bytes when
@@ -1314,6 +1495,7 @@ impl Drop for WriterExitCleanup {
                 .local_exit_draining
                 .load(Ordering::Acquire)
             || self.inner.write_queue.is_closed()
+            || self.inner.system.is_shutting_down()
         {
             self.inner.write_queue.close();
             self.inner.detach_target_terminate();
@@ -1355,7 +1537,7 @@ where
         .writer_hot
         .0
         .write_progress_seq
-        .load(Ordering::Acquire);
+        .load(Ordering::Relaxed);
     // Sliding stall deadline for graceful drain (`peer_eof`, `shutdown_write()`,
     // `drop(TcpWriterHandle)`, or `local_exit_draining`): slides forward whenever
     // `write_progress_seq` advances (`GLM-BUG-22`), while `hard_shutdown_deadline`
@@ -1387,7 +1569,7 @@ where
                     inner.retire_writes_on_local_exit();
                     if stall_deadline.is_none() {
                         last_progress_seq =
-                            inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                            inner.writer_hot.0.write_progress_seq.load(Ordering::Relaxed);
                         stall_deadline =
                             Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
                     }
@@ -1406,7 +1588,7 @@ where
                     // progress during the last 2s window after peer EOF or
                     // graceful write retirement, slide the stall timer forward
                     // instead of killing a healthy slow drain!
-                    let cur_seq = inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                    let cur_seq = inner.writer_hot.0.write_progress_seq.load(Ordering::Relaxed);
                     if cur_seq != last_progress_seq {
                         last_progress_seq = cur_seq;
                         stall_deadline =
@@ -1440,7 +1622,7 @@ where
                     .writer_hot
                     .0
                     .write_progress_seq
-                    .load(Ordering::Acquire);
+                    .load(Ordering::Relaxed);
                 stall_deadline = Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
                 continue;
             }
@@ -1456,7 +1638,7 @@ where
                     *graceful_retire_fired = true;
                     inner.retire_writes_on_local_exit();
                     last_progress_seq =
-                        inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                        inner.writer_hot.0.write_progress_seq.load(Ordering::Relaxed);
                     stall_deadline =
                         Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
                 }
@@ -1467,13 +1649,13 @@ where
                 _ = close_notified.as_mut() => return None,
                 _ = &mut retire_notified => {
                     last_progress_seq =
-                        inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                        inner.writer_hot.0.write_progress_seq.load(Ordering::Relaxed);
                     stall_deadline =
                         Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
                 }
                 _ = &mut eof_notified => {
                     last_progress_seq =
-                        inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                        inner.writer_hot.0.write_progress_seq.load(Ordering::Relaxed);
                     stall_deadline =
                         Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
                 }
@@ -1484,14 +1666,12 @@ where
 }
 
 async fn run_tcp_writer_loop(
-    inner: Arc<TcpConnInner>,
+    exit_cleanup: WriterExitCleanup,
     mut write_half: IoWriteHalf,
     mut server_close: Option<ServerCloseSignal>,
     _permit_guard: Option<Arc<ConnectionGuard>>,
 ) {
-    let _exit_cleanup = WriterExitCleanup {
-        inner: Arc::clone(&inner),
-    };
+    let inner = Arc::clone(&exit_cleanup.inner);
     // Lazy batch vector (`IO-P5`): allocates 0 bytes on idle / read-only connections
     // and reserves `WRITER_FLUSH_BATCH` slots on the first popped outbound frame.
     let mut batch: Vec<Bytes> = Vec::new();
@@ -1557,11 +1737,12 @@ async fn run_tcp_writer_loop(
             }
         }
 
-        let explicit_flush = inner
-            .writer_hot
-            .0
-            .flush_requested
-            .swap(false, Ordering::AcqRel);
+        let explicit_flush = inner.writer_hot.0.flush_requested.load(Ordering::Acquire)
+            && inner
+                .writer_hot
+                .0
+                .flush_requested
+                .swap(false, Ordering::AcqRel);
 
         if !batch.is_empty() {
             if inner.write_queue.is_closed() || is_opt_server_closed(&server_closed_fast) {
@@ -1570,25 +1751,38 @@ async fn run_tcp_writer_loop(
                 return;
             }
 
-            let write_outcome = poll_writer_io_with_guards(
-                &inner,
-                write_coalesced_batch(
-                    &mut write_half,
-                    &batch,
-                    &mut coalesce_buf,
-                    explicit_flush,
-                    &inner.writer_hot.0.write_progress_seq,
-                ),
-                &mut shutdown_wait,
-                &mut shutdown_fired,
-                &mut hard_shutdown_deadline,
-                &graceful_retire_fast,
-                &mut graceful_retire_wait,
-                &mut graceful_retire_fired,
-                &mut server_close_wait,
-                &mut close_notified,
-            )
-            .await;
+            let write_outcome = match write_half
+                .try_write_plain_batch(&batch, &inner.writer_hot.0.write_progress_seq)
+            {
+                PlainTryWriteResult::Complete => Some(Ok(())),
+                PlainTryWriteResult::Error(err) => Some(Err(err)),
+                PlainTryWriteResult::Fallback {
+                    frame_idx,
+                    frame_offset,
+                } => {
+                    poll_writer_io_with_guards(
+                        &inner,
+                        write_coalesced_batch_from(
+                            &mut write_half,
+                            &batch,
+                            frame_idx,
+                            frame_offset,
+                            &mut coalesce_buf,
+                            explicit_flush,
+                            &inner.writer_hot.0.write_progress_seq,
+                        ),
+                        &mut shutdown_wait,
+                        &mut shutdown_fired,
+                        &mut hard_shutdown_deadline,
+                        &graceful_retire_fast,
+                        &mut graceful_retire_wait,
+                        &mut graceful_retire_fired,
+                        &mut server_close_wait,
+                        &mut close_notified,
+                    )
+                    .await
+                }
+            };
 
             let item_count = batch.len();
             batch.clear();
@@ -1913,6 +2107,37 @@ async fn drain_write_acks<S: TcpEventSink>(
     Ok(())
 }
 
+/// Detaches `buf` from an oversized `KIND_ARC` backing slab as soon as
+/// `buf.len() <= 1024`, tracking `backing_oversized` across pipelined `split_to`
+/// slices (`IO-B1`), and reclaims normal-sized empty slabs in-place (`IO-P3`).
+#[inline]
+fn maintain_tcp_read_buf(
+    buf: &mut BytesMut,
+    backing_oversized: &mut bool,
+    read_buf_cap: usize,
+    shrink_threshold: usize,
+    extracted_len: Option<usize>,
+    reclaim_if_empty: bool,
+) {
+    const PIPELINED_SHRINK_COPY_MAX: usize = 1024;
+    if buf.capacity() > shrink_threshold || extracted_len.is_some_and(|len| len > shrink_threshold)
+    {
+        *backing_oversized = true;
+    }
+    if buf.len() <= PIPELINED_SHRINK_COPY_MAX && *backing_oversized {
+        let mut fresh = BytesMut::with_capacity(read_buf_cap.max(buf.len()));
+        fresh.extend_from_slice(buf);
+        *buf = fresh;
+        *backing_oversized = false;
+    }
+    if reclaim_if_empty {
+        let chunk = read_buf_cap.clamp(1, PROGRESSIVE_READ_CHUNK);
+        if buf.is_empty() && !*backing_oversized && buf.capacity() < chunk {
+            let _ = buf.try_reclaim(read_buf_cap);
+        }
+    }
+}
+
 async fn run_tcp_reader_loop<S: TcpEventSink>(
     inner: Arc<TcpConnInner>,
     mut read_half: IoReadHalf,
@@ -1926,6 +2151,10 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
     // Lazy read buffer (`IO-P5`): allocates 0 bytes on idle or halted plain-TCP
     // connections until the kernel first signals readability.
     let mut buf = BytesMut::new();
+    // Tracks whether `buf`'s underlying `Shared` backing slab ever exceeded
+    // `shrink_threshold` so pipelined frames > 1 KiB after a multi-MiB frame
+    // cannot permanently pin the oversized slab once `buf.len() <= 1024` (`IO-B1`).
+    let mut backing_oversized = false;
     let shutdown_check = inner.system.shutdown_signal();
     let mut shutdown_sig = inner.system.shutdown_signal();
     let mut shutdown_wait = std::pin::pin!(shutdown_sig.wait());
@@ -2030,20 +2259,19 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
 
         // 3. First extract any complete frames already sitting in `buf`
         //    (critical for sticky packets and dynamic `configure_read` switches!).
+        if buf.capacity() > shrink_threshold {
+            backing_oversized = true;
+        }
         match extract_frame(&mut buf, ctrl_policy) {
             Ok(Some(data)) => {
-                // Mirror `FrameDecoder::maybe_shrink_buffer` (`V02-P02`, `R2-PERF-04`):
-                // shrink both when empty AND when a small pipelined prefix (<= 1 KiB)
-                // remains after a multi-MiB frame so pipelining never pins huge slabs!
-                const PIPELINED_SHRINK_COPY_MAX: usize = 1024;
-                let extracted_len = data.len();
-                if buf.len() <= PIPELINED_SHRINK_COPY_MAX
-                    && (buf.capacity() > shrink_threshold || extracted_len > shrink_threshold)
-                {
-                    let mut fresh = BytesMut::with_capacity(read_buf_cap.max(buf.len()));
-                    fresh.extend_from_slice(&buf);
-                    buf = fresh;
-                }
+                maintain_tcp_read_buf(
+                    &mut buf,
+                    &mut backing_oversized,
+                    read_buf_cap,
+                    shrink_threshold,
+                    Some(data.len()),
+                    false,
+                );
                 // Consume finite `trigger_n` credit strictly BEFORE delivering
                 // `Data` so a handler that calls `trigger_n(k)` inside `Data`
                 // NEVER has its newly granted credit stolen!
@@ -2165,11 +2393,14 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
         }
 
         let chunk = read_buf_cap.clamp(1, PROGRESSIVE_READ_CHUNK);
-        if buf.len() <= 1024 && buf.capacity() > shrink_threshold {
-            let mut fresh = BytesMut::with_capacity(read_buf_cap.max(buf.len()));
-            fresh.extend_from_slice(&buf);
-            buf = fresh;
-        }
+        maintain_tcp_read_buf(
+            &mut buf,
+            &mut backing_oversized,
+            read_buf_cap,
+            shrink_threshold,
+            None,
+            true,
+        );
         let spare = buf.capacity().saturating_sub(buf.len());
         if spare < chunk.min(4096) {
             buf.reserve(chunk);
@@ -2374,7 +2605,7 @@ impl TcpClient {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
         config.validate()?;
-        let deadline = std::time::Instant::now().checked_add(config.connect_timeout);
+        let deadline = tokio::time::Instant::now().checked_add(config.connect_timeout);
 
         let mut shutdown_sig = system.shutdown_signal();
         let tcp_stream = tokio::select! {
@@ -2402,7 +2633,7 @@ impl TcpClient {
         };
 
         Self::finish_connect(
-            system, tcp_stream, None, deadline, config, target, map_event,
+            system, tcp_stream, false, None, deadline, config, target, map_event,
         )
         .await
     }
@@ -2428,7 +2659,7 @@ impl TcpClient {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
         config.validate()?;
-        let deadline = std::time::Instant::now().checked_add(config.connect_timeout);
+        let deadline = tokio::time::Instant::now().checked_add(config.connect_timeout);
 
         let mut shutdown_sig = system.shutdown_signal();
         let (tcp_stream, _resolved_addr) = tokio::select! {
@@ -2436,12 +2667,18 @@ impl TcpClient {
             _ = shutdown_sig.wait() => {
                 return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
             }
-            res = connect_tcp_host_happy_eyeballs(host, port, config.connect_timeout) => res?,
+            res = connect_tcp_host_happy_eyeballs(
+                host,
+                port,
+                config.tcp_nodelay,
+                config.connect_timeout,
+            ) => res?,
         };
 
         Self::finish_connect(
             system,
             tcp_stream,
+            true,
             Some(host),
             deadline,
             config,
@@ -2451,11 +2688,13 @@ impl TcpClient {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_connect<T, M, F>(
         system: &ActorSystem,
         tcp_stream: TcpStream,
+        already_configured: bool,
         target_host: Option<&str>,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<tokio::time::Instant>,
         config: TcpConnConfig,
         target: T,
         map_event: F,
@@ -2465,7 +2704,9 @@ impl TcpClient {
         T: OneWayTarget<M>,
         F: FnMut(TcpConnEvent) -> M + Send + 'static,
     {
-        configure_tcp_stream(&tcp_stream, config.tcp_nodelay)?;
+        if !already_configured {
+            configure_tcp_stream(&tcp_stream, config.tcp_nodelay)?;
+        }
         let local_addr = tcp_stream.local_addr().map_err(|err| {
             ActorError::with_message(
                 ErrorCode::RemoteLinkUnreachable,
@@ -2489,7 +2730,7 @@ impl TcpClient {
             )?;
             let mut shutdown_sig = system.shutdown_signal();
             let tls_stream = if let Some(dl) = deadline {
-                let remaining = dl.saturating_duration_since(std::time::Instant::now());
+                let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Err(ActorError::with_message(
                         ErrorCode::ConnectionTimeout,
@@ -4532,5 +4773,259 @@ mod tests {
             assert_eq!(received.as_slice(), payload.as_ref());
             shutdown_task.await.unwrap();
         }
+    }
+
+    #[test]
+    fn io_b1_and_io_p3_pipelined_oversized_slab_detaches_and_normal_slab_reclaims() {
+        let read_buf_cap = 64 * 1024;
+        let shrink_threshold = read_buf_cap * 4;
+        let policy = ReadPolicy::LengthPrefixed {
+            header_bytes: 4,
+            max_frame_len: 4 * 1024 * 1024,
+            endian: LengthEndian::Big,
+            include_header: false,
+        };
+
+        // Case 1 (`IO-B1`): 512 KiB frame pipelined directly ahead of a 2048 B
+        // frame (> 1024 B copy limit). Before `IO-B1`, `buf` stayed pinned to
+        // the >512 KiB `KIND_ARC` slab after Frame 2 was extracted.
+        let big_len = 512 * 1024usize;
+        let second_len = 2048usize;
+        let mut buf = BytesMut::with_capacity(big_len + second_len + 16);
+        buf.extend_from_slice(&(big_len as u32).to_be_bytes());
+        buf.resize(4 + big_len, 0xAA);
+        buf.extend_from_slice(&(second_len as u32).to_be_bytes());
+        buf.resize(4 + big_len + 4 + second_len, 0xBB);
+
+        let mut backing_oversized = false;
+        if buf.capacity() > shrink_threshold {
+            backing_oversized = true;
+        }
+        let f1 = extract_frame(&mut buf, policy).unwrap().unwrap();
+        assert_eq!(f1.len(), big_len);
+        super::maintain_tcp_read_buf(
+            &mut buf,
+            &mut backing_oversized,
+            read_buf_cap,
+            shrink_threshold,
+            Some(f1.len()),
+            false,
+        );
+        assert!(
+            backing_oversized,
+            "pipelined >1 KiB tail defers shrink until tail drains"
+        );
+
+        let f2 = extract_frame(&mut buf, policy).unwrap().unwrap();
+        assert_eq!(f2.len(), second_len);
+        super::maintain_tcp_read_buf(
+            &mut buf,
+            &mut backing_oversized,
+            read_buf_cap,
+            shrink_threshold,
+            Some(f2.len()),
+            false,
+        );
+        assert!(!backing_oversized);
+        drop(f1);
+        drop(f2);
+        // If `buf` were still pointing at the 512 KiB `KIND_ARC` slab,
+        // `try_reclaim(512 KiB)` would succeed now that `ref_cnt == 1`!
+        assert!(
+            !buf.try_reclaim(big_len),
+            "IO-B1: buf must have detached from the oversized KIND_ARC slab"
+        );
+        assert!(buf.capacity() <= read_buf_cap * 2);
+
+        // Case 2 (`IO-P3`): Normal 64 KiB slab depleted down to a 4096 B tail
+        // reclaims the full 64 KiB slab in-place once prior slices are dropped.
+        let mut normal = BytesMut::with_capacity(read_buf_cap);
+        normal.resize(read_buf_cap - 4096, 0xCC);
+        let slice = normal.split().freeze();
+        assert_eq!(normal.capacity(), 4096);
+        drop(slice);
+
+        let mut normal_oversized = false;
+        super::maintain_tcp_read_buf(
+            &mut normal,
+            &mut normal_oversized,
+            read_buf_cap,
+            shrink_threshold,
+            None,
+            true,
+        );
+        assert!(
+            normal.capacity() >= read_buf_cap,
+            "IO-P3: empty normal slab with 4 KiB tail must reclaim full 64 KiB window in-place"
+        );
+    }
+
+    #[test]
+    fn io_b4_tcp_config_rejects_excessive_read_buffer_capacity() {
+        let ok_cfg = TcpConnConfig {
+            read_buffer_capacity: crate::io::HARD_MAX_IO_FRAME_LEN,
+            ..TcpConnConfig::default()
+        };
+        assert!(ok_cfg.validate().is_ok());
+
+        for bad in [0, crate::io::HARD_MAX_IO_FRAME_LEN + 1, isize::MAX as usize] {
+            let cfg = TcpConnConfig {
+                read_buffer_capacity: bad,
+                ..TcpConnConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert_eq!(err.code, crate::error::ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn io_b3_writer_exit_cleanup_dropped_before_first_poll_closes_and_detaches() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_tcp, _server_tcp) =
+            tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept()).unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let actor = sys
+            .spawn_ready(CollectorActor {
+                events,
+                notify,
+                slow_delay: None,
+                dynamic_read: None,
+                expecting_header: false,
+            })
+            .await
+            .unwrap();
+
+        let params = super::AcceptedConnParams::from_config(&TcpConnConfig::default());
+        let (inner, writer, _rc) = super::create_tcp_conn_parts(
+            &sys,
+            crate::io::allocate_conn_id(),
+            client_tcp.local_addr().unwrap(),
+            addr,
+            params,
+        );
+        let sink = super::DirectTargetSink {
+            target: actor,
+            map_event: IoMsg,
+            _marker: std::marker::PhantomData,
+        };
+        let detach_guard = super::TcpEventSink::attach_target_terminate(&sink, Box::new(|_| {}));
+        inner.set_target_detach(detach_guard);
+
+        let (_read_half, write_half) = super::IoStream::Plain(client_tcp).into_split();
+        let exit_cleanup = super::WriterExitCleanup {
+            inner: Arc::clone(&inner),
+        };
+        // Construct writer future WITHOUT ever polling it, simulating a
+        // pre-first-poll `abort()` during `ActorSystem::shutdown()`.
+        let unpolled_writer_fut = super::run_tcp_writer_loop(exit_cleanup, write_half, None, None);
+
+        // Simulate reader exiting on peer EOF (leaves `write_queue` non-closed
+        // while `writer_handles > 0` and writer is still alive).
+        inner.on_peer_eof();
+        assert!(!writer.is_closed());
+
+        drop(unpolled_writer_fut);
+
+        assert!(
+            inner.lifecycle.0.writer_exited.load(Ordering::Acquire),
+            "IO-B3: pre-first-poll drop must mark writer_exited"
+        );
+        assert!(
+            writer.is_closed(),
+            "IO-B3: pre-first-poll drop after peer_eof must close write_queue"
+        );
+        assert!(
+            inner.target_detach.lock().unwrap().is_none(),
+            "IO-B3: pre-first-poll drop must detach target terminate hook"
+        );
+
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn io_p1_plain_tcp_try_write_fast_and_partial_slow_paths_preserve_bytes() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Exercise single-frame (1), small vectored (8 <= 16), large vectored (40 > 16),
+        // and multi-MiB backpressured partial-write fallback (`WouldBlock` -> `Incomplete`).
+        let mut expected = Vec::new();
+        let mut chunks: Vec<Bytes> = Vec::new();
+
+        // Single frame
+        let c0 = Bytes::from(vec![0x11u8; 64]);
+        expected.extend_from_slice(&c0);
+        chunks.push(c0);
+
+        // Small batch (8 frames)
+        for i in 0u8..8 {
+            let b = Bytes::from(vec![0x20 + i; 128]);
+            expected.extend_from_slice(&b);
+            chunks.push(b);
+        }
+
+        // Large batch (40 frames)
+        for i in 0u8..40 {
+            let b = Bytes::from(vec![0x40 + i; 512]);
+            expected.extend_from_slice(&b);
+            chunks.push(b);
+        }
+
+        // Multi-MiB burst to exercise kernel send buffer `WouldBlock` -> `Incomplete`
+        for i in 0u8..12 {
+            let b = Bytes::from(vec![0x80 + i; 256 * 1024]);
+            expected.extend_from_slice(&b);
+            chunks.push(b);
+        }
+
+        let expected_len = expected.len();
+        let srv_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = Vec::with_capacity(expected_len);
+            sock.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify = Arc::new(Notify::new());
+        let actor = sys
+            .spawn_ready(CollectorActor {
+                events,
+                notify,
+                slow_delay: None,
+                dynamic_read: None,
+                expecting_header: false,
+            })
+            .await
+            .unwrap();
+
+        let cfg = TcpConnConfig {
+            max_write_queue_frames: 256,
+            max_write_queue_bytes: 8 * 1024 * 1024,
+            ..TcpConnConfig::default()
+        };
+        let conn = TcpClient::connect(&sys, addr, cfg, actor, IoMsg)
+            .await
+            .unwrap();
+
+        for chunk in chunks {
+            conn.writer().write_async(chunk).await.unwrap();
+        }
+        conn.writer().shutdown_write();
+
+        let received = tokio::time::timeout(Duration::from_secs(10), srv_task)
+            .await
+            .expect("peer read timed out")
+            .unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+
+        conn.close();
+        sys.shutdown().await.unwrap();
     }
 }

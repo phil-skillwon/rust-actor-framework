@@ -79,7 +79,7 @@ impl Actor for HoldGateActor {
 
 impl HoldGateProtoHandler for HoldGateActor {
     async fn handle_hold(&mut self, _ctx: &mut Context<Self>, _msg: HoldGateMsg) {
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         self.release.notified().await;
     }
 }
@@ -213,7 +213,7 @@ async fn v02_h02_phase_a_allows_recipient_and_async_client_to_hidden_actor() {
     }
     assert_eq!(*daemon_notes.lock().unwrap(), vec![10, 20]);
 
-    user_release.notify_waiters();
+    user_release.notify_one();
     sd_task.await.unwrap().unwrap();
 }
 
@@ -439,7 +439,7 @@ impl Actor for UnlinkActor {
 impl UnlinkProtoHandler for UnlinkActor {
     async fn handle_setup(&mut self, ctx: &mut Context<Self>, msg: SetupLink) {
         ctx.link(&msg.peer);
-        self.in_slow_handler.notify_waiters();
+        self.in_slow_handler.notify_one();
         // Wait while peer dies and queues `ControlSignal::LinkedExit` in our mailbox.
         self.peer_died_gate.notified().await;
         // Now unlink BEFORE returning to the actor loop -> queued LinkedExit MUST be suppressed!
@@ -491,7 +491,7 @@ async fn v02_m06_unlink_suppresses_already_queued_linked_exit() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
-    peer_died.notify_waiters();
+    peer_died.notify_one();
 
     let count = sys
         .async_client()
@@ -1034,7 +1034,7 @@ async fn v02_io_udp_oversized_drop_defaults_mismatch_and_tcp_eof_semantics() {
         let (mut sock, _) = listener2.accept().await.unwrap();
         // Half-close server write side immediately, then read whatever client queued!
         sock.shutdown().await.unwrap();
-        peer_eof_sent_srv.notify_waiters();
+        peer_eof_sent_srv.notify_one();
         let mut received = Vec::new();
         sock.read_to_end(&mut received).await.unwrap();
         received

@@ -942,7 +942,7 @@ async fn async_client_user_reply_drop_cancelling_same_shard_future_never_deadloc
     // Ensure `drop_actor` has entered `handle_make_drop_reply` or wake it right after dropping `main_fut`.
     drop(main_fut);
     tokio::time::sleep(Duration::from_millis(10)).await;
-    reply_gate.notify_waiters();
+    reply_gate.notify_one();
 
     let dl = tokio::time::Instant::now() + Duration::from_secs(2);
     while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < dl {
@@ -953,7 +953,7 @@ async fn async_client_user_reply_drop_cancelling_same_shard_future_never_deadloc
         "re-entrant reply Drop on same AsyncClient shard must complete without deadlock"
     );
 
-    hold_gate.notify_waiters();
+    hold_gate.notify_one();
     sys.shutdown().await.unwrap();
 }
 

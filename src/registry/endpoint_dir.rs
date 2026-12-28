@@ -25,6 +25,8 @@ use crate::id::ActorId;
 use crate::id::NodeId;
 use crate::mailbox::{Priority, ResponseEnvelope};
 use crate::protocol::Protocol;
+#[cfg(feature = "remote")]
+use crate::request::pending::PeerRequestFailScope;
 use crate::runtime::control_block::LocalWeakHeader;
 
 const ENDPOINT_DIR_SHARDS: usize = 64;
@@ -41,7 +43,7 @@ pub(crate) trait ResponseEndpoint: Send + Sync + 'static {
     fn fail_requests_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: PeerRequestFailScope,
         error: RequestError,
     );
 
@@ -358,12 +360,12 @@ impl EndpointDirectory {
     pub(crate) fn fail_requests_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: PeerRequestFailScope,
         error: RequestError,
     ) {
         let (typed_targets, external_targets) = self.snapshot_active_requesters();
         for (response_target, req_arc) in typed_targets {
-            for id in req_arc.pending_ids_for_peer_incarnation(peer, old_nonce) {
+            for id in req_arc.pending_ids_for_peer_incarnation(peer, scope) {
                 let _ = response_target.push_response_if_open(ResponseEnvelope::new(
                     id,
                     None,
@@ -373,13 +375,14 @@ impl EndpointDirectory {
             }
         }
         for response_target in external_targets {
-            response_target.fail_requests_for_peer_incarnation(peer, old_nonce, error.clone());
+            response_target.fail_requests_for_peer_incarnation(peer, scope, error.clone());
         }
     }
 
     #[cfg(feature = "remote")]
+    #[allow(dead_code)]
     pub(crate) fn fail_requests_for_peer(&self, peer: NodeId, error: RequestError) {
-        self.fail_requests_for_peer_incarnation(peer, None, error);
+        self.fail_requests_for_peer_incarnation(peer, PeerRequestFailScope::All, error);
     }
 
     /// Fails all remaining in-flight pending requests across every live local
@@ -477,7 +480,7 @@ mod tests {
         fn fail_requests_for_peer_incarnation(
             &self,
             _peer: NodeId,
-            _old_nonce: Option<crate::id::InstanceNonce>,
+            _scope: PeerRequestFailScope,
             _error: RequestError,
         ) {
         }
@@ -533,7 +536,7 @@ mod tests {
             fn fail_requests_for_peer_incarnation(
                 &self,
                 _peer: NodeId,
-                _old_nonce: Option<crate::id::InstanceNonce>,
+                _scope: PeerRequestFailScope,
                 _error: RequestError,
             ) {
             }

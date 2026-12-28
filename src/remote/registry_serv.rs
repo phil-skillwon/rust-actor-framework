@@ -370,6 +370,7 @@ impl RegistryServ {
         sys: &ActorSystem,
         peer: NodeId,
         peer_nonce: Option<InstanceNonce>,
+        ingress_session_id: Option<u64>,
         req: RequestFrame,
     ) {
         let response_frame = match Self::execute_request(sys, &req) {
@@ -389,10 +390,13 @@ impl RegistryServ {
             }),
         };
 
-        let _ = sys.remote_manager().send_control_frame_or_routed(
+        // `W2R7-B7`: Enforce session_id isolation on RegistryServ replies so a
+        // disconnect + same-InstanceNonce reconnect cannot receive stale S1 replies.
+        let _ = sys.remote_manager().send_control_frame_or_routed_session(
             sys,
             peer,
             peer_nonce,
+            ingress_session_id,
             &response_frame,
         );
     }
@@ -587,18 +591,20 @@ impl RegistryServ {
         payload: Bytes,
     ) -> Result<WireActorRef, ActorError> {
         let mgr = sys.remote_manager();
-        let direct_conn = mgr.get_connection(peer);
-        let peer_nonce = if let Some(ref conn) = direct_conn {
-            Some(conn.peer_nonce())
-        } else if sys.config().allow_indirect_routing
-            && mgr.get_routed_next_hop_connection(sys, peer).is_some()
-        {
-            None
-        } else {
-            return Err(ActorError::with_message(
-                ErrorCode::NoRouteToReceivingNode,
-                format!("no active connection or static route to peer node {peer}"),
-            ));
+        // `W2R2-B9`: Single atomic direct-vs-indirect resolution so a
+        // concurrent direct connect preserves exact `peer_nonce` pinning.
+        let (direct_conn, peer_nonce) = match mgr.resolve_direct_or_indirect_hop(sys, peer) {
+            Some(crate::remote::manager::HopTarget::Direct(conn)) => {
+                let nonce = conn.peer_nonce();
+                (Some(conn), Some(nonce))
+            }
+            Some(crate::remote::manager::HopTarget::Indirect(_)) => (None, None),
+            None => {
+                return Err(ActorError::with_message(
+                    ErrorCode::NoRouteToReceivingNode,
+                    format!("no active connection or static route to peer node {peer}"),
+                ));
+            }
         };
 
         let (msg_id, rx) = mgr.system_service_client().register_waiter(
@@ -623,9 +629,10 @@ impl RegistryServ {
         let send_res = if let Some(ref conn) = direct_conn {
             match conn.send_control_frame(&req_frame) {
                 Ok(()) => Ok(()),
-                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_nonce(
+                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_session(
                     peer,
                     peer_nonce.expect("direct nonce present"),
+                    conn.session_id(),
                     &req_frame,
                 ),
                 Err(err) => Err(err),

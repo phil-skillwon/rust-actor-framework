@@ -392,6 +392,33 @@ impl<T> SlotGenSlab<T> {
     }
 }
 
+/// Scope controlling which pending requests targeting a remote peer are failed
+/// during disconnect, fast-restart incarnation reap, or unbound lazy-dial /
+/// indirect-route teardown (`W2-B12`).
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PeerRequestFailScope {
+    /// Fail every pending request targeting `peer`, regardless of `expected_peer_nonce`.
+    All,
+    /// Fail requests bound to `old_nonce` OR unbound (`expected_peer_nonce == None`).
+    Incarnation(crate::id::InstanceNonce),
+    /// Fail ONLY unbound requests (`expected_peer_nonce == None`) so failed
+    /// lazy-dial or indirect-route teardowns never kill live bound direct RPCs.
+    UnboundOnly,
+}
+
+#[cfg(feature = "remote")]
+impl PeerRequestFailScope {
+    #[inline]
+    pub(crate) fn matches(self, expected_peer_nonce: Option<crate::id::InstanceNonce>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Incarnation(old) => expected_peer_nonce.is_none_or(|exp| exp == old),
+            Self::UnboundOnly => expected_peer_nonce.is_none(),
+        }
+    }
+}
+
 /// RAII quota permit tracking an in-flight internal system RPC or remote
 /// delegation relay against [`SystemPendingQuota`] (`QuotaClass::Internal`).
 #[cfg(feature = "remote")]
@@ -1043,24 +1070,22 @@ impl PendingTable {
         slot.take_resources()
     }
 
-    /// Returns all active uncompleted `MessageId`s waiting on `peer` (optionally
-    /// scoped to `old_nonce` incarnation, `R2-BUG-02`) so a peer disconnect or
-    /// fast-restart incarnation reap only fails requests belonging to that incarnation.
+    /// Returns all active uncompleted `MessageId`s waiting on `peer` matching
+    /// `scope` (`R2-BUG-02`, `W2-B12`) so peer disconnects, fast-restart
+    /// incarnation reaps, and unbound lazy-dial/routed teardowns only fail
+    /// requests belonging to the affected scope.
     #[cfg(feature = "remote")]
     pub(crate) fn pending_ids_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: PeerRequestFailScope,
     ) -> Vec<MessageId> {
         self.slab
             .iter()
             .filter_map(|(id, slot)| {
                 if slot.expected_peer == Some(peer)
                     && slot.outcome.is_none()
-                    && match (old_nonce, slot.expected_peer_nonce) {
-                        (Some(old), Some(exp)) => exp == old,
-                        _ => true,
-                    }
+                    && scope.matches(slot.expected_peer_nonce)
                 {
                     Some(id)
                 } else {

@@ -301,8 +301,11 @@ pub(crate) enum ControlSignal {
     Unreachable,
     /// Voluntary termination requested internally with a specific reason.
     Quit(ExitReason),
-    /// Link exit propagation from a linked peer.
-    LinkedExit(Exit),
+    /// Link exit propagation from a linked peer, tagged with a per-recipient
+    /// monotonic sequence number (`0` for untagged synthetic signals) so
+    /// concurrent `unlink -> relink` out-of-order enqueues can never swap-
+    /// suppress a newer link's exit (`W2R2-B12`).
+    LinkedExit(u64, Exit),
     /// Remote node disconnect / unreachable notification paired with its
     /// registration handle so `demonitor_node` / `unwatch_node` can suppress
     /// already-queued notifications cleanly.

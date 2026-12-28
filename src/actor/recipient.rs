@@ -98,7 +98,7 @@ mod sealed {
         fn owner_system(&self) -> Option<ActorSystem>;
 
         #[cfg(feature = "remote")]
-        fn try_remote_pcb(&self) -> Option<std::sync::Arc<ProxyControlBlock>>;
+        fn as_remote_pcb(&self) -> Option<&ProxyControlBlock>;
 
         #[cfg(feature = "remote")]
         fn remote_reply_decoder(&self) -> RemoteReplyDecoder<Self::SealedReply>;
@@ -386,17 +386,23 @@ where
         MessageOrigin::Direct,
         Payload::Owned(msg.into_protocol()),
     );
-    let returned = match erased.push_envelope_with(enc, env) {
-        Ok(_) => return FastOrAsync::Ready(Ok(())),
-        Err((SendError::WriteQueueFull, env)) => env,
-        Err((err, _)) => return FastOrAsync::Ready(Err(err)),
+    // `W2-P2`: Single-encode path — if capacity is full, carry the already-encoded
+    // `(priority, OutboundFrame)` straight into async backpressure without
+    // re-encoding, and return non-retryable codec errors immediately without boxing.
+    let (prio, frame) = match erased.try_push_or_prepare_async(enc, env) {
+        Ok(()) => return FastOrAsync::Ready(Ok(())),
+        Err((SendError::WriteQueueFull, Some(prepared))) => prepared,
+        Err((err, None)) => return FastOrAsync::Ready(Err(err)),
+        Err((err, Some(_))) => return FastOrAsync::Ready(Err(err)),
     };
     if timeout == Some(Duration::ZERO) {
         return FastOrAsync::Ready(Err(SendError::WriteQueueFull));
     }
-    let owned = erased.clone_typed(enc);
+    let owned = erased.clone();
     FastOrAsync::Pending(Box::pin(async move {
-        owned.send_envelope_async(returned, system, timeout).await
+        owned
+            .send_prepared_frame_async(prio, frame, system, timeout)
+            .await
     }))
 }
 
@@ -1404,8 +1410,8 @@ where
 
     #[cfg(feature = "remote")]
     #[inline]
-    fn try_remote_pcb(&self) -> Option<std::sync::Arc<ProxyControlBlock>> {
-        self.try_remote_pcb()
+    fn as_remote_pcb(&self) -> Option<&ProxyControlBlock> {
+        self.as_remote_pcb()
     }
 
     #[cfg(feature = "remote")]
@@ -1608,10 +1614,10 @@ impl<Req: Send + 'static, Reply: Send + 'static> sealed::RequestTargetSealed<Req
 
     #[cfg(feature = "remote")]
     #[inline]
-    fn try_remote_pcb(&self) -> Option<std::sync::Arc<ProxyControlBlock>> {
+    fn as_remote_pcb(&self) -> Option<&ProxyControlBlock> {
         match &self.repr {
             RequestRecipientRepr::Local { .. } => None,
-            RequestRecipientRepr::Remote { strong, .. } => Some(strong.pcb()),
+            RequestRecipientRepr::Remote { strong, .. } => Some(strong.as_pcb()),
         }
     }
 

@@ -242,16 +242,16 @@ impl LocalRequesterCell {
         }
     }
 
-    /// Collects all uncompleted pending `MessageId`s awaiting a reply from `peer`,
-    /// optionally scoped to `old_nonce` (`R2-BUG-02`).
+    /// Collects all uncompleted pending `MessageId`s awaiting a reply from `peer`
+    /// matching `scope` (`R2-BUG-02`, `W2-B12`).
     #[cfg(feature = "remote")]
     #[inline]
     pub(crate) fn pending_ids_for_peer_incarnation(
         &self,
         peer: NodeId,
-        old_nonce: Option<crate::id::InstanceNonce>,
+        scope: crate::request::pending::PeerRequestFailScope,
     ) -> Vec<MessageId> {
-        self.with_mut(|t| t.pending_ids_for_peer_incarnation(peer, old_nonce))
+        self.with_mut(|t| t.pending_ids_for_peer_incarnation(peer, scope))
     }
 
     /// Collects all uncompleted pending `MessageId`s across all targets.

@@ -587,8 +587,8 @@ impl<A: BlockingActor> BlockingCtx<A> {
                             }
                             return Ok(BlockingEvent::NodeDown(nd));
                         }
-                        ControlSignal::LinkedExit(exit) => {
-                            if !self.anchor.header().accept_linked_exit(exit.source) {
+                        ControlSignal::LinkedExit(seq, exit) => {
+                            if !self.anchor.header().accept_linked_exit(exit.source, seq) {
                                 continue;
                             }
                             // SPEC §8.2: `ExitReason::Kill` is unconditionally fatal even with trap_exit=true.
@@ -862,8 +862,8 @@ impl<A: BlockingActor> BlockingCtx<A> {
                         found_terminal = Some(ExitReason::Kill);
                         break;
                     }
-                    ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
-                        if self.anchor.header().accept_linked_exit(exit.source) {
+                    ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                        if self.anchor.header().accept_linked_exit(exit.source, seq) {
                             found_terminal = Some(ExitReason::Kill);
                             break;
                         }
@@ -905,8 +905,8 @@ impl<A: BlockingActor> BlockingCtx<A> {
                     self.record_kill_stop();
                     return Some(ExitReason::Kill);
                 }
-                ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
-                    if self.anchor.header().accept_linked_exit(exit.source) {
+                ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                    if self.anchor.header().accept_linked_exit(exit.source, seq) {
                         self.record_kill_stop();
                         return Some(ExitReason::Kill);
                     }
@@ -977,9 +977,9 @@ impl<A: BlockingActor> BlockingCtx<A> {
                 self.has_shutdown_or_unreachable.set(true);
                 None
             }
-            ControlSignal::LinkedExit(exit) => {
+            ControlSignal::LinkedExit(seq, exit) => {
                 if exit.reason == ExitReason::Kill {
-                    if !self.anchor.header().accept_linked_exit(exit.source) {
+                    if !self.anchor.header().accept_linked_exit(exit.source, seq) {
                         return None;
                     }
                     ctrl.pending_stop = Some(ExitReason::Kill);
@@ -988,10 +988,10 @@ impl<A: BlockingActor> BlockingCtx<A> {
                 }
                 if self.trap_exit.get() {
                     ctrl.deferred_controls
-                        .push_back(ControlSignal::LinkedExit(exit));
+                        .push_back(ControlSignal::LinkedExit(seq, exit));
                     None
                 } else if !exit.reason.is_normal() {
-                    if !self.anchor.header().accept_linked_exit(exit.source) {
+                    if !self.anchor.header().accept_linked_exit(exit.source, seq) {
                         return None;
                     }
                     let reason = exit.reason;
@@ -1011,7 +1011,7 @@ impl<A: BlockingActor> BlockingCtx<A> {
                     // `trap_exit == false` ignores a `Normal` linked exit so
                     // `pending_linked_exits` never leaks and future abnormal
                     // exits are never falsely suppressed.
-                    let _ = self.anchor.header().accept_linked_exit(exit.source);
+                    let _ = self.anchor.header().accept_linked_exit(exit.source, seq);
                     None
                 }
             }
@@ -1321,10 +1321,13 @@ mod tests {
         let ctx1 =
             BlockingCtx::<DummyBlocking>::new(addr1, anchor1, weak1.clone(), sys.internal_view());
         let killer_addr = ActorAddr::new(sys.node_id(), ActorId::new(9999));
-        weak1.push_control(ControlSignal::LinkedExit(Exit {
-            source: killer_addr,
-            reason: ExitReason::Kill,
-        }));
+        weak1.push_control(ControlSignal::LinkedExit(
+            0,
+            Exit {
+                source: killer_addr,
+                reason: ExitReason::Kill,
+            },
+        ));
         assert_eq!(
             ctx1.check_early_control_before_start(),
             Some(ExitReason::Kill)

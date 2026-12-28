@@ -573,7 +573,7 @@ where
     R: Send + 'static,
 {
     #[cfg(feature = "remote")]
-    if let Some(pcb) = target.try_remote_pcb() {
+    if let Some(pcb) = target.as_remote_pcb() {
         let sys = pcb.system();
         let mgr = sys.remote_manager();
         let relay_actor = ActorAddr::new(sys.node_id(), mgr.delegate_relay_id());
@@ -607,7 +607,7 @@ where
                 }
             }) {
                 Ok(id) => id,
-                Err(cb) => {
+                Err(crate::remote::manager::RegisterRelayError::FullOrShutdown(cb)) => {
                     let (req_err, send_err) = if sys.is_fully_shutdown() {
                         (RequestError::SystemShutdown, SendError::SystemShutdown)
                     } else {
@@ -618,6 +618,12 @@ where
                     };
                     cb(Err(req_err));
                     return Err(send_err);
+                }
+                Err(crate::remote::manager::RegisterRelayError::Expired) => {
+                    // `W2-B18`: Relay TTL expired synchronously before registration
+                    // completed and already delivered `RequestError::Timeout` to
+                    // `orig_route`; abort without sending a phantom remote `Request`.
+                    return Err(SendError::ProxyUnreachable);
                 }
             };
 

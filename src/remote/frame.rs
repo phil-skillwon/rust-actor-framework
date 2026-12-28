@@ -60,6 +60,21 @@ pub mod frame_flags {
     /// outbound half (`R3-BUG-05`), distinguishing symmetric `unlink` from
     /// 1-direction `cancel_my_outbound` cleanup.
     pub const LINK_REVOKE_BOTH: u8 = 1 << 4;
+    /// `LinkExited` carries an optional trailing `export_gen: u32` (set on
+    /// `ActorUnpublished` revocations so clients discard stale unpublish
+    /// notifications for a superseded `ExportGeneration`, `W2-B9`).
+    pub const LINK_HAS_EXPORT_GEN: u8 = 1 << 5;
+    /// `LinkEstablish`, `LinkRemove`, and `LinkExited` carry an optional
+    /// trailing monotonic per-edge sender `link_seq: u64` (`W2R9-B2`) so
+    /// cross-socket same-session reordering between a draining socket and a
+    /// promoted socket never resurrects zombie links, drops `Exit` signals, or
+    /// revokes newer links.
+    pub const LINK_HAS_SEQ: u8 = 1 << 6;
+    /// `ProxyWatch` and `ProxyUnwatch` carry an optional trailing monotonic
+    /// client `watch_seq: u64` (`W2R9-B4`) so routed and direct watcher
+    /// subscriptions remain strictly monotonic across any hop's same-session
+    /// dedup or TLS upgrade.
+    pub const WATCH_HAS_SEQ: u8 = 1 << 7;
 }
 
 /// Wire protocol frame opcodes (17 active kinds + `0xFF ReservedRouted`, SPEC §12.2 / Q76).
@@ -413,10 +428,14 @@ pub enum WireFrame {
     ProxyWatch {
         target: ActorId,
         export_gen: ExportGeneration,
+        /// Optional monotonic client watch sequence (`frame_flags::WATCH_HAS_SEQ`, `W2R9-B4`).
+        watch_seq: Option<u64>,
     },
     ProxyUnwatch {
         target: ActorId,
         export_gen: ExportGeneration,
+        /// Optional monotonic client watch sequence (`frame_flags::WATCH_HAS_SEQ`, `W2R9-B4`).
+        watch_seq: Option<u64>,
     },
     ProxyDown {
         source: ActorId,
@@ -431,16 +450,25 @@ pub enum WireFrame {
         local_actor: ActorId,
         target_exported: ActorId,
         export_gen: ExportGeneration,
+        /// Optional monotonic per-edge sender sequence (`frame_flags::LINK_HAS_SEQ`, `W2R9-B2`).
+        link_seq: Option<u64>,
     },
     LinkRemove {
         local_actor: ActorId,
         target_exported: ActorId,
         revoke_both: bool,
+        /// Optional monotonic per-edge sender sequence (`frame_flags::LINK_HAS_SEQ`, `W2R9-B2`).
+        link_seq: Option<u64>,
     },
     LinkExited {
         source_actor: ActorId,
         target_actor: ActorId,
         reason: ExitReason,
+        /// Optional `ExportGeneration` carried on `ActorUnpublished` revocations
+        /// (encoded iff `frame_flags::LINK_HAS_EXPORT_GEN` is set, `W2-B9`).
+        export_gen: Option<ExportGeneration>,
+        /// Optional monotonic per-edge sender sequence (`frame_flags::LINK_HAS_SEQ`, `W2R9-B2`).
+        link_seq: Option<u64>,
     },
     KillActor {
         target_exported: ActorId,
@@ -1125,12 +1153,47 @@ impl WireFrame {
                 }
                 fl
             }
-            Self::LinkRemove { revoke_both, .. } => {
-                if *revoke_both {
-                    frame_flags::LINK_REVOKE_BOTH
+            Self::ProxyWatch { watch_seq, .. } | Self::ProxyUnwatch { watch_seq, .. } => {
+                if watch_seq.is_some() {
+                    frame_flags::WATCH_HAS_SEQ
                 } else {
                     0
                 }
+            }
+            Self::LinkEstablish { link_seq, .. } => {
+                if link_seq.is_some() {
+                    frame_flags::LINK_HAS_SEQ
+                } else {
+                    0
+                }
+            }
+            Self::LinkRemove {
+                revoke_both,
+                link_seq,
+                ..
+            } => {
+                let mut fl = 0u8;
+                if *revoke_both {
+                    fl |= frame_flags::LINK_REVOKE_BOTH;
+                }
+                if link_seq.is_some() {
+                    fl |= frame_flags::LINK_HAS_SEQ;
+                }
+                fl
+            }
+            Self::LinkExited {
+                export_gen,
+                link_seq,
+                ..
+            } => {
+                let mut fl = 0u8;
+                if export_gen.is_some() {
+                    fl |= frame_flags::LINK_HAS_EXPORT_GEN;
+                }
+                if link_seq.is_some() {
+                    fl |= frame_flags::LINK_HAS_SEQ;
+                }
+                fl
             }
             Self::Routed(r) => r.inner_flags,
             _ => 0,
@@ -1204,11 +1267,28 @@ impl WireFrame {
             Self::Ping { seq } | Self::Pong { seq } => {
                 wire_buf::put_u64_le(dst, *seq);
             }
-            Self::ProxyWatch { target, export_gen } | Self::ProxyUnwatch { target, export_gen } => {
-                wire_buf::write_fixed_with(dst, 12, |w| {
-                    w.put_u64_le(target.as_u64());
-                    w.put_u32_le(export_gen.as_u32());
-                });
+            Self::ProxyWatch {
+                target,
+                export_gen,
+                watch_seq,
+            }
+            | Self::ProxyUnwatch {
+                target,
+                export_gen,
+                watch_seq,
+            } => {
+                if let Some(seq) = watch_seq {
+                    wire_buf::write_fixed_with(dst, 20, |w| {
+                        w.put_u64_le(target.as_u64());
+                        w.put_u32_le(export_gen.as_u32());
+                        w.put_u64_le(*seq);
+                    });
+                } else {
+                    wire_buf::write_fixed_with(dst, 12, |w| {
+                        w.put_u64_le(target.as_u64());
+                        w.put_u32_le(export_gen.as_u32());
+                    });
+                }
             }
             Self::ProxyDown {
                 source,
@@ -1231,33 +1311,62 @@ impl WireFrame {
                 local_actor,
                 target_exported,
                 export_gen,
+                link_seq,
             } => {
-                wire_buf::write_fixed_with(dst, 20, |w| {
-                    w.put_u64_le(local_actor.as_u64());
-                    w.put_u64_le(target_exported.as_u64());
-                    w.put_u32_le(export_gen.as_u32());
-                });
+                if let Some(seq) = link_seq {
+                    wire_buf::write_fixed_with(dst, 28, |w| {
+                        w.put_u64_le(local_actor.as_u64());
+                        w.put_u64_le(target_exported.as_u64());
+                        w.put_u32_le(export_gen.as_u32());
+                        w.put_u64_le(*seq);
+                    });
+                } else {
+                    wire_buf::write_fixed_with(dst, 20, |w| {
+                        w.put_u64_le(local_actor.as_u64());
+                        w.put_u64_le(target_exported.as_u64());
+                        w.put_u32_le(export_gen.as_u32());
+                    });
+                }
             }
             Self::LinkRemove {
                 local_actor,
                 target_exported,
+                link_seq,
                 ..
             } => {
-                wire_buf::write_fixed_with(dst, 16, |w| {
-                    w.put_u64_le(local_actor.as_u64());
-                    w.put_u64_le(target_exported.as_u64());
-                });
+                if let Some(seq) = link_seq {
+                    wire_buf::write_fixed_with(dst, 24, |w| {
+                        w.put_u64_le(local_actor.as_u64());
+                        w.put_u64_le(target_exported.as_u64());
+                        w.put_u64_le(*seq);
+                    });
+                } else {
+                    wire_buf::write_fixed_with(dst, 16, |w| {
+                        w.put_u64_le(local_actor.as_u64());
+                        w.put_u64_le(target_exported.as_u64());
+                    });
+                }
             }
             Self::LinkExited {
                 source_actor,
                 target_actor,
                 reason,
+                export_gen,
+                link_seq,
             } => {
                 wire_buf::write_fixed_with(dst, 16, |w| {
                     w.put_u64_le(source_actor.as_u64());
                     w.put_u64_le(target_actor.as_u64());
                 });
                 reason.wire_encode(dst, ctx)?;
+                if let Some(eg) = export_gen {
+                    ctx.check_additional_budget(dst, 4)?;
+                    wire_buf::put_u32_le(dst, eg.as_u32());
+                }
+                if let Some(seq) = link_seq {
+                    ctx.check_additional_budget(dst, 8)?;
+                    wire_buf::put_u64_le(dst, *seq);
+                }
             }
             Self::KillActor {
                 target_exported,
@@ -1432,6 +1541,103 @@ impl WireFrame {
         };
         let body_slice = encoded_inner.slice(FRAME_HEADER_LEN..);
         Ok((inner_hdr.kind, inner_hdr.priority(), outer_hdr, body_slice))
+    }
+
+    /// Wraps an already-encoded segmented inner wire frame
+    /// (`header = [8B FrameHeader][inner_body_prefix]`, `tail = detached Bytes`)
+    /// into a zero-copy `ReservedRouted (0xFF)` segmented pair
+    /// `(routed_header, tail)` without copying `tail` (`W2-P4`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn split_segmented_for_routed(
+        origin_node: NodeId,
+        final_node: NodeId,
+        hop_ttl: u8,
+        header: Bytes,
+        tail: Bytes,
+        max_frame_size: usize,
+    ) -> Result<(FrameKind, Priority, Bytes, Bytes), (ActorError, Bytes, Bytes)> {
+        if header.len() < FRAME_HEADER_LEN {
+            return Err((
+                ActorError::new(ErrorCode::SerializationFailed),
+                header,
+                tail,
+            ));
+        }
+        let mut hdr_arr = [0u8; FRAME_HEADER_LEN];
+        hdr_arr.copy_from_slice(&header[..FRAME_HEADER_LEN]);
+        let inner_hdr = match FrameHeader::decode_and_validate(&hdr_arr, max_frame_size) {
+            Ok(h) => h,
+            Err(e) => return Err((e, header, tail)),
+        };
+        let prefix_len = header.len() - FRAME_HEADER_LEN;
+        let Some(body_len) = prefix_len.checked_add(tail.len()) else {
+            return Err((ActorError::new(ErrorCode::FrameTooLarge), header, tail));
+        };
+        if body_len != inner_hdr.payload_len as usize {
+            return Err((
+                ActorError::with_message(
+                    ErrorCode::SerializationFailed,
+                    format!(
+                        "split_segmented_for_routed inner payload length mismatch: header={}, actual={body_len}",
+                        inner_hdr.payload_len,
+                    ),
+                ),
+                header,
+                tail,
+            ));
+        }
+        let outer_hdr = match Self::encode_routed_outer_header(
+            origin_node,
+            final_node,
+            hop_ttl,
+            inner_hdr.kind,
+            inner_hdr.flags,
+            body_len,
+            max_frame_size,
+        ) {
+            Ok(h) => h,
+            Err(e) => return Err((e, header, tail)),
+        };
+        let mut routed_hdr = BytesMut::with_capacity(Self::ROUTED_OUTER_HEADER_LEN + prefix_len);
+        routed_hdr.extend_from_slice(&outer_hdr);
+        routed_hdr.extend_from_slice(&header[FRAME_HEADER_LEN..]);
+        Ok((
+            inner_hdr.kind,
+            inner_hdr.priority(),
+            routed_hdr.freeze(),
+            tail,
+        ))
+    }
+
+    /// Returns `true` if `routed` carries a control/response frame OR a
+    /// `Request`/`OneWay` targeting reserved local system services
+    /// (`REGISTRY_SERV` / `SPAWN_SERV`), so intermediate relays forward it on
+    /// the unbounded control lane (`W2-B13`).
+    #[inline]
+    pub(crate) fn peek_routed_is_control(routed: &RoutedFrame) -> bool {
+        if routed.inner_kind.is_control_or_response() {
+            return true;
+        }
+        let b = routed.inner_payload.as_ref();
+        let dest_off = match routed.inner_kind {
+            FrameKind::Request => 8,
+            FrameKind::OneWay => {
+                if (routed.inner_flags & frame_flags::HAS_SOURCE_NODE) != 0 {
+                    16
+                } else {
+                    8
+                }
+            }
+            _ => return false,
+        };
+        if b.len() < dest_off + 8 {
+            return false;
+        }
+        let Ok(raw) = b[dest_off..dest_off + 8].try_into() else {
+            return false;
+        };
+        let dest_actor = ActorId::new(u64::from_le_bytes(raw));
+        dest_actor == ActorId::REGISTRY_SERV || dest_actor == ActorId::SPAWN_SERV
     }
 
     /// Peeks `(source_actor, dest_actor, business_payload_len)` from a final-hop
@@ -1786,15 +1992,33 @@ impl WireFrame {
                 let mut r = wire_buf::FixedBufReader::take(&mut src, 12)?;
                 let target = ActorId::new(r.get_u64_le());
                 let export_gen = ExportGeneration::new(r.get_u32_le());
+                let watch_seq = if (header.flags & frame_flags::WATCH_HAS_SEQ) != 0 {
+                    Some(wire_buf::get_u64_le(&mut src)?)
+                } else {
+                    None
+                };
                 ensure_no_trailing_bytes(src, header.kind)?;
-                Self::ProxyWatch { target, export_gen }
+                Self::ProxyWatch {
+                    target,
+                    export_gen,
+                    watch_seq,
+                }
             }
             FrameKind::ProxyUnwatch => {
                 let mut r = wire_buf::FixedBufReader::take(&mut src, 12)?;
                 let target = ActorId::new(r.get_u64_le());
                 let export_gen = ExportGeneration::new(r.get_u32_le());
+                let watch_seq = if (header.flags & frame_flags::WATCH_HAS_SEQ) != 0 {
+                    Some(wire_buf::get_u64_le(&mut src)?)
+                } else {
+                    None
+                };
                 ensure_no_trailing_bytes(src, header.kind)?;
-                Self::ProxyUnwatch { target, export_gen }
+                Self::ProxyUnwatch {
+                    target,
+                    export_gen,
+                    watch_seq,
+                }
             }
             FrameKind::ProxyDown => {
                 let mut r = wire_buf::FixedBufReader::take(&mut src, 12)?;
@@ -1820,22 +2044,34 @@ impl WireFrame {
                 let local_actor = ActorId::new(r.get_u64_le());
                 let target_exported = ActorId::new(r.get_u64_le());
                 let export_gen = ExportGeneration::new(r.get_u32_le());
+                let link_seq = if (header.flags & frame_flags::LINK_HAS_SEQ) != 0 {
+                    Some(wire_buf::get_u64_le(&mut src)?)
+                } else {
+                    None
+                };
                 ensure_no_trailing_bytes(src, header.kind)?;
                 Self::LinkEstablish {
                     local_actor,
                     target_exported,
                     export_gen,
+                    link_seq,
                 }
             }
             FrameKind::LinkRemove => {
                 let mut r = wire_buf::FixedBufReader::take(&mut src, 16)?;
                 let local_actor = ActorId::new(r.get_u64_le());
                 let target_exported = ActorId::new(r.get_u64_le());
+                let link_seq = if (header.flags & frame_flags::LINK_HAS_SEQ) != 0 {
+                    Some(wire_buf::get_u64_le(&mut src)?)
+                } else {
+                    None
+                };
                 ensure_no_trailing_bytes(src, header.kind)?;
                 Self::LinkRemove {
                     local_actor,
                     target_exported,
                     revoke_both: (header.flags & frame_flags::LINK_REVOKE_BOTH) != 0,
+                    link_seq,
                 }
             }
             FrameKind::LinkExited => {
@@ -1843,11 +2079,23 @@ impl WireFrame {
                 let source_actor = ActorId::new(r.get_u64_le());
                 let target_actor = ActorId::new(r.get_u64_le());
                 let reason = ExitReason::wire_decode(&mut src, ctx)?;
+                let export_gen = if (header.flags & frame_flags::LINK_HAS_EXPORT_GEN) != 0 {
+                    Some(ExportGeneration::new(wire_buf::get_u32_le(&mut src)?))
+                } else {
+                    None
+                };
+                let link_seq = if (header.flags & frame_flags::LINK_HAS_SEQ) != 0 {
+                    Some(wire_buf::get_u64_le(&mut src)?)
+                } else {
+                    None
+                };
                 ensure_no_trailing_bytes(src, header.kind)?;
                 Self::LinkExited {
                     source_actor,
                     target_actor,
                     reason,
+                    export_gen,
+                    link_seq,
                 }
             }
             FrameKind::KillActor => {
@@ -2640,10 +2888,22 @@ mod tests {
             WireFrame::ProxyWatch {
                 target: ActorId::new(30),
                 export_gen: ExportGeneration::new(2),
+                watch_seq: None,
+            },
+            WireFrame::ProxyWatch {
+                target: ActorId::new(30),
+                export_gen: ExportGeneration::new(2),
+                watch_seq: Some(1001),
             },
             WireFrame::ProxyUnwatch {
                 target: ActorId::new(30),
                 export_gen: ExportGeneration::new(2),
+                watch_seq: None,
+            },
+            WireFrame::ProxyUnwatch {
+                target: ActorId::new(30),
+                export_gen: ExportGeneration::new(2),
+                watch_seq: Some(1002),
             },
             WireFrame::ProxyDown {
                 source: ActorId::new(30),
@@ -2658,11 +2918,25 @@ mod tests {
                 local_actor: ActorId::new(40),
                 target_exported: ActorId::new(30),
                 export_gen: ExportGeneration::new(2),
+                link_seq: None,
+            },
+            WireFrame::LinkEstablish {
+                local_actor: ActorId::new(40),
+                target_exported: ActorId::new(30),
+                export_gen: ExportGeneration::new(2),
+                link_seq: Some(42),
             },
             WireFrame::LinkRemove {
                 local_actor: ActorId::new(40),
                 target_exported: ActorId::new(30),
                 revoke_both: true,
+                link_seq: None,
+            },
+            WireFrame::LinkRemove {
+                local_actor: ActorId::new(40),
+                target_exported: ActorId::new(30),
+                revoke_both: true,
+                link_seq: Some(43),
             },
             WireFrame::Routed(RoutedFrame {
                 origin_node: NodeId::new(100),
@@ -2676,6 +2950,29 @@ mod tests {
                 source_actor: ActorId::new(30),
                 target_actor: ActorId::new(40),
                 reason: ExitReason::RemoteLinkUnreachable,
+                export_gen: None,
+                link_seq: None,
+            },
+            WireFrame::LinkExited {
+                source_actor: ActorId::new(30),
+                target_actor: ActorId::new(40),
+                reason: ExitReason::RemoteLinkUnreachable,
+                export_gen: None,
+                link_seq: Some(44),
+            },
+            WireFrame::LinkExited {
+                source_actor: ActorId::new(30),
+                target_actor: ActorId::new(40),
+                reason: ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
+                export_gen: Some(ExportGeneration::new(7)),
+                link_seq: None,
+            },
+            WireFrame::LinkExited {
+                source_actor: ActorId::new(30),
+                target_actor: ActorId::new(40),
+                reason: ExitReason::Failed(ActorError::new(ErrorCode::ActorUnpublished)),
+                export_gen: Some(ExportGeneration::new(7)),
+                link_seq: Some(45),
             },
             WireFrame::KillActor {
                 target_exported: ActorId::new(30),
@@ -2683,7 +2980,7 @@ mod tests {
             },
             WireFrame::CancelSpawn { spawn_id: 987_654 },
         ];
-        assert_eq!(frames.len(), 18);
+        assert_eq!(frames.len(), 25);
 
         // Encode all 17 frames back-to-back into a single wire byte stream
         let mut wire = BytesMut::new();
@@ -3388,5 +3685,142 @@ mod tests {
             !dec_tls.buf.try_reclaim(INITIAL_DECODER_CAP + 1),
             "W1R4-B1: TLS-chunked 132 KiB slab must shrink immediately on idle poll"
         );
+    }
+
+    /// `W2R9-B2`: Verifies `frame_flags::LINK_HAS_SEQ` optional trailing `u64`
+    /// is 100% backward-compatible with legacy frames omitting the flag bit,
+    /// preserves exact wire sizes, and rejects truncated `LINK_HAS_SEQ` frames.
+    #[test]
+    fn w2r9_b2_link_has_seq_backward_compat_and_truncated_rejection() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let mut enc = EncodeCtx::new(&sys);
+
+        let legacy_est = WireFrame::LinkEstablish {
+            local_actor: ActorId::new(11),
+            target_exported: ActorId::new(22),
+            export_gen: ExportGeneration::new(3),
+            link_seq: None,
+        };
+        let mut buf = BytesMut::new();
+        legacy_est.encode_into(&mut buf, &mut enc).unwrap();
+        assert_eq!(buf.len(), FRAME_HEADER_LEN + 20);
+        // FrameHeader wire layout: [0..2] magic_ver, [2] kind, [3] flags, [4..8] payload_len.
+        assert_eq!(buf[3] & frame_flags::LINK_HAS_SEQ, 0);
+
+        let seq_est = WireFrame::LinkEstablish {
+            local_actor: ActorId::new(11),
+            target_exported: ActorId::new(22),
+            export_gen: ExportGeneration::new(3),
+            link_seq: Some(0x0102_0304_0506_0708),
+        };
+        let mut buf_seq = BytesMut::new();
+        seq_est.encode_into(&mut buf_seq, &mut enc).unwrap();
+        assert_eq!(buf_seq.len(), FRAME_HEADER_LEN + 28);
+        assert_ne!(buf_seq[3] & frame_flags::LINK_HAS_SEQ, 0);
+
+        // Truncated `LINK_HAS_SEQ` payload (flag bit set, but only 20 B body) must fail!
+        let mut trunc_est = buf.clone();
+        trunc_est[3] |= frame_flags::LINK_HAS_SEQ;
+        let mut dec_stream = FrameDecoder::new(DEFAULT_MAX_FRAME_SIZE);
+        dec_stream.push_bytes(&trunc_est);
+        let raw = dec_stream.try_decode_next().unwrap().unwrap();
+        let mut dec_ctx = DecodeCtx::new(&sys);
+        assert_eq!(
+            WireFrame::decode_raw(raw, &mut dec_ctx).unwrap_err().code,
+            ErrorCode::SerializationFailed
+        );
+
+        let legacy_rm = WireFrame::LinkRemove {
+            local_actor: ActorId::new(11),
+            target_exported: ActorId::new(22),
+            revoke_both: true,
+            link_seq: None,
+        };
+        let mut rm_buf = BytesMut::new();
+        legacy_rm.encode_into(&mut rm_buf, &mut enc).unwrap();
+        assert_eq!(rm_buf.len(), FRAME_HEADER_LEN + 16);
+        assert_eq!(rm_buf[3], frame_flags::LINK_REVOKE_BOTH);
+        rm_buf[3] |= frame_flags::LINK_HAS_SEQ;
+        dec_stream.push_bytes(&rm_buf);
+        let raw_rm = dec_stream.try_decode_next().unwrap().unwrap();
+        assert_eq!(
+            WireFrame::decode_raw(raw_rm, &mut dec_ctx)
+                .unwrap_err()
+                .code,
+            ErrorCode::SerializationFailed
+        );
+
+        let legacy_ex = WireFrame::LinkExited {
+            source_actor: ActorId::new(11),
+            target_actor: ActorId::new(22),
+            reason: ExitReason::Normal,
+            export_gen: Some(ExportGeneration::new(5)),
+            link_seq: None,
+        };
+        let mut ex_buf = BytesMut::new();
+        legacy_ex.encode_into(&mut ex_buf, &mut enc).unwrap();
+        assert_eq!(ex_buf[3], frame_flags::LINK_HAS_EXPORT_GEN);
+        ex_buf[3] |= frame_flags::LINK_HAS_SEQ;
+        dec_stream.push_bytes(&ex_buf);
+        let raw_ex = dec_stream.try_decode_next().unwrap().unwrap();
+        assert_eq!(
+            WireFrame::decode_raw(raw_ex, &mut dec_ctx)
+                .unwrap_err()
+                .code,
+            ErrorCode::SerializationFailed
+        );
+
+        // `W2R9-B4`: `WATCH_HAS_SEQ` backward compatibility (12 B legacy vs 20 B seq)
+        // and truncated rejection on both `ProxyWatch` and `ProxyUnwatch`.
+        for (legacy_w, seq_w) in [
+            (
+                WireFrame::ProxyWatch {
+                    target: ActorId::new(33),
+                    export_gen: ExportGeneration::new(4),
+                    watch_seq: None,
+                },
+                WireFrame::ProxyWatch {
+                    target: ActorId::new(33),
+                    export_gen: ExportGeneration::new(4),
+                    watch_seq: Some(0x1122_3344_5566_7788),
+                },
+            ),
+            (
+                WireFrame::ProxyUnwatch {
+                    target: ActorId::new(33),
+                    export_gen: ExportGeneration::new(4),
+                    watch_seq: None,
+                },
+                WireFrame::ProxyUnwatch {
+                    target: ActorId::new(33),
+                    export_gen: ExportGeneration::new(4),
+                    watch_seq: Some(0x8877_6655_4433_2211),
+                },
+            ),
+        ] {
+            let mut leg = BytesMut::new();
+            legacy_w.encode_into(&mut leg, &mut enc).unwrap();
+            assert_eq!(leg.len(), FRAME_HEADER_LEN + 12);
+            assert_eq!(leg[3] & frame_flags::WATCH_HAS_SEQ, 0);
+
+            let mut with_seq = BytesMut::new();
+            seq_w.encode_into(&mut with_seq, &mut enc).unwrap();
+            assert_eq!(with_seq.len(), FRAME_HEADER_LEN + 20);
+            assert_ne!(with_seq[3] & frame_flags::WATCH_HAS_SEQ, 0);
+
+            dec_stream.push_bytes(&with_seq);
+            let raw_ok = dec_stream.try_decode_next().unwrap().unwrap();
+            assert_eq!(WireFrame::decode_raw(raw_ok, &mut dec_ctx).unwrap(), seq_w);
+
+            leg[3] |= frame_flags::WATCH_HAS_SEQ;
+            dec_stream.push_bytes(&leg);
+            let raw_trunc = dec_stream.try_decode_next().unwrap().unwrap();
+            assert_eq!(
+                WireFrame::decode_raw(raw_trunc, &mut dec_ctx)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::SerializationFailed
+            );
+        }
     }
 }

@@ -2082,7 +2082,8 @@ async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: Transpor
 
             batch_frames.clear();
             if coalesce_buf.capacity() > WRITER_COALESCE_MAX_BYTES * 2 {
-                coalesce_buf = Vec::new();
+                coalesce_buf.clear();
+                coalesce_buf.shrink_to_fit();
             }
             if handle.has_outbound() && !handle.is_closed() {
                 if hit_batch_limit {
@@ -2136,7 +2137,8 @@ async fn run_writer_loop(handle: Arc<ConnectionHandle>, mut write_half: Transpor
         }
         // Release large temporary coalescing buffers before parking idle (`W1R2-P2`).
         if coalesce_buf.capacity() > WRITER_IDLE_COALESCE_RETAIN_BYTES {
-            coalesce_buf = Vec::new();
+            coalesce_buf.clear();
+            coalesce_buf.shrink_to_fit();
         }
         tokio::select! {
             biased;

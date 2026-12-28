@@ -12599,7 +12599,7 @@ mod tests {
         });
         {
             let guard = h_retired.write_space_slot().enter_async();
-            let mut wait_fut = Box::pin(guard.notified());
+            let mut wait_fut = std::pin::pin!(guard.notified());
             let waker = std::task::Waker::from(Arc::clone(&rw1));
             let mut cx = std::task::Context::from_waker(&waker);
             assert!(matches!(
@@ -12644,7 +12644,7 @@ mod tests {
         });
         {
             let guard = conn_reap_old.write_space_slot().enter_async();
-            let mut wait_fut = Box::pin(guard.notified());
+            let mut wait_fut = std::pin::pin!(guard.notified());
             let waker = std::task::Waker::from(Arc::clone(&rw2));
             let mut cx = std::task::Context::from_waker(&waker);
             assert!(matches!(

@@ -1609,7 +1609,8 @@ async fn run_tcp_writer_loop(
             }
 
             if coalesce_buf.capacity() > WRITER_COALESCE_MAX_BYTES * 2 {
-                coalesce_buf = Vec::new();
+                coalesce_buf.clear();
+                coalesce_buf.shrink_to_fit();
             }
 
             if inner.write_queue.has_ready_item() && !inner.write_queue.is_closed() {

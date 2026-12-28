@@ -778,7 +778,7 @@ async fn v02_h09_h11_h17_m25_remote_weak_delegate_sender_publish_dead_and_reentr
 
     // Poll a delayed remote request once with our ReentrantWaker, then shut down Node C.
     let client_a = sys_a.async_client();
-    let mut fut = Box::pin(
+    let mut fut = std::pin::pin!(
         client_a
             .mail(PingReq(7))
             .delay(Duration::from_secs(30))

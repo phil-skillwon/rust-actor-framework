@@ -485,6 +485,20 @@ impl fmt::Display for ExportGeneration {
 ///
 /// Note: [`Timeout::Infinite`] requests still consume the endpoint (1,024) and
 /// system-wide (65,536) pending request quotas.
+///
+/// # Example
+///
+/// ```
+/// use std::time::Duration;
+/// use raf::id::{TIMEOUT_INFINITE, Timeout};
+///
+/// let bounded: Timeout = Duration::from_secs(5).into();
+/// assert_eq!(bounded.as_duration(), Some(Duration::from_secs(5)));
+/// assert!(!bounded.is_infinite());
+///
+/// assert!(TIMEOUT_INFINITE.is_infinite());
+/// assert_eq!(TIMEOUT_INFINITE.as_duration(), None);
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Timeout {
     /// Bounded duration until the request fails with `RequestError::Timeout`.

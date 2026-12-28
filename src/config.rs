@@ -46,6 +46,22 @@ use crate::runtime::clock::Clock;
 // ── ActorSystemConfig ────────────────────────────────────────────────────────
 
 /// Top-level configuration for creating an `ActorSystem`.
+///
+/// # Example
+///
+/// ```
+/// use std::time::Duration;
+/// use raf::ActorSystemConfig;
+///
+/// let mut cfg = ActorSystemConfig::default();
+/// cfg.node_name = Some("worker-01".to_owned());
+/// cfg.batch_size = 32;
+/// cfg.shutdown_timeout = Duration::from_secs(5);
+/// assert!(cfg.validate().is_ok());
+///
+/// cfg.batch_size = 0;
+/// assert!(cfg.validate().is_err());
+/// ```
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde-config", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde-config", serde(default))]

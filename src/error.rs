@@ -114,6 +114,18 @@ impl fmt::Display for ErrorCode {
 ///
 /// Equality (`PartialEq`/`Eq`) and hashing (`Hash`) consider **only** `code`,
 /// intentionally ignoring `message`.
+///
+/// # Example
+///
+/// ```
+/// use raf::{ActorError, ErrorCode};
+///
+/// let a = ActorError::new(ErrorCode::InvalidArgument);
+/// let b = ActorError::with_message(ErrorCode::InvalidArgument, "port must be non-zero");
+/// assert_eq!(a, b);
+/// assert_eq!(b.code, ErrorCode::InvalidArgument);
+/// assert_eq!(b.message.as_deref(), Some("port must be non-zero"));
+/// ```
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "remote", derive(serde::Serialize, serde::Deserialize))]
 pub struct ActorError {

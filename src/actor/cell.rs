@@ -1777,6 +1777,7 @@ where
                 }));
                 ctx.flush_unstashed_staging();
                 if let Err(payload) = res {
+                    crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
                     return (
                         true,
                         Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload))),
@@ -1798,6 +1799,7 @@ where
                 }));
                 ctx.flush_unstashed_staging();
                 if let Err(payload) = res {
+                    crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
                     return (
                         true,
                         Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload))),
@@ -1863,6 +1865,7 @@ where
                 match res {
                     Ok(()) => ctx.__take_quit_reason(),
                     Err(payload) => {
+                        crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
                         Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload)))
                     }
                 }
@@ -1877,6 +1880,7 @@ where
                 match res {
                     Ok(()) => ctx.__take_quit_reason(),
                     Err(payload) => {
+                        crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
                         Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload)))
                     }
                 }
@@ -1902,6 +1906,7 @@ where
                 match res {
                     Ok(()) => ctx.__take_quit_reason(),
                     Err(payload) => {
+                        crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
                         Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload)))
                     }
                 }
@@ -1924,7 +1929,10 @@ where
                 };
                 match outcome {
                     AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
-                    AsyncPollOutcome::Panicked(err) => Some(ExitReason::Panic(err)),
+                    AsyncPollOutcome::Panicked(err) => {
+                        crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
+                        Some(ExitReason::Panic(err))
+                    }
                     AsyncPollOutcome::Killed => Some(ExitReason::Kill),
                 }
             }
@@ -1948,6 +1956,7 @@ where
                 match res {
                     Ok(()) => ctx.__take_quit_reason(),
                     Err(payload) => {
+                        crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
                         Some(ExitReason::Panic(PanicError::from_panic_payload(&*payload)))
                     }
                 }
@@ -1970,7 +1979,10 @@ where
                 };
                 match outcome {
                     AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
-                    AsyncPollOutcome::Panicked(err) => Some(ExitReason::Panic(err)),
+                    AsyncPollOutcome::Panicked(err) => {
+                        crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
+                        Some(ExitReason::Panic(err))
+                    }
                     AsyncPollOutcome::Killed => Some(ExitReason::Kill),
                 }
             }

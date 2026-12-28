@@ -19,7 +19,7 @@ use crate::id::{
 use crate::lockfree::CachePadded;
 use crate::mailbox::Priority;
 use crate::protocol::stable_protocol_id;
-use crate::remote::frame::{RequestFrame, ResponseErrFrame, ResponseOkFrame, WireFrame};
+use crate::remote::frame::{FRAME_HEADER_LEN, RequestFrame, ResponseErrFrame, WireFrame};
 use crate::remote::{AdvertisedEndpoint, RemoteTarget};
 use crate::request::MessageId;
 use crate::request::pending::{InternalQuotaPermit, SlotGenSlab};
@@ -373,35 +373,103 @@ impl RegistryServ {
         ingress_session_id: Option<u64>,
         req: RequestFrame,
     ) {
-        let response_frame = match Self::execute_request(sys, &req) {
-            Ok(payload) => WireFrame::ResponseOk(ResponseOkFrame {
-                source_actor: Some(ActorId::REGISTRY_SERV),
-                dest_actor: req.source_actor.unwrap_or(ActorId::REGISTRY_SERV),
-                message_id: req.message_id,
-                priority: req.priority,
-                payload,
-            }),
-            Err(error) => WireFrame::ResponseErr(ResponseErrFrame {
-                source_actor: Some(ActorId::REGISTRY_SERV),
-                dest_actor: req.source_actor.unwrap_or(ActorId::REGISTRY_SERV),
-                message_id: req.message_id,
-                priority: req.priority,
-                error: RequestError::Failed(error),
-            }),
+        let dest_actor = req.source_actor.unwrap_or(ActorId::REGISTRY_SERV);
+        let reply_err = match Self::execute_request(sys, &req) {
+            Ok(wire) => {
+                let exact_resp_len = FRAME_HEADER_LEN
+                    .saturating_add(24)
+                    .saturating_add(wire.encoded_len());
+                if exact_resp_len > sys.config().max_frame_size {
+                    ActorError::new(ErrorCode::FrameTooLarge)
+                } else {
+                    // `W3R2-P1`: Encode `ResponseOk` directly into a single pre-sized
+                    // frame buffer without an intermediate payload `BytesMut`.
+                    let mut frame_buf = BytesMut::with_capacity(exact_resp_len);
+                    let mut enc = EncodeCtx::new(sys);
+                    match WireFrame::encode_response_ok_in_place(
+                        &mut frame_buf,
+                        &mut enc,
+                        Some(ActorId::REGISTRY_SERV),
+                        dest_actor,
+                        req.message_id,
+                        req.priority,
+                        |dst, ctx| {
+                            ctx.check_additional_budget(dst, wire.encoded_len())?;
+                            wire.encode_wire(dst);
+                            Ok(())
+                        },
+                    ) {
+                        Ok(()) => match sys.remote_manager().send_control_bytes_or_routed_session(
+                            sys,
+                            peer,
+                            peer_nonce,
+                            ingress_session_id,
+                            frame_buf.freeze(),
+                        ) {
+                            Ok(()) => return,
+                            // `W3R3-B1`: Routed `ResponseOk` may exceed `max_frame_size`
+                            // after adding the 23B `ReservedRouted` header; bounce a
+                            // compact `ResponseErr(FrameTooLarge)` immediately instead of
+                            // leaving the caller hanging until `remote_lookup_timeout`.
+                            Err(err) if err.code == ErrorCode::FrameTooLarge => {
+                                ActorError::new(ErrorCode::FrameTooLarge)
+                            }
+                            Err(_) => return,
+                        },
+                        Err(err) if err.code == ErrorCode::FrameTooLarge => {
+                            ActorError::new(ErrorCode::FrameTooLarge)
+                        }
+                        Err(err) => err,
+                    }
+                }
+            }
+            Err(error) => error,
         };
 
-        // `W2R7-B7`: Enforce session_id isolation on RegistryServ replies so a
-        // disconnect + same-InstanceNonce reconnect cannot receive stale S1 replies.
-        let _ = sys.remote_manager().send_control_frame_or_routed_session(
-            sys,
-            peer,
-            peer_nonce,
-            ingress_session_id,
-            &response_frame,
-        );
+        let err_code = reply_err.code;
+        let has_msg = reply_err.message.is_some();
+        let response_frame = WireFrame::ResponseErr(ResponseErrFrame {
+            source_actor: Some(ActorId::REGISTRY_SERV),
+            dest_actor,
+            message_id: req.message_id,
+            priority: req.priority,
+            error: RequestError::Failed(reply_err),
+        });
+        // `W2R7-B7` & `W3R4-B1`: Enforce session_id isolation on RegistryServ
+        // replies; if an oversized diagnostic message exceeds `max_frame_size`
+        // (direct or routed), retry once with the diagnostic text stripped so
+        // callers fail fast with the exact `ErrorCode` instead of hanging until
+        // `remote_lookup_timeout`.
+        if sys
+            .remote_manager()
+            .send_control_frame_or_routed_session(
+                sys,
+                peer,
+                peer_nonce,
+                ingress_session_id,
+                &response_frame,
+            )
+            .is_err()
+            && has_msg
+        {
+            let stripped = WireFrame::ResponseErr(ResponseErrFrame {
+                source_actor: Some(ActorId::REGISTRY_SERV),
+                dest_actor,
+                message_id: req.message_id,
+                priority: req.priority,
+                error: RequestError::Failed(ActorError::new(err_code)),
+            });
+            let _ = sys.remote_manager().send_control_frame_or_routed_session(
+                sys,
+                peer,
+                peer_nonce,
+                ingress_session_id,
+                &stripped,
+            );
+        }
     }
 
-    fn execute_request(sys: &ActorSystem, req: &RequestFrame) -> Result<Bytes, ActorError> {
+    fn execute_request(sys: &ActorSystem, req: &RequestFrame) -> Result<WireActorRef, ActorError> {
         if sys.is_shutting_down() {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
@@ -432,14 +500,23 @@ impl RegistryServ {
             }
             VARIANT_LOOKUP_NAMED => {
                 let endpoint = Option::<AdvertisedEndpoint>::wire_decode(&mut src, &mut dec)?;
-                let name = String::wire_decode(&mut src, &mut dec)?;
+                // Borrow `&str` directly from the wire buffer without allocating a temporary `String` (`W3-B4`).
+                let name_len = crate::codec::wire_buf::get_u32_le(&mut src)? as usize;
+                dec.check_collection_len(name_len, src.len(), 1)?;
+                let name_raw = crate::codec::wire_buf::take_slice(&mut src, name_len)?;
+                let name = crate::codec::wire_buf::validate_utf8(name_raw).map_err(|e| {
+                    ActorError::with_message(
+                        ErrorCode::SerializationFailed,
+                        format!("invalid UTF-8 in RegistryServ name: {e}"),
+                    )
+                })?;
                 let proto_id = ProtocolId::new(u64::wire_decode(&mut src, &mut dec)?);
                 let proto_ver = ProtocolVersion::new(u32::wire_decode(&mut src, &mut dec)?);
                 let codec_id = CodecId::new(u16::wire_decode(&mut src, &mut dec)?);
                 if !src.is_empty() {
                     return Err(ActorError::new(ErrorCode::SerializationFailed));
                 }
-                export_table.lookup_named(endpoint, &name, proto_id, proto_ver, codec_id)?
+                export_table.lookup_named(endpoint, name, proto_id, proto_ver, codec_id)?
             }
             other => {
                 return Err(ActorError::with_message(
@@ -449,9 +526,7 @@ impl RegistryServ {
             }
         };
 
-        let mut out = BytesMut::with_capacity(resolved.wire.encoded_len());
-        resolved.wire.encode_wire(&mut out);
-        Ok(out.freeze())
+        Ok(resolved.wire)
     }
 
     /// Queries the default published actor at `config` (`remote_actor`).
@@ -480,18 +555,21 @@ impl RegistryServ {
                 return Ok(resolved.wire);
             }
 
-            let mut payload = BytesMut::with_capacity(endpoint.wire_size_hint() + 14);
-            let mut enc = EncodeCtx::new(sys);
-            endpoint.wire_encode(&mut payload, &mut enc)?;
-            P::PROTOCOL_ID
-                .as_u64()
-                .wire_encode(&mut payload, &mut enc)?;
-            P::PROTOCOL_VERSION
-                .as_u32()
-                .wire_encode(&mut payload, &mut enc)?;
-            P::CODEC_ID.as_u16().wire_encode(&mut payload, &mut enc)?;
-
-            Self::send_registry_rpc(sys, peer_node_id, VARIANT_GET_DEFAULT, payload.freeze()).await
+            let payload_hint = endpoint.wire_size_hint() + 14;
+            Self::send_registry_rpc(
+                sys,
+                peer_node_id,
+                VARIANT_GET_DEFAULT,
+                payload_hint,
+                |dst, enc| {
+                    endpoint.wire_encode(dst, enc)?;
+                    P::PROTOCOL_ID.as_u64().wire_encode(dst, enc)?;
+                    P::PROTOCOL_VERSION.as_u32().wire_encode(dst, enc)?;
+                    P::CODEC_ID.as_u16().wire_encode(dst, enc)?;
+                    Ok(())
+                },
+            )
+            .await
         })
         .await
         .map_err(|_| {
@@ -555,25 +633,41 @@ impl RegistryServ {
                 return Ok(resolved.wire);
             }
 
-            let mut payload =
-                BytesMut::with_capacity(bound_endpoint.wire_size_hint() + 4 + name.len() + 14);
-            let mut enc = EncodeCtx::new(sys);
-            bound_endpoint.wire_encode(&mut payload, &mut enc)?;
-            // Encode `&str` directly without allocating a temporary `String` (`P6`).
-            enc.consume_collection_elements(name.len())?;
-            let str_bytes = 4usize.saturating_add(name.len());
-            enc.check_additional_budget(&payload, str_bytes)?;
-            crate::codec::wire_buf::put_u32_le(&mut payload, name.len() as u32);
-            crate::codec::wire_buf::put_bytes(&mut payload, name.as_bytes());
-            P::PROTOCOL_ID
-                .as_u64()
-                .wire_encode(&mut payload, &mut enc)?;
-            P::PROTOCOL_VERSION
-                .as_u32()
-                .wire_encode(&mut payload, &mut enc)?;
-            P::CODEC_ID.as_u16().wire_encode(&mut payload, &mut enc)?;
-
-            Self::send_registry_rpc(sys, peer_node_id, VARIANT_LOOKUP_NAMED, payload.freeze()).await
+            if name.len() > crate::constants::MAX_COLLECTION_LEN {
+                return Err(ActorError::with_message(
+                    ErrorCode::CollectionTooLarge,
+                    format!(
+                        "remote_lookup name length {} exceeds MAX_COLLECTION_LEN ({})",
+                        name.len(),
+                        crate::constants::MAX_COLLECTION_LEN
+                    ),
+                ));
+            }
+            let payload_hint = bound_endpoint
+                .wire_size_hint()
+                .saturating_add(4)
+                .saturating_add(name.len())
+                .saturating_add(14);
+            Self::send_registry_rpc(
+                sys,
+                peer_node_id,
+                VARIANT_LOOKUP_NAMED,
+                payload_hint,
+                |dst, enc| {
+                    bound_endpoint.wire_encode(dst, enc)?;
+                    // Encode `&str` directly without allocating a temporary `String` (`P6`).
+                    enc.consume_collection_elements(name.len())?;
+                    let str_bytes = 4usize.saturating_add(name.len());
+                    enc.check_additional_budget(dst, str_bytes)?;
+                    crate::codec::wire_buf::put_u32_le(dst, name.len() as u32);
+                    crate::codec::wire_buf::put_bytes(dst, name.as_bytes());
+                    P::PROTOCOL_ID.as_u64().wire_encode(dst, enc)?;
+                    P::PROTOCOL_VERSION.as_u32().wire_encode(dst, enc)?;
+                    P::CODEC_ID.as_u16().wire_encode(dst, enc)?;
+                    Ok(())
+                },
+            )
+            .await
         })
         .await
         .map_err(|_| {
@@ -584,12 +678,16 @@ impl RegistryServ {
         })?
     }
 
-    async fn send_registry_rpc(
+    async fn send_registry_rpc<F>(
         sys: &ActorSystem,
         peer: NodeId,
         variant_id: VariantId,
-        payload: Bytes,
-    ) -> Result<WireActorRef, ActorError> {
+        payload_hint: usize,
+        encode_payload: F,
+    ) -> Result<WireActorRef, ActorError>
+    where
+        F: FnOnce(&mut BytesMut, &mut EncodeCtx<'_>) -> Result<(), ActorError>,
+    {
         let mgr = sys.remote_manager();
         // `W2R2-B9`: Single atomic direct-vs-indirect resolution so a
         // concurrent direct connect preserves exact `peer_nonce` pinning.
@@ -607,49 +705,78 @@ impl RegistryServ {
             }
         };
 
+        // `W3R3-B2`: Validate exact total frame length BEFORE acquiring a
+        // waiter slot or pre-allocating `req_buf` so oversized requests never
+        // allocate unbounded heap buffers or churn `SystemServiceClient`.
+        let exact_frame_len = FRAME_HEADER_LEN
+            .saturating_add(46)
+            .saturating_add(payload_hint);
+        if exact_frame_len > sys.config().max_frame_size {
+            return Err(ActorError::with_message(
+                ErrorCode::FrameTooLarge,
+                format!(
+                    "RegistryServ request frame size {exact_frame_len} exceeds max_frame_size ({})",
+                    sys.config().max_frame_size
+                ),
+            ));
+        }
+
         let (msg_id, rx) = mgr.system_service_client().register_waiter(
             sys,
             peer,
             peer_nonce,
             ActorId::REGISTRY_SERV,
         )?;
-        let req_frame = WireFrame::Request(RequestFrame {
-            source_actor: Some(ActorId::REGISTRY_SERV),
-            dest_actor: ActorId::REGISTRY_SERV,
-            export_gen: ExportGeneration::INITIAL,
-            protocol_id: REGISTRY_SERV_PROTOCOL_ID,
-            protocol_version: REGISTRY_SERV_PROTOCOL_VERSION,
-            codec_id: REGISTRY_SERV_CODEC_ID,
-            variant_id,
-            message_id: msg_id,
-            priority: Priority::High,
-            payload,
-        });
+        // `W3R2-B2` & `W3R2-P1`: Encode the full `Request` wire frame directly
+        // into one pre-sized buffer so total frame length enforces
+        // `max_frame_size` (preserving exact `FrameTooLarge`) with zero
+        // intermediate payload copy.
+        let mut req_buf = BytesMut::with_capacity(exact_frame_len);
+        let mut enc = EncodeCtx::new(sys);
+        WireFrame::encode_request_in_place(
+            &mut req_buf,
+            &mut enc,
+            Some(ActorId::REGISTRY_SERV),
+            ActorId::REGISTRY_SERV,
+            ExportGeneration::INITIAL,
+            REGISTRY_SERV_PROTOCOL_ID,
+            REGISTRY_SERV_PROTOCOL_VERSION,
+            REGISTRY_SERV_CODEC_ID,
+            msg_id,
+            Priority::High,
+            |dst, ctx| {
+                encode_payload(dst, ctx)?;
+                Ok(variant_id)
+            },
+        )?;
+        let encoded_req = req_buf.freeze();
 
-        let send_res = if let Some(ref conn) = direct_conn {
-            match conn.send_control_frame(&req_frame) {
-                Ok(()) => Ok(()),
-                Err(_) if conn.is_writes_retired() => mgr.send_control_frame_to_peer_session(
-                    peer,
-                    peer_nonce.expect("direct nonce present"),
-                    conn.session_id(),
-                    &req_frame,
-                ),
-                Err(err) => Err(err),
+        if let Some(ref conn) = direct_conn {
+            match conn.send_control_bytes_or_return(encoded_req) {
+                Ok(()) => {}
+                Err((_, returned)) if conn.is_writes_retired() => {
+                    mgr.send_control_bytes_or_routed_session(
+                        sys,
+                        peer,
+                        Some(peer_nonce.expect("direct nonce present")),
+                        conn.session_id(),
+                        returned,
+                    )?;
+                }
+                Err((err, _)) => {
+                    let code = if err == crate::error::SendError::NoRouteToReceivingNode {
+                        ErrorCode::NoRouteToReceivingNode
+                    } else {
+                        ErrorCode::RemoteLinkUnreachable
+                    };
+                    return Err(ActorError::with_message(
+                        code,
+                        format!("failed to send RegistryServ request to {peer}: {err}"),
+                    ));
+                }
             }
         } else {
-            mgr.send_control_frame_or_routed(sys, peer, None, &req_frame)
-        };
-        if let Err(err) = send_res {
-            let code = if err == crate::error::SendError::NoRouteToReceivingNode {
-                ErrorCode::NoRouteToReceivingNode
-            } else {
-                ErrorCode::RemoteLinkUnreachable
-            };
-            return Err(ActorError::with_message(
-                code,
-                format!("failed to send RegistryServ request to {peer}: {err}"),
-            ));
+            mgr.send_control_bytes_or_routed_session(sys, peer, None, None, encoded_req)?;
         }
 
         let reply_bytes = rx.await?;
@@ -851,5 +978,374 @@ mod tests {
                 assert!(slab.remove(id2).is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn w3_b4_registry_serv_borrowed_name_lookup_and_invalid_utf8_rejection() {
+        use crate::config::{ActorSystemConfig, ListenConfig};
+        use crate::id::{ApplicationId, ExportGeneration};
+        use crate::mailbox::Priority;
+        use crate::remote::AdvertisedEndpoint;
+        use crate::remote::frame::RequestFrame;
+        use crate::request::MessageId;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            application_id: ApplicationId::new(310),
+            ..Default::default()
+        })
+        .unwrap();
+        let ep = sys
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+
+        let make_req = |raw_name_bytes: &[u8], trailing: &[u8]| {
+            let mut payload = BytesMut::new();
+            let mut enc = EncodeCtx::new(&sys);
+            Option::<AdvertisedEndpoint>::Some(ep)
+                .wire_encode(&mut payload, &mut enc)
+                .unwrap();
+            crate::codec::wire_buf::put_u32_le(&mut payload, raw_name_bytes.len() as u32);
+            crate::codec::wire_buf::put_bytes(&mut payload, raw_name_bytes);
+            1u64.wire_encode(&mut payload, &mut enc).unwrap();
+            1u32.wire_encode(&mut payload, &mut enc).unwrap();
+            1u16.wire_encode(&mut payload, &mut enc).unwrap();
+            payload.extend_from_slice(trailing);
+            RequestFrame {
+                source_actor: Some(ActorId::REGISTRY_SERV),
+                dest_actor: ActorId::REGISTRY_SERV,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: REGISTRY_SERV_PROTOCOL_ID,
+                protocol_version: REGISTRY_SERV_PROTOCOL_VERSION,
+                codec_id: REGISTRY_SERV_CODEC_ID,
+                variant_id: VARIANT_LOOKUP_NAMED,
+                message_id: MessageId::from_raw(1),
+                priority: Priority::High,
+                payload: payload.freeze(),
+            }
+        };
+
+        // 1. Valid multi-byte UTF-8 name passes borrowed UTF-8 decode and reaches ExportTable.
+        let valid_err = RegistryServ::execute_request(&sys, &make_req("svc_αβγ".as_bytes(), &[]))
+            .expect_err("unknown valid UTF-8 name must return ActorNotExported");
+        assert_eq!(valid_err.code, ErrorCode::ActorNotExported);
+
+        // 2. Invalid UTF-8 bytes are rejected with SerializationFailed before ExportTable lookup.
+        let utf8_err = RegistryServ::execute_request(&sys, &make_req(&[0xFF, 0xFE], &[]))
+            .expect_err("invalid UTF-8 name must fail with SerializationFailed");
+        assert_eq!(utf8_err.code, ErrorCode::SerializationFailed);
+
+        // 3. Trailing bytes after codec_id are rejected with SerializationFailed.
+        let trail_err = RegistryServ::execute_request(&sys, &make_req(b"svc", &[0xAA]))
+            .expect_err("trailing bytes must fail with SerializationFailed");
+        assert_eq!(trail_err.code, ErrorCode::SerializationFailed);
+
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w3r2_b2_remote_lookup_frame_too_large_direct_and_routed_preserves_error_and_link() {
+        use crate::actor::{Actor, Context, HandlerDispatch};
+        use crate::codec::RemoteProtocol;
+        use crate::config::{ActorSystemConfig, ListenConfig};
+        use crate::id::{
+            ApplicationId, CodecId, DeterministicIdentityGenerator, ProtocolId, ProtocolVersion,
+            VariantId,
+        };
+        use crate::protocol::{Payload, Protocol, RequestMessage, stable_protocol_id};
+        use crate::request::promise::RawReplyRoute;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        #[derive(Clone, Debug)]
+        struct PingReq(u32);
+        #[derive(Clone, Debug)]
+        enum MiniProto {
+            Ping(PingReq),
+        }
+        impl Protocol for MiniProto {
+            const WIRE_NAME: &'static str = "raf.test.registry_serv.w3r2_b2";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Ping(PingReq(0)),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+            fn is_request_variant(&self) -> Option<bool> {
+                Some(true)
+            }
+        }
+        impl RequestMessage<MiniProto> for PingReq {
+            type Reply = u32;
+            const VARIANT_ID: VariantId = VariantId::new(1);
+            fn into_protocol(self) -> MiniProto {
+                MiniProto::Ping(self)
+            }
+            fn decode_remote_reply(
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<u32, ActorError> {
+                u32::wire_decode(src, ctx)
+            }
+        }
+        impl RemoteProtocol for MiniProto {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                let Self::Ping(PingReq(v)) = msg;
+                v.wire_encode(dst, ctx)?;
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                variant_id: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                Ok(Self::Ping(PingReq(u32::wire_decode(src, ctx)?)))
+            }
+            fn encode_reply_for_variant(
+                variant_id: VariantId,
+                reply: &dyn std::any::Any,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                reply
+                    .downcast_ref::<u32>()
+                    .ok_or_else(|| ActorError::new(ErrorCode::ProtocolMismatch))?
+                    .wire_encode(dst, ctx)
+            }
+        }
+        struct MiniActor;
+        impl Actor for MiniActor {
+            type Protocol = MiniProto;
+        }
+        impl HandlerDispatch for MiniActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                payload: Payload<MiniProto>,
+                reply: Option<RawReplyRoute>,
+            ) {
+                if let Payload::Owned(MiniProto::Ping(PingReq(v))) = payload
+                    && let Some(r) = reply
+                {
+                    r.deliver(v + 1);
+                }
+            }
+            fn dispatch_async(
+                &mut self,
+                ctx: &mut Context<Self>,
+                payload: Payload<MiniProto>,
+                reply: Option<RawReplyRoute>,
+            ) -> impl std::future::Future<Output = ()> + Send {
+                self.dispatch_sync(ctx, payload, reply);
+                std::future::ready(())
+            }
+        }
+
+        let mk_sys = |node: u64| {
+            let mut cfg = ActorSystemConfig {
+                application_id: ApplicationId::new(311),
+                max_frame_size: 256,
+                max_write_queue_bytes: 64 * 1024,
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            cfg.node_id_generator = Some(Arc::new(DeterministicIdentityGenerator::new(
+                node,
+                node * 100,
+            )));
+            ActorSystem::new(cfg).unwrap()
+        };
+        let srv = mk_sys(1);
+        let relay = mk_sys(2);
+        let cli = mk_sys(3);
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let ep_srv = srv.open(ListenConfig::tcp(lo)).await.unwrap();
+        let ep_relay = relay.open(ListenConfig::tcp(lo)).await.unwrap();
+
+        let actor = srv.spawn_ready(MiniActor).await.unwrap();
+        srv.publish_named("ok_svc", actor.clone(), ep_srv)
+            .await
+            .unwrap();
+
+        // `W3R3-B1`: Listener with 175-byte DNS host -> `wire.encoded_len() = 215`,
+        // direct `ResponseOk` = `8 + 24 + 215 = 247 <= 256`,
+        // routed `ResponseOk` = `247 + 23 = 270 > 256` (must bounce `FrameTooLarge` fast!).
+        let routed_overflow_host =
+            format!("{}.{}.{}", "a".repeat(55), "b".repeat(55), "c".repeat(63));
+        assert_eq!(routed_overflow_host.len(), 175);
+        let ep_long_routed = srv
+            .open(ListenConfig::tcp(lo).with_advertised_host(routed_overflow_host, 0))
+            .await
+            .unwrap();
+        srv.publish_named("long_host_rt", actor.clone(), ep_long_routed)
+            .await
+            .unwrap();
+
+        // Listener with 187-byte DNS host -> `wire.encoded_len() = 227`,
+        // direct `ResponseOk` = `8 + 24 + 227 = 259 > 256` (must bounce compact `FrameTooLarge`!).
+        let direct_overflow_host = format!(
+            "{}.{}.{}.test",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60)
+        );
+        assert_eq!(direct_overflow_host.len(), 187);
+        let ep_long_direct = srv
+            .open(ListenConfig::tcp(lo).with_advertised_host(direct_overflow_host, 0))
+            .await
+            .unwrap();
+        srv.publish_named("long_host_dir", actor, ep_long_direct)
+            .await
+            .unwrap();
+
+        // 1. Direct link: `name` of 200 bytes fits inner payload (< 256 B),
+        //    but full `FrameHeader(8) + RequestFrame(46) + payload(219) = 273 > 256`!
+        //    Must return `FrameTooLarge` (NOT `RemoteLinkUnreachable`) and keep link healthy.
+        let srv_nid = cli.connect(ep_srv.addr).await.unwrap();
+        assert_eq!(srv_nid, srv.node_id());
+        let direct_too_big = "d".repeat(200);
+        let err = cli
+            .remote_lookup::<MiniProto>(srv_nid, &direct_too_big)
+            .await
+            .expect_err("direct oversized lookup must return FrameTooLarge");
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R3-B2`: Lookup name > MAX_COLLECTION_LEN is rejected upfront before pre-allocation.
+        let huge_name = "x".repeat(crate::constants::MAX_COLLECTION_LEN + 1);
+        let huge_err = cli
+            .remote_lookup::<MiniProto>(srv_nid, &huge_name)
+            .await
+            .expect_err("lookup name exceeding MAX_COLLECTION_LEN must return CollectionTooLarge");
+        assert_eq!(huge_err.code, ErrorCode::CollectionTooLarge);
+
+        // `W3R3-B1` (direct): `long_host_rt` fits direct `ResponseOk` (247 <= 256),
+        // while `long_host_dir` overflows direct `ResponseOk` (259 > 256) and bounces fast!
+        let _dir_long_ok = cli
+            .remote_lookup::<MiniProto>(srv_nid, "long_host_rt")
+            .await
+            .expect("175B advertised_host fits direct ResponseOk");
+        let dir_resp_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli.remote_lookup::<MiniProto>(srv_nid, "long_host_dir"),
+        )
+        .await
+        .expect("direct oversized ResponseOk must bounce fast without hanging")
+        .expect_err("direct oversized ResponseOk must return FrameTooLarge");
+        assert_eq!(dir_resp_err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R4-B1` (direct): Valid 170-byte unknown lookup name fits request
+        // (243 <= 256 B), but server `ActorNotExported` message (`222 B`) makes
+        // full `ResponseErr` `262 > 256 B`; stripped retry must deliver
+        // `ActorNotExported` immediately instead of hanging 10s!
+        let long_missing_dir = "n".repeat(170);
+        let missing_dir_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli.remote_lookup::<MiniProto>(srv_nid, &long_missing_dir),
+        )
+        .await
+        .expect("W3R4-B1: direct oversized ResponseErr must strip message and reply fast")
+        .expect_err("unknown 170B name must fail with ActorNotExported");
+        assert_eq!(missing_dir_err.code, ErrorCode::ActorNotExported);
+
+        // Link remains completely healthy and serves normal lookup immediately.
+        let proxy = cli
+            .remote_lookup::<MiniProto>(srv_nid, "ok_svc")
+            .await
+            .unwrap();
+        let reply = cli
+            .async_client()
+            .mail(PingReq(41))
+            .request(&proxy, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(reply, 42);
+        drop(proxy);
+        cli.shutdown().await.unwrap();
+
+        // 2. Routed link (`cli_r -> relay -> srv`):
+        //    `name` of 175 bytes produces direct frame `8 + 46 + (1 + 4 + 175 + 14) = 248 <= 256`,
+        //    but wrapping in `ReservedRouted (+23 B)` produces `271 > 256`!
+        let cli_r = mk_sys(4);
+        let _ = relay.connect(ep_srv.addr).await.unwrap();
+        let relay_nid = cli_r.connect(ep_relay.addr).await.unwrap();
+        cli_r.add_route(srv.node_id(), relay_nid).unwrap();
+        srv.add_route(cli_r.node_id(), relay_nid).unwrap();
+
+        let routed_too_big = "r".repeat(175);
+        let err = cli_r
+            .remote_lookup::<MiniProto>(srv.node_id(), &routed_too_big)
+            .await
+            .expect_err("routed oversized lookup must return FrameTooLarge");
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R3-B1` (routed): `long_host_rt` fits direct `ResponseOk` (247 <= 256),
+        // but wrapping in `ReservedRouted (+23 B = 270 > 256)` must immediately bounce
+        // compact `ResponseErr(FrameTooLarge)` instead of hanging until timeout!
+        let rt_resp_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli_r.remote_lookup::<MiniProto>(srv.node_id(), "long_host_rt"),
+        )
+        .await
+        .expect("W3R3-B1: routed oversized ResponseOk must bounce immediately without hanging")
+        .expect_err("W3R3-B1: routed oversized ResponseOk must return FrameTooLarge");
+        assert_eq!(rt_resp_err.code, ErrorCode::FrameTooLarge);
+
+        // `W3R4-B1` (routed): Valid 150-byte unknown lookup name fits routed
+        // request (`223 + 23 = 246 <= 256 B`), but server `ActorNotExported`
+        // message makes routed `ResponseErr` `242 + 23 = 265 > 256 B`; stripped
+        // retry must deliver `ActorNotExported` immediately!
+        let long_missing_rt = "q".repeat(150);
+        let missing_rt_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            cli_r.remote_lookup::<MiniProto>(srv.node_id(), &long_missing_rt),
+        )
+        .await
+        .expect("W3R4-B1: routed oversized ResponseErr must strip message and reply fast")
+        .expect_err("unknown 150B routed name must fail with ActorNotExported");
+        assert_eq!(missing_rt_err.code, ErrorCode::ActorNotExported);
+
+        // Routed path remains healthy and resolves `ok_svc` cleanly.
+        let routed_proxy = cli_r
+            .remote_lookup::<MiniProto>(srv.node_id(), "ok_svc")
+            .await
+            .unwrap();
+        let r_reply = cli_r
+            .async_client()
+            .mail(PingReq(99))
+            .request(&routed_proxy, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(r_reply, 100);
+
+        drop(routed_proxy);
+        cli_r.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 }

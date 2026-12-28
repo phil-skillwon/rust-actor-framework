@@ -1008,13 +1008,21 @@ impl RemoteManager {
         if matches!(listeners.get(&ep), Some(ListenerSlot::Open(_))) {
             return Some(ep);
         }
-        listeners.iter().find_map(|(&bound, slot)| {
-            (matches!(slot, ListenerSlot::Open(_))
-                && bound.transport == ep.transport
-                && bound.addr.port() == ep.addr.port()
-                && bound.addr.ip().is_unspecified())
-            .then_some(bound)
-        })
+        let mut best: Option<(u8, AdvertisedEndpoint)> = None;
+        for (&bound, slot) in listeners.iter() {
+            if !matches!(slot, ListenerSlot::Open(_)) {
+                continue;
+            }
+            if let Some(prio) = crate::remote::export::wildcard_endpoint_matches(bound, ep) {
+                if prio == 0 {
+                    return Some(bound);
+                }
+                if best.is_none() {
+                    best = Some((prio, bound));
+                }
+            }
+        }
+        best.map(|(_, bound)| bound)
     }
 
     /// Returns `true` iff any peer currently has an in-flight connection
@@ -2156,6 +2164,101 @@ impl RemoteManager {
         }
     }
 
+    /// Sends pre-encoded `SpawnServ` control/response `bytes` to
+    /// `(peer, expected_nonce, expected_session_id)` without intermediate
+    /// copying, preserving `ErrorCode::FrameTooLarge` when wrapping in
+    /// `ReservedRouted` exceeds `max_frame_size` (`CW-B2`).
+    pub(crate) fn send_control_bytes_for_spawn(
+        &self,
+        sys: &ActorSystem,
+        peer: NodeId,
+        expected_nonce: Option<InstanceNonce>,
+        expected_session_id: Option<u64>,
+        allow_routed_fallback: bool,
+        bytes: Bytes,
+    ) -> Result<(), ActorError> {
+        let map_send_err = |err: SendError| {
+            let code = if err == SendError::NoRouteToReceivingNode {
+                ErrorCode::NoRouteToReceivingNode
+            } else {
+                ErrorCode::RemoteLinkUnreachable
+            };
+            ActorError::with_message(
+                code,
+                format!("failed to send SpawnServ control frame to {peer}: {err}"),
+            )
+        };
+        let Some(hop) = self.resolve_direct_or_indirect_hop(sys, peer) else {
+            return Err(map_send_err(if allow_routed_fallback {
+                SendError::NoRouteToReceivingNode
+            } else {
+                SendError::ProxyUnreachable
+            }));
+        };
+        match hop {
+            HopTarget::Direct(conn) => {
+                if expected_nonce.is_some_and(|n| conn.peer_nonce() != n)
+                    || expected_session_id
+                        .is_some_and(|sid| conn.session_id().is_some_and(|cs| cs != sid))
+                {
+                    return Err(map_send_err(SendError::ProxyUnreachable));
+                }
+                match conn.send_control_bytes_or_return(bytes) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                        let sid = expected_session_id.or_else(|| conn.session_id());
+                        if let Some(next) =
+                            self.get_connection_for_session(peer, conn.peer_nonce(), sid)
+                            && next.attempt_id() != conn.attempt_id()
+                        {
+                            return next
+                                .send_control_bytes_or_return(returned)
+                                .map_err(|(e, _)| map_send_err(e));
+                        }
+                        Err(map_send_err(SendError::ProxyUnreachable))
+                    }
+                    Err((e, _)) => Err(map_send_err(e)),
+                }
+            }
+            HopTarget::Indirect(relay_conn) => {
+                if !allow_routed_fallback {
+                    return Err(map_send_err(SendError::ProxyUnreachable));
+                }
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    sys.node_id(),
+                    peer,
+                    sys.config().max_route_hops,
+                    bytes,
+                    sys.config().max_frame_size,
+                )
+                .map_err(|(err, _)| err)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_session(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                            relay_conn.session_id(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| map_send_err(e));
+                        }
+                        Err(map_send_err(SendError::ProxyUnreachable))
+                    }
+                    Err((e, _)) => Err(map_send_err(e)),
+                }
+            }
+        }
+    }
+
     /// Sends a control/response frame either directly to `(peer, expected_nonce, expected_session_id)`
     /// or via a single atomic `resolve_direct_or_indirect_hop` lookup when
     /// `expected_nonce` is `None` (`S59`, `W2R2-P2`, `W2R6-B4`).
@@ -2236,6 +2339,7 @@ impl RemoteManager {
     /// Sends a control/response frame either directly to `(peer, expected_nonce)`
     /// or via a single atomic `resolve_direct_or_indirect_hop` lookup when
     /// `expected_nonce` is `None` (`S59`, `W2R2-P2`).
+    #[cfg(test)]
     pub(crate) fn send_control_frame_or_routed(
         &self,
         sys: &ActorSystem,
@@ -2244,6 +2348,101 @@ impl RemoteManager {
         frame: &WireFrame,
     ) -> Result<(), SendError> {
         self.send_control_frame_or_routed_session(sys, peer, expected_nonce, None, frame)
+    }
+
+    /// Sends a pre-encoded control/response frame (`bytes`) either directly to
+    /// `(peer, expected_nonce, expected_session_id)` or via a single atomic
+    /// `resolve_direct_or_indirect_hop` lookup when `expected_nonce` is `None`
+    /// (`W3R2-B2`, `W3R2-P1`).
+    ///
+    /// Avoids a second wire-frame buffer allocation/copy and preserves
+    /// `ErrorCode::FrameTooLarge` when wrapping in `ReservedRouted` exceeds
+    /// `max_frame_size`.
+    pub(crate) fn send_control_bytes_or_routed_session(
+        &self,
+        sys: &ActorSystem,
+        peer: NodeId,
+        expected_nonce: Option<InstanceNonce>,
+        expected_session_id: Option<u64>,
+        bytes: Bytes,
+    ) -> Result<(), ActorError> {
+        let map_send_err = |err: SendError| {
+            let code = if err == SendError::NoRouteToReceivingNode {
+                ErrorCode::NoRouteToReceivingNode
+            } else {
+                ErrorCode::RemoteLinkUnreachable
+            };
+            ActorError::with_message(
+                code,
+                format!("failed to send control frame to {peer}: {err}"),
+            )
+        };
+        if let Some(nonce) = expected_nonce {
+            return self
+                .send_control_outbound_to_peer_session(
+                    peer,
+                    nonce,
+                    expected_session_id,
+                    OutboundFrame::Contiguous(bytes),
+                )
+                .map_err(map_send_err);
+        }
+        let Some(hop) = self.resolve_direct_or_indirect_hop(sys, peer) else {
+            return Err(ActorError::with_message(
+                ErrorCode::NoRouteToReceivingNode,
+                format!("no active connection or static route to node {peer}"),
+            ));
+        };
+        match hop {
+            HopTarget::Direct(conn) => match conn.send_control_bytes_or_return(bytes) {
+                Ok(()) => Ok(()),
+                Err((SendError::ProxyUnreachable, returned)) if conn.is_writes_retired() => {
+                    if let Some(next) =
+                        self.get_connection_for_session(peer, conn.peer_nonce(), conn.session_id())
+                        && next.attempt_id() != conn.attempt_id()
+                    {
+                        return next
+                            .send_control_bytes_or_return(returned)
+                            .map_err(|(e, _)| map_send_err(e));
+                    }
+                    Err(map_send_err(SendError::ProxyUnreachable))
+                }
+                Err((e, _)) => Err(map_send_err(e)),
+            },
+            HopTarget::Indirect(relay_conn) => {
+                let (_, _, outer_hdr, body_slice) = WireFrame::split_encoded_for_routed(
+                    sys.node_id(),
+                    peer,
+                    sys.config().max_route_hops,
+                    bytes,
+                    sys.config().max_frame_size,
+                )
+                .map_err(|(err, _)| err)?;
+                let outbound = OutboundFrame::Routed {
+                    header: outer_hdr,
+                    payload: body_slice,
+                };
+                match relay_conn.send_control_outbound_or_return(outbound) {
+                    Ok(()) => Ok(()),
+                    Err((SendError::ProxyUnreachable, returned))
+                        if relay_conn.is_writes_retired() =>
+                    {
+                        if let Some(next) = self.get_connection_for_session(
+                            relay_conn.peer_node_id(),
+                            relay_conn.peer_nonce(),
+                            relay_conn.session_id(),
+                        ) && next.attempt_id() != relay_conn.attempt_id()
+                        {
+                            return next
+                                .send_control_outbound_or_return(returned)
+                                .map_err(|(e, _)| map_send_err(e));
+                        }
+                        Err(map_send_err(SendError::ProxyUnreachable))
+                    }
+                    Err((e, _)) => Err(map_send_err(e)),
+                }
+            }
+        }
     }
 
     /// System-free fallback used by `ExportTable` lifecycle hooks to deliver
@@ -4047,19 +4246,50 @@ impl RemoteManager {
                         return;
                     }
                     if let Some(dest_actor) = req.source_actor {
-                        let _ = self.send_control_frame_or_routed_session(
-                            sys,
-                            peer,
-                            peer_nonce,
-                            ingress_session_id,
-                            &WireFrame::ResponseErr(ResponseErrFrame {
+                        let stripped_code = match &err {
+                            RequestError::Failed(ae) if ae.message.is_some() => Some(ae.code),
+                            _ => None,
+                        };
+                        let frame = WireFrame::ResponseErr(ResponseErrFrame {
+                            source_actor: Some(req.dest_actor),
+                            dest_actor,
+                            message_id: req.message_id,
+                            priority: req.priority,
+                            error: err,
+                        });
+                        // `CW-B1`: Symmetric with `RemoteReplySink::send_err`
+                        // (`W2R2-B17`) and `RegistryServ`/`SpawnServ` (`W3R4-B1`):
+                        // if a decode/protocol error carries an oversized
+                        // diagnostic message exceeding `max_frame_size` (or
+                        // `max_frame_size - 23` routed), retry once with the
+                        // diagnostic text stripped so the requester fails fast
+                        // instead of hanging until request timeout.
+                        if self
+                            .send_control_frame_or_routed_session(
+                                sys,
+                                peer,
+                                peer_nonce,
+                                ingress_session_id,
+                                &frame,
+                            )
+                            .is_err()
+                            && let Some(code) = stripped_code
+                        {
+                            let stripped = WireFrame::ResponseErr(ResponseErrFrame {
                                 source_actor: Some(req.dest_actor),
                                 dest_actor,
                                 message_id: req.message_id,
                                 priority: req.priority,
-                                error: err,
-                            }),
-                        );
+                                error: RequestError::Failed(ActorError::new(code)),
+                            });
+                            let _ = self.send_control_frame_or_routed_session(
+                                sys,
+                                peer,
+                                peer_nonce,
+                                ingress_session_id,
+                                &stripped,
+                            );
+                        }
                     }
                 };
 
@@ -6377,6 +6607,10 @@ impl RemoteManager {
 
                 let removed_rec = peers.remove(&peer_node_id).expect("verified present");
                 let closed_nonce = removed_rec.peer_nonce;
+                // `REM-B12` symmetry with `Phase1Action::ReapOld`: atomically
+                // seal `removed_rec.active` closed BEFORE draining waiters
+                // while still holding `peers.write()` (waking strictly outside!).
+                let closed_active = removed_rec.active.seal_closed_atomic();
                 // `S1-1` & `W2R6-B2`: Immediately close all retired draining
                 // handles BEFORE removing & sealing proxies while still holding
                 // `peers.write()`!
@@ -6431,6 +6665,7 @@ impl RemoteManager {
                 Some((
                     reap_guard,
                     removed_rec.active,
+                    closed_active,
                     closed_nonce,
                     draining_entries,
                     closed_draining_handles,
@@ -6450,6 +6685,7 @@ impl RemoteManager {
         if let Some((
             _reap_guard,
             removed_active,
+            closed_active,
             closed_nonce,
             draining_entries,
             closed_draining_handles,
@@ -6461,8 +6697,11 @@ impl RemoteManager {
             routed_teardowns,
         )) = snapshot
         {
-            // `W2R10-B1`: Drop `removed_active` and wake all atomically-sealed
+            // `W2R10-B1`: Wake & drop `removed_active` and all atomically-sealed
             // retired draining handles strictly outside `peers.write()`!
+            if closed_active {
+                removed_active.notify_closed_waiters();
+            }
             drop(removed_active);
             for c in closed_draining_handles {
                 c.notify_closed_waiters();
@@ -12963,5 +13202,235 @@ mod tests {
         drop(proxy_routed);
         conn_live.close();
         sys_a.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cw_b1_inbound_request_bounce_err_strips_oversized_diagnostic_direct_and_routed() {
+        use crate::actor::{Actor, Context, HandlerDispatch};
+        use crate::codec::{DecodeCtx, EncodeCtx, RemoteProtocol, WireDecode, WireEncode};
+        use crate::config::{ActorSystemConfig, ListenConfig};
+        use crate::id::{
+            ApplicationId, CodecId, DeterministicIdentityGenerator, ProtocolId, ProtocolVersion,
+            VariantId,
+        };
+        use crate::protocol::{Payload, Protocol, RequestMessage, stable_protocol_id};
+        use crate::request::promise::RawReplyRoute;
+        use bytes::BytesMut;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        #[derive(Clone, Debug)]
+        struct ProbeReq(u32);
+        #[derive(Clone, Debug)]
+        enum BounceProto {
+            Probe(ProbeReq),
+        }
+        impl Protocol for BounceProto {
+            const WIRE_NAME: &'static str = "raf.test.manager.cw_b1.bounce";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Probe(ProbeReq(0)),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+            fn is_request_variant(&self) -> Option<bool> {
+                Some(true)
+            }
+        }
+        impl RequestMessage<BounceProto> for ProbeReq {
+            type Reply = u32;
+            const VARIANT_ID: VariantId = VariantId::new(1);
+            fn into_protocol(self) -> BounceProto {
+                BounceProto::Probe(self)
+            }
+            fn decode_remote_reply(
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<u32, ActorError> {
+                u32::wire_decode(src, ctx)
+            }
+        }
+        impl RemoteProtocol for BounceProto {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                let Self::Probe(ProbeReq(v)) = msg;
+                v.wire_encode(dst, ctx)?;
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                variant_id: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                let v = u32::wire_decode(src, ctx)?;
+                if v == 999 {
+                    // Simulate a custom decoder returning a diagnostic error far
+                    // exceeding `max_frame_size = 256`.
+                    return Err(ActorError::with_message(
+                        ErrorCode::SerializationFailed,
+                        "D".repeat(400),
+                    ));
+                }
+                Ok(Self::Probe(ProbeReq(v)))
+            }
+            fn encode_reply_for_variant(
+                variant_id: VariantId,
+                reply: &dyn std::any::Any,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                if variant_id != VariantId::new(1) {
+                    return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                }
+                reply
+                    .downcast_ref::<u32>()
+                    .ok_or_else(|| ActorError::new(ErrorCode::ProtocolMismatch))?
+                    .wire_encode(dst, ctx)
+            }
+        }
+
+        struct BounceActor;
+        impl Actor for BounceActor {
+            type Protocol = BounceProto;
+        }
+        impl HandlerDispatch for BounceActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                payload: Payload<BounceProto>,
+                reply: Option<RawReplyRoute>,
+            ) {
+                if let Payload::Owned(BounceProto::Probe(ProbeReq(v))) = payload
+                    && let Some(r) = reply
+                {
+                    r.deliver(v + 10);
+                }
+            }
+            fn dispatch_async(
+                &mut self,
+                ctx: &mut Context<Self>,
+                payload: Payload<BounceProto>,
+                reply: Option<RawReplyRoute>,
+            ) -> impl std::future::Future<Output = ()> + Send {
+                self.dispatch_sync(ctx, payload, reply);
+                std::future::ready(())
+            }
+        }
+
+        let mk_sys = |node: u64| {
+            let mut cfg = ActorSystemConfig {
+                application_id: ApplicationId::new(411),
+                max_frame_size: 256,
+                max_write_queue_bytes: 64 * 1024,
+                allow_indirect_routing: true,
+                ..Default::default()
+            };
+            cfg.node_id_generator = Some(Arc::new(DeterministicIdentityGenerator::new(
+                node,
+                node * 100,
+            )));
+            ActorSystem::new(cfg).unwrap()
+        };
+        let srv = mk_sys(1);
+        let relay = mk_sys(2);
+        let cli_dir = mk_sys(3);
+        let cli_rt = mk_sys(4);
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let ep_srv = srv.open(ListenConfig::tcp(lo)).await.unwrap();
+        let ep_relay = relay.open(ListenConfig::tcp(lo)).await.unwrap();
+
+        let actor = srv.spawn_ready(BounceActor).await.unwrap();
+        srv.publish_named("bounce_svc", actor, ep_srv)
+            .await
+            .unwrap();
+
+        // 1. Direct link: 400B decode error under `max_frame_size = 256` must
+        //    strip diagnostic text and return `Failed(SerializationFailed)` fast!
+        let srv_nid = cli_dir.connect(ep_srv.addr).await.unwrap();
+        let proxy_dir = cli_dir
+            .remote_lookup::<BounceProto>(srv_nid, "bounce_svc")
+            .await
+            .unwrap();
+        let err_dir = cli_dir
+            .async_client()
+            .mail(ProbeReq(999))
+            .request(&proxy_dir, Duration::from_secs(2))
+            .await
+            .expect_err("CW-B1: direct oversized decode bounce must fail fast");
+        assert!(
+            matches!(
+                err_dir,
+                RequestError::Failed(ref ae) if ae.code == ErrorCode::SerializationFailed
+            ),
+            "expected Failed(SerializationFailed), got {err_dir:?}"
+        );
+        // Link stays healthy for subsequent valid RPCs.
+        assert_eq!(
+            cli_dir
+                .async_client()
+                .mail(ProbeReq(5))
+                .request(&proxy_dir, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            15
+        );
+
+        // 2. Routed link (`cli_rt -> relay -> srv`): same 400B decode error must
+        //    strip diagnostic text and return `Failed(SerializationFailed)` fast!
+        let _ = relay.connect(ep_srv.addr).await.unwrap();
+        let relay_nid = cli_rt.connect(ep_relay.addr).await.unwrap();
+        cli_rt.add_route(srv.node_id(), relay_nid).unwrap();
+        srv.add_route(cli_rt.node_id(), relay_nid).unwrap();
+
+        let proxy_rt = cli_rt
+            .remote_lookup::<BounceProto>(srv.node_id(), "bounce_svc")
+            .await
+            .unwrap();
+        let err_rt = cli_rt
+            .async_client()
+            .mail(ProbeReq(999))
+            .request(&proxy_rt, Duration::from_secs(2))
+            .await
+            .expect_err("CW-B1: routed oversized decode bounce must fail fast");
+        assert!(
+            matches!(
+                err_rt,
+                RequestError::Failed(ref ae) if ae.code == ErrorCode::SerializationFailed
+            ),
+            "expected Failed(SerializationFailed), got {err_rt:?}"
+        );
+        assert_eq!(
+            cli_rt
+                .async_client()
+                .mail(ProbeReq(7))
+                .request(&proxy_rt, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            17
+        );
+
+        drop(proxy_dir);
+        drop(proxy_rt);
+        cli_dir.shutdown().await.unwrap();
+        cli_rt.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 }

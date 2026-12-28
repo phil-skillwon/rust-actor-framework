@@ -432,14 +432,23 @@ impl RegistryServ {
             }
             VARIANT_LOOKUP_NAMED => {
                 let endpoint = Option::<AdvertisedEndpoint>::wire_decode(&mut src, &mut dec)?;
-                let name = String::wire_decode(&mut src, &mut dec)?;
+                // Borrow `&str` directly from the wire buffer without allocating a temporary `String` (`W3-B4`).
+                let name_len = crate::codec::wire_buf::get_u32_le(&mut src)? as usize;
+                dec.check_collection_len(name_len, src.len(), 1)?;
+                let name_raw = crate::codec::wire_buf::take_slice(&mut src, name_len)?;
+                let name = crate::codec::wire_buf::validate_utf8(name_raw).map_err(|e| {
+                    ActorError::with_message(
+                        ErrorCode::SerializationFailed,
+                        format!("invalid UTF-8 in RegistryServ name: {e}"),
+                    )
+                })?;
                 let proto_id = ProtocolId::new(u64::wire_decode(&mut src, &mut dec)?);
                 let proto_ver = ProtocolVersion::new(u32::wire_decode(&mut src, &mut dec)?);
                 let codec_id = CodecId::new(u16::wire_decode(&mut src, &mut dec)?);
                 if !src.is_empty() {
                     return Err(ActorError::new(ErrorCode::SerializationFailed));
                 }
-                export_table.lookup_named(endpoint, &name, proto_id, proto_ver, codec_id)?
+                export_table.lookup_named(endpoint, name, proto_id, proto_ver, codec_id)?
             }
             other => {
                 return Err(ActorError::with_message(
@@ -851,5 +860,72 @@ mod tests {
                 assert!(slab.remove(id2).is_some());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn w3_b4_registry_serv_borrowed_name_lookup_and_invalid_utf8_rejection() {
+        use crate::config::{ActorSystemConfig, ListenConfig};
+        use crate::id::{ApplicationId, ExportGeneration};
+        use crate::mailbox::Priority;
+        use crate::remote::AdvertisedEndpoint;
+        use crate::remote::frame::RequestFrame;
+        use crate::request::MessageId;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let sys = ActorSystem::new(ActorSystemConfig {
+            application_id: ApplicationId::new(310),
+            ..Default::default()
+        })
+        .unwrap();
+        let ep = sys
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+
+        let make_req = |raw_name_bytes: &[u8], trailing: &[u8]| {
+            let mut payload = BytesMut::new();
+            let mut enc = EncodeCtx::new(&sys);
+            Option::<AdvertisedEndpoint>::Some(ep)
+                .wire_encode(&mut payload, &mut enc)
+                .unwrap();
+            crate::codec::wire_buf::put_u32_le(&mut payload, raw_name_bytes.len() as u32);
+            crate::codec::wire_buf::put_bytes(&mut payload, raw_name_bytes);
+            1u64.wire_encode(&mut payload, &mut enc).unwrap();
+            1u32.wire_encode(&mut payload, &mut enc).unwrap();
+            1u16.wire_encode(&mut payload, &mut enc).unwrap();
+            payload.extend_from_slice(trailing);
+            RequestFrame {
+                source_actor: Some(ActorId::REGISTRY_SERV),
+                dest_actor: ActorId::REGISTRY_SERV,
+                export_gen: ExportGeneration::INITIAL,
+                protocol_id: REGISTRY_SERV_PROTOCOL_ID,
+                protocol_version: REGISTRY_SERV_PROTOCOL_VERSION,
+                codec_id: REGISTRY_SERV_CODEC_ID,
+                variant_id: VARIANT_LOOKUP_NAMED,
+                message_id: MessageId::from_raw(1),
+                priority: Priority::High,
+                payload: payload.freeze(),
+            }
+        };
+
+        // 1. Valid multi-byte UTF-8 name passes borrowed UTF-8 decode and reaches ExportTable.
+        let valid_err = RegistryServ::execute_request(&sys, &make_req("svc_αβγ".as_bytes(), &[]))
+            .expect_err("unknown valid UTF-8 name must return ActorNotExported");
+        assert_eq!(valid_err.code, ErrorCode::ActorNotExported);
+
+        // 2. Invalid UTF-8 bytes are rejected with SerializationFailed before ExportTable lookup.
+        let utf8_err = RegistryServ::execute_request(&sys, &make_req(&[0xFF, 0xFE], &[]))
+            .expect_err("invalid UTF-8 name must fail with SerializationFailed");
+        assert_eq!(utf8_err.code, ErrorCode::SerializationFailed);
+
+        // 3. Trailing bytes after codec_id are rejected with SerializationFailed.
+        let trail_err = RegistryServ::execute_request(&sys, &make_req(b"svc", &[0xAA]))
+            .expect_err("trailing bytes must fail with SerializationFailed");
+        assert_eq!(trail_err.code, ErrorCode::SerializationFailed);
+
+        sys.shutdown().await.unwrap();
     }
 }

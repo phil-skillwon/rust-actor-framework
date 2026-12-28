@@ -1008,13 +1008,21 @@ impl RemoteManager {
         if matches!(listeners.get(&ep), Some(ListenerSlot::Open(_))) {
             return Some(ep);
         }
-        listeners.iter().find_map(|(&bound, slot)| {
-            (matches!(slot, ListenerSlot::Open(_))
-                && bound.transport == ep.transport
-                && bound.addr.port() == ep.addr.port()
-                && bound.addr.ip().is_unspecified())
-            .then_some(bound)
-        })
+        let mut best: Option<(u8, AdvertisedEndpoint)> = None;
+        for (&bound, slot) in listeners.iter() {
+            if !matches!(slot, ListenerSlot::Open(_)) {
+                continue;
+            }
+            if let Some(prio) = crate::remote::export::wildcard_endpoint_matches(bound, ep) {
+                if prio == 0 {
+                    return Some(bound);
+                }
+                if best.is_none() {
+                    best = Some((prio, bound));
+                }
+            }
+        }
+        best.map(|(_, bound)| bound)
     }
 
     /// Returns `true` iff any peer currently has an in-flight connection
@@ -6377,6 +6385,10 @@ impl RemoteManager {
 
                 let removed_rec = peers.remove(&peer_node_id).expect("verified present");
                 let closed_nonce = removed_rec.peer_nonce;
+                // `REM-B12` symmetry with `Phase1Action::ReapOld`: atomically
+                // seal `removed_rec.active` closed BEFORE draining waiters
+                // while still holding `peers.write()` (waking strictly outside!).
+                let closed_active = removed_rec.active.seal_closed_atomic();
                 // `S1-1` & `W2R6-B2`: Immediately close all retired draining
                 // handles BEFORE removing & sealing proxies while still holding
                 // `peers.write()`!
@@ -6431,6 +6443,7 @@ impl RemoteManager {
                 Some((
                     reap_guard,
                     removed_rec.active,
+                    closed_active,
                     closed_nonce,
                     draining_entries,
                     closed_draining_handles,
@@ -6450,6 +6463,7 @@ impl RemoteManager {
         if let Some((
             _reap_guard,
             removed_active,
+            closed_active,
             closed_nonce,
             draining_entries,
             closed_draining_handles,
@@ -6461,8 +6475,11 @@ impl RemoteManager {
             routed_teardowns,
         )) = snapshot
         {
-            // `W2R10-B1`: Drop `removed_active` and wake all atomically-sealed
+            // `W2R10-B1`: Wake & drop `removed_active` and all atomically-sealed
             // retired draining handles strictly outside `peers.write()`!
+            if closed_active {
+                removed_active.notify_closed_waiters();
+            }
             drop(removed_active);
             for c in closed_draining_handles {
                 c.notify_closed_waiters();

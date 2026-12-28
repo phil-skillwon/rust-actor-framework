@@ -21,7 +21,7 @@
 //!   transitions the spawned actor to independent lifecycle.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -89,6 +89,57 @@ pub struct SpawnedInstance {
 /// whose `Protocol: RemoteProtocol`. For dedicated OS-thread `BlockingActor`s,
 /// wrap the constructed actor in [`BlockingFactoryActor`] (or use
 /// [`ActorSystem::register_blocking_factory`]).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::time::Duration;
+/// use raf::config::{ActorSystemConfig, FactoryOptions};
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug, raf::WireCodec)]
+/// struct GetSeed;
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doctest.remote_spawnable.seed", codec = "raf_binary", remote)]
+/// enum SeedProto {
+///     #[request(reply = u64)]
+///     Get(GetSeed),
+/// }
+///
+/// struct SeedActor(u64);
+/// impl Actor for SeedActor {
+///     type Protocol = SeedProto;
+/// }
+/// impl SeedProtoHandler for SeedActor {
+///     fn handle_get(&mut self, _ctx: &mut Context<Self>, _req: GetSeed) -> u64 {
+///         self.0
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default())?;
+/// sys.register_factory("seed", |seed: u64| Ok(SeedActor(seed)), FactoryOptions::default())?;
+/// let actor = sys.block_on(sys.remote_spawn::<u64, SeedProto>(
+///     sys.node_id(),
+///     "seed",
+///     42u64,
+///     Duration::from_secs(2),
+/// ))?;
+/// let got = sys.block_on(
+///     sys.async_client()
+///         .mail(GetSeed)
+///         .request(&actor, Duration::from_secs(2)),
+/// )?;
+/// assert_eq!(got, 42);
+/// drop(actor);
+/// sys.shutdown_blocking()?;
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub trait RemoteSpawnable: Send + Sized + 'static {
     /// Remote protocol implemented by the spawned actor.
     type Protocol: RemoteProtocol;
@@ -157,6 +208,68 @@ where
 /// Wrapper allowing any [`BlockingActor`] (whose `Protocol: RemoteProtocol`)
 /// to be returned from [`ActorSystem::register_factory`] with
 /// `FactoryOptions { execution: FactoryExecution::Blocking, .. }`.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "macros")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::time::Duration;
+/// use raf::config::{ActorSystemConfig, FactoryExecution, FactoryOptions};
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug, raf::WireCodec)]
+/// struct Double(i64);
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doctest.blocking_factory.worker", codec = "raf_binary", remote)]
+/// enum BlockingWorkerProto {
+///     #[request(reply = i64)]
+///     Double(Double),
+/// }
+///
+/// struct BlockingWorker(i64);
+/// impl BlockingActor for BlockingWorker {
+///     type Protocol = BlockingWorkerProto;
+///     fn run(&mut self, ctx: &mut BlockingCtx<Self>) {
+///         while let BlockingEvent::Message(msg) = ctx.receive() {
+///             match msg {
+///                 BlockingWorkerProtoBlockingMessage::Double(Double(x), promise) => {
+///                     promise.deliver(x * 2 + self.0);
+///                 }
+///             }
+///         }
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default())?;
+/// sys.register_factory(
+///     "blocking_worker",
+///     |bias: i64| Ok(BlockingFactoryActor(BlockingWorker(bias))),
+///     FactoryOptions {
+///         execution: FactoryExecution::Blocking,
+///         ..FactoryOptions::default()
+///     },
+/// )?;
+/// let actor = sys.block_on(sys.remote_spawn::<i64, BlockingWorkerProto>(
+///     sys.node_id(),
+///     "blocking_worker",
+///     1i64,
+///     Duration::from_secs(2),
+/// ))?;
+/// let ans = sys.block_on(
+///     sys.async_client()
+///         .mail(Double(20))
+///         .request(&actor, Duration::from_secs(2)),
+/// )?;
+/// assert_eq!(ans, 41);
+/// drop(actor);
+/// sys.shutdown_blocking()?;
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct BlockingFactoryActor<A: BlockingActor>(pub A);
 
 impl<A> RemoteSpawnable for BlockingFactoryActor<A>
@@ -214,7 +327,7 @@ where
 // ── FactoryRegistry ──────────────────────────────────────────────────────────
 
 type ErasedFactoryFn =
-    Arc<dyn Fn(&ActorSystem, &[u8]) -> Result<SpawnedInstance, ActorError> + Send + Sync + 'static>;
+    Arc<dyn Fn(&ActorSystem, Bytes) -> Result<SpawnedInstance, ActorError> + Send + Sync + 'static>;
 
 #[derive(Clone)]
 struct RegisteredFactory {
@@ -288,17 +401,23 @@ impl FactoryRegistry {
         }
 
         let factory = Arc::new(factory);
-        let spawn_fn: ErasedFactoryFn = Arc::new(move |sys: &ActorSystem, raw_args: &[u8]| {
-            let mut src = raw_args;
-            let mut dec = DecodeCtx::new(sys);
-            let args = Args::decode_spawn_args(&mut src, &mut dec)?;
-            if !src.is_empty() {
-                return Err(ActorError::with_message(
-                    ErrorCode::SerializationFailed,
-                    format!("trailing {} bytes in remote_spawn arguments", src.len()),
-                ));
-            }
-            let actor = match catch_unwind(AssertUnwindSafe(|| (factory)(args))) {
+        let spawn_fn: ErasedFactoryFn = Arc::new(move |sys: &ActorSystem, raw_args: Bytes| {
+            // `REM-P5` & `REM-B20`: Attach `raw_args` as zero-copy backing buffer
+            // so `Bytes` fields inside `Args` slice in O(1), and wrap BOTH user
+            // `Args::decode_spawn_args` AND `(factory)(args)` inside `catch_unwind`
+            // so panicking user decoders fail cleanly without crashing the coordinator.
+            let actor = match catch_unwind(AssertUnwindSafe(|| {
+                let mut src: &[u8] = &raw_args;
+                let mut dec = DecodeCtx::new(sys).with_backing_bytes(raw_args.clone());
+                let args = Args::decode_spawn_args(&mut src, &mut dec)?;
+                if !src.is_empty() {
+                    return Err(ActorError::with_message(
+                        ErrorCode::SerializationFailed,
+                        format!("trailing {} bytes in remote_spawn arguments", src.len()),
+                    ));
+                }
+                (factory)(args)
+            })) {
                 Ok(Ok(a)) => a,
                 Ok(Err(err)) => return Err(err),
                 Err(payload) => {
@@ -422,10 +541,23 @@ struct SpawnSignature {
 
 struct SpawnEntry {
     signature: Option<SpawnSignature>,
+    /// Monotonic sequence assigned when this entry transitions into a terminal
+    /// state (`Completed` / `Cancelled` / `Failed`), linking it to FIFO
+    /// expiration/eviction entries in `global_terminals` and `peer_terminals` (`REM-P5`).
+    terminal_seq: Option<u64>,
     state: SpawnEntryState,
 }
 
-type DuplicateSpawnWaiter = (Option<ActorId>, crate::request::MessageId, Priority);
+/// Coalesced duplicate waiter carrying its own routing/session identity so a
+/// same-nonce reconnect duplicate is never misrouted via a dead predecessor
+/// session (`W3-B3`).
+struct DuplicateSpawnWaiter {
+    source_actor: Option<ActorId>,
+    message_id: crate::request::MessageId,
+    priority: Priority,
+    ingress_session_id: Option<u64>,
+    allow_routed_reply: bool,
+}
 
 enum SpawnEntryState {
     Initializing {
@@ -467,7 +599,7 @@ impl SpawnEntryState {
 }
 
 struct ParsedSpawnRequest {
-    factory_name: String,
+    factory_name: Arc<str>,
     target_endpoint: Option<AdvertisedEndpoint>,
     args_pid: ProtocolId,
     args_ver: ProtocolVersion,
@@ -480,12 +612,189 @@ struct ParsedSpawnRequest {
     requester_nonce: Option<InstanceNonce>,
 }
 
-/// Sealed table state for `SpawnServ` entries (`S3-7`): `clear_all()` sets
-/// `closed = true` so late inbound/coordinator paths can never re-insert
-/// entries after `ActorSystem::shutdown()`.
+/// Sealed table state for `SpawnServ` entries (`S3-7`, `REM-P5`):
+/// - `clear_all()` sets `closed = true` so late inbound/coordinator paths can
+///   never re-insert entries after `ActorSystem::shutdown()`.
+/// - `global_terminals` and `peer_terminals` store monotonically ordered
+///   terminal tombstones for amortized `O(1)` TTL expiry and eviction with
+///   zero per-spawn `Vec` allocation or full-map scan on the reader thread.
 struct SpawnEntriesState {
     closed: bool,
+    next_terminal_seq: u64,
     map: HashMap<SpawnKey, SpawnEntry>,
+    peer_counts: HashMap<NodeId, usize>,
+    global_terminals: VecDeque<(Instant, u64, SpawnKey)>,
+    peer_terminals: HashMap<NodeId, VecDeque<(Instant, u64, SpawnKey)>>,
+}
+
+impl SpawnEntriesState {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            next_terminal_seq: 0,
+            map: HashMap::new(),
+            peer_counts: HashMap::new(),
+            global_terminals: VecDeque::new(),
+            peer_terminals: HashMap::new(),
+        }
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: SpawnKey,
+        signature: Option<SpawnSignature>,
+        state: SpawnEntryState,
+    ) {
+        let terminal_seq = state.terminal_finished_at().map(|ts| {
+            self.next_terminal_seq = self.next_terminal_seq.wrapping_add(1).max(1);
+            let seq = self.next_terminal_seq;
+            self.global_terminals.push_back((ts, seq, key));
+            self.peer_terminals
+                .entry(key.peer)
+                .or_default()
+                .push_back((ts, seq, key));
+            seq
+        });
+        let existed = self
+            .map
+            .insert(
+                key,
+                SpawnEntry {
+                    signature,
+                    terminal_seq,
+                    state,
+                },
+            )
+            .is_some();
+        if !existed {
+            *self.peer_counts.entry(key.peer).or_insert(0) += 1;
+        }
+    }
+
+    fn remove_entry(&mut self, key: &SpawnKey) -> Option<SpawnEntry> {
+        let removed = self.map.remove(key)?;
+        if let Some(cnt) = self.peer_counts.get_mut(&key.peer) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.peer_counts.remove(&key.peer);
+                self.peer_terminals.remove(&key.peer);
+            }
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    fn is_live_terminal(&self, key: &SpawnKey, seq: u64) -> bool {
+        self.map
+            .get(key)
+            .is_some_and(|e| e.terminal_seq == Some(seq))
+    }
+
+    fn sweep_expired(&mut self, now: Instant, ttl: Duration) {
+        while let Some(&(ts, seq, key)) = self.global_terminals.front() {
+            if !self.is_live_terminal(&key, seq) {
+                self.global_terminals.pop_front();
+                continue;
+            }
+            if now.saturating_duration_since(ts) >= ttl {
+                self.global_terminals.pop_front();
+                let _ = self.remove_entry(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn evict_one_for_peer(&mut self, peer: NodeId) -> bool {
+        loop {
+            let next = self
+                .peer_terminals
+                .get_mut(&peer)
+                .and_then(VecDeque::pop_front);
+            let Some((_, seq, key)) = next else {
+                self.peer_terminals.remove(&peer);
+                return false;
+            };
+            if self.is_live_terminal(&key, seq) {
+                let _ = self.remove_entry(&key);
+                return true;
+            }
+        }
+    }
+
+    fn evict_one_global(&mut self) -> bool {
+        while let Some((_, seq, key)) = self.global_terminals.pop_front() {
+            if self.is_live_terminal(&key, seq) {
+                let _ = self.remove_entry(&key);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compact_queues_if_bloated(&mut self, peer: NodeId, max_total: usize, per_peer_cap: usize) {
+        let global_limit = max_total.saturating_mul(2).saturating_add(32);
+        if self.global_terminals.len() > global_limit {
+            let map = &self.map;
+            self.global_terminals
+                .retain(|(_, seq, k)| map.get(k).is_some_and(|e| e.terminal_seq == Some(*seq)));
+            if self.global_terminals.capacity() > global_limit.saturating_mul(2) {
+                self.global_terminals.shrink_to_fit();
+            }
+        }
+        let peer_limit = per_peer_cap.saturating_mul(2).saturating_add(16);
+        if let Some(pq) = self.peer_terminals.get_mut(&peer)
+            && pq.len() > peer_limit
+        {
+            let map = &self.map;
+            pq.retain(|(_, seq, k)| map.get(k).is_some_and(|e| e.terminal_seq == Some(*seq)));
+            if pq.is_empty() {
+                self.peer_terminals.remove(&peer);
+            } else if pq.capacity() > peer_limit.saturating_mul(2) {
+                pq.shrink_to_fit();
+            }
+        }
+    }
+
+    fn sweep_and_make_room(
+        &mut self,
+        peer: NodeId,
+        cfg: &crate::config::ActorSystemConfig,
+    ) -> bool {
+        let now = Instant::now();
+        let ttl = cfg.remote_spawn_tombstone_ttl;
+        let max_total = cfg.remote_spawn_max_tombstones;
+        let per_peer_cap = (max_total / 4).max(16).min(max_total);
+
+        self.sweep_expired(now, ttl);
+
+        while self.peer_counts.get(&peer).copied().unwrap_or(0) >= per_peer_cap {
+            if !self.evict_one_for_peer(peer) {
+                return false;
+            }
+        }
+        while self.map.len() >= max_total {
+            if !self.evict_one_global() {
+                return false;
+            }
+        }
+        self.compact_queues_if_bloated(peer, max_total, per_peer_cap);
+        true
+    }
+
+    fn clear_and_seal(&mut self) {
+        self.closed = true;
+        self.map.clear();
+        self.peer_counts.clear();
+        self.global_terminals.clear();
+        self.peer_terminals.clear();
+        if self.map.capacity() > 64 {
+            self.map.shrink_to_fit();
+        }
+        if self.global_terminals.capacity() > 64 {
+            self.global_terminals.shrink_to_fit();
+        }
+    }
 }
 
 /// Built-in reserved system service `SpawnServ (ActorId = 2)` implementing the
@@ -499,10 +808,7 @@ impl SpawnServ {
     pub(crate) fn new() -> Self {
         Self {
             factories: FactoryRegistry::new(),
-            entries: Arc::new(Mutex::new(SpawnEntriesState {
-                closed: false,
-                map: HashMap::new(),
-            })),
+            entries: Arc::new(Mutex::new(SpawnEntriesState::new())),
         }
     }
 
@@ -590,31 +896,29 @@ impl SpawnServ {
             if state.closed {
                 return;
             }
-            let map = &mut state.map;
-            let Some(entry) = map.get_mut(&key) else {
+            if let Some(entry) = state.map.get_mut(&key) {
+                match &mut entry.state {
+                    SpawnEntryState::Initializing { cancel_tx, .. }
+                    | SpawnEntryState::ResponsePending { cancel_tx, .. } => Some(cancel_tx.clone()),
+                    SpawnEntryState::Completed { .. }
+                    | SpawnEntryState::Cancelled { .. }
+                    | SpawnEntryState::Failed { .. } => None,
+                }
+            } else {
                 // Record a short Cancelled tombstone so a racing late duplicate
                 // Request for the exact same `(peer, peer_nonce, spawn_id)`
                 // does NOT start a fresh spawn!
-                if self.sweep_and_make_room_locked(map, peer, sys.config()) {
-                    map.insert(
+                if state.sweep_and_make_room(peer, sys.config()) {
+                    state.insert_entry(
                         key,
-                        SpawnEntry {
-                            signature: None,
-                            state: SpawnEntryState::Cancelled {
-                                error: cancel_err,
-                                finished_at: Instant::now(),
-                            },
+                        None,
+                        SpawnEntryState::Cancelled {
+                            error: cancel_err,
+                            finished_at: Instant::now(),
                         },
                     );
                 }
                 return;
-            };
-            match &mut entry.state {
-                SpawnEntryState::Initializing { cancel_tx, .. }
-                | SpawnEntryState::ResponsePending { cancel_tx, .. } => Some(cancel_tx.clone()),
-                SpawnEntryState::Completed { .. }
-                | SpawnEntryState::Cancelled { .. }
-                | SpawnEntryState::Failed { .. } => None,
             }
         };
 
@@ -684,7 +988,7 @@ impl SpawnServ {
         }
 
         // Network boundary (SPEC §15.1): node MUST have an open listening endpoint!
-        let parsed = match Self::decode_spawn_request(sys, &req.payload) {
+        let parsed = match Self::decode_spawn_request(sys, req.payload) {
             Ok(p) => p,
             Err(err) => {
                 Self::send_err_now(
@@ -794,7 +1098,7 @@ impl SpawnServ {
             spawn_id,
         };
         let incoming_sig = SpawnSignature {
-            factory_name: Arc::<str>::from(parsed.factory_name.as_str()),
+            factory_name: parsed.factory_name,
             args_pid: parsed.args_pid,
             args_ver: parsed.args_ver,
             args_codec: parsed.args_codec,
@@ -821,24 +1125,63 @@ impl SpawnServ {
                 );
                 return;
             }
-            let map = &mut state.map;
             let now = Instant::now();
             let ttl = sys.config().remote_spawn_tombstone_ttl;
 
-            if let Some(existing) = map.get_mut(&key) {
-                // If an existing terminal tombstone already expired, drop it and proceed fresh.
-                let expired = existing
+            let expired_existing = state.map.get(&key).is_some_and(|existing| {
+                existing
                     .state
                     .terminal_finished_at()
-                    .is_some_and(|t| now.saturating_duration_since(t) >= ttl);
-                if expired {
-                    map.remove(&key);
-                } else {
-                    // Verify factory name & protocol tuple match when present on
-                    // the existing entry (`V02-H16`).
-                    if let Some(ref existing_sig) = existing.signature
-                        && *existing_sig != incoming_sig
-                    {
+                    .is_some_and(|t| now.saturating_duration_since(t) >= ttl)
+            });
+            if expired_existing {
+                let _ = state.remove_entry(&key);
+            } else if let Some(existing) = state.map.get_mut(&key) {
+                // Verify factory name & protocol tuple match when present on
+                // the existing entry (`V02-H16`).
+                if let Some(ref existing_sig) = existing.signature
+                    && *existing_sig != incoming_sig
+                {
+                    let bad_name = Arc::clone(&incoming_sig.factory_name);
+                    drop(state);
+                    Self::send_err_now(
+                        sys,
+                        peer,
+                        effective_nonce,
+                        ingress_session_id,
+                        allow_routed_reply,
+                        source_actor,
+                        req.message_id,
+                        priority,
+                        ActorError::with_message(
+                            ErrorCode::ProtocolMismatch,
+                            format!(
+                                "duplicate spawn_id {spawn_id} reused with mismatched factory/protocol (`{bad_name}`)",
+                            ),
+                        ),
+                    );
+                    return;
+                }
+                match &mut existing.state {
+                    SpawnEntryState::Completed { wire, .. } => {
+                        let w = wire.clone();
+                        drop(state);
+                        Self::send_ok_now(
+                            sys,
+                            peer,
+                            effective_nonce,
+                            ingress_session_id,
+                            allow_routed_reply,
+                            source_actor,
+                            req.message_id,
+                            priority,
+                            w,
+                        );
+                        return;
+                    }
+                    SpawnEntryState::Cancelled { error, .. }
+                    | SpawnEntryState::Failed { error, .. } => {
+                        let err = error.clone();
                         drop(state);
                         Self::send_err_now(
                             sys,
@@ -849,36 +1192,13 @@ impl SpawnServ {
                             source_actor,
                             req.message_id,
                             priority,
-                            ActorError::with_message(
-                                ErrorCode::ProtocolMismatch,
-                                format!(
-                                    "duplicate spawn_id {spawn_id} reused with mismatched factory/protocol (`{}`)",
-                                    parsed.factory_name
-                                ),
-                            ),
+                            err,
                         );
                         return;
                     }
-                    match &mut existing.state {
-                        SpawnEntryState::Completed { wire, .. } => {
-                            let w = wire.clone();
-                            drop(state);
-                            Self::send_ok_now(
-                                sys,
-                                peer,
-                                effective_nonce,
-                                ingress_session_id,
-                                allow_routed_reply,
-                                source_actor,
-                                req.message_id,
-                                priority,
-                                w,
-                            );
-                            return;
-                        }
-                        SpawnEntryState::Cancelled { error, .. }
-                        | SpawnEntryState::Failed { error, .. } => {
-                            let err = error.clone();
+                    SpawnEntryState::Initializing { extra_waiters, .. }
+                    | SpawnEntryState::ResponsePending { extra_waiters, .. } => {
+                        if extra_waiters.len() >= MAX_EXTRA_SPAWN_WAITERS {
                             drop(state);
                             Self::send_err_now(
                                 sys,
@@ -889,41 +1209,29 @@ impl SpawnServ {
                                 source_actor,
                                 req.message_id,
                                 priority,
-                                err,
+                                ActorError::with_message(
+                                    ErrorCode::SpawnCapacityExceeded,
+                                    format!(
+                                        "too many duplicate waiters ({MAX_EXTRA_SPAWN_WAITERS}) for spawn_id {spawn_id}"
+                                    ),
+                                ),
                             );
                             return;
                         }
-                        SpawnEntryState::Initializing { extra_waiters, .. }
-                        | SpawnEntryState::ResponsePending { extra_waiters, .. } => {
-                            if extra_waiters.len() >= MAX_EXTRA_SPAWN_WAITERS {
-                                drop(state);
-                                Self::send_err_now(
-                                    sys,
-                                    peer,
-                                    effective_nonce,
-                                    ingress_session_id,
-                                    allow_routed_reply,
-                                    source_actor,
-                                    req.message_id,
-                                    priority,
-                                    ActorError::with_message(
-                                        ErrorCode::SpawnCapacityExceeded,
-                                        format!(
-                                            "too many duplicate waiters ({MAX_EXTRA_SPAWN_WAITERS}) for spawn_id {spawn_id}"
-                                        ),
-                                    ),
-                                );
-                                return;
-                            }
-                            extra_waiters.push((source_actor, req.message_id, priority));
-                            return;
-                        }
+                        extra_waiters.push(DuplicateSpawnWaiter {
+                            source_actor,
+                            message_id: req.message_id,
+                            priority,
+                            ingress_session_id,
+                            allow_routed_reply,
+                        });
+                        return;
                     }
                 }
             }
 
-            // Sweep expired tombstones & enforce per-peer + global capacity (`V02-H16`).
-            if !self.sweep_and_make_room_locked(map, peer, sys.config()) {
+            // Sweep expired tombstones & enforce per-peer + global capacity in amortized O(1) (`V02-H16`, `REM-P5`).
+            if !state.sweep_and_make_room(peer, sys.config()) {
                 drop(state);
                 Self::send_err_now(
                     sys,
@@ -947,7 +1255,7 @@ impl SpawnServ {
 
             // Validate factory name & static arg/reply protocol tuples BEFORE inserting!
             let factory_fn = match self.factories.lookup_and_validate(
-                &parsed.factory_name,
+                &incoming_sig.factory_name,
                 parsed.args_pid,
                 parsed.args_ver,
                 parsed.args_codec,
@@ -957,14 +1265,12 @@ impl SpawnServ {
             ) {
                 Ok(f) => f,
                 Err(err) => {
-                    map.insert(
+                    state.insert_entry(
                         key,
-                        SpawnEntry {
-                            signature: Some(incoming_sig),
-                            state: SpawnEntryState::Failed {
-                                error: err.clone(),
-                                finished_at: Instant::now(),
-                            },
+                        Some(incoming_sig),
+                        SpawnEntryState::Failed {
+                            error: err.clone(),
+                            finished_at: Instant::now(),
                         },
                     );
                     drop(state);
@@ -984,14 +1290,12 @@ impl SpawnServ {
             };
 
             let (cancel_tx, cancel_rx) = watch::channel(None);
-            map.insert(
+            state.insert_entry(
                 key,
-                SpawnEntry {
-                    signature: Some(incoming_sig.clone()),
-                    state: SpawnEntryState::Initializing {
-                        cancel_tx: cancel_tx.clone(),
-                        extra_waiters: Vec::new(),
-                    },
+                Some(incoming_sig.clone()),
+                SpawnEntryState::Initializing {
+                    cancel_tx: cancel_tx.clone(),
+                    extra_waiters: Vec::new(),
                 },
             );
             (cancel_tx, cancel_rx, factory_fn)
@@ -1074,6 +1378,9 @@ impl SpawnServ {
             key,
             ingress_session_id,
             allow_routed_reply,
+            source_actor,
+            message_id: req.message_id,
+            priority,
             node_mon_id,
             spawned: None,
             completed: false,
@@ -1104,98 +1411,15 @@ impl SpawnServ {
         });
     }
 
-    /// Sweeps expired tombstones and ensures room for one new entry from `peer`
-    /// while isolating per-peer tombstone quotas (`V02-H16`).
-    ///
-    /// Returns `true` if a slot is available, or `false` if saturated with
-    /// active (`Initializing` / `ResponsePending`) spawns.
-    fn sweep_and_make_room_locked(
-        &self,
-        map: &mut HashMap<SpawnKey, SpawnEntry>,
-        peer: NodeId,
-        cfg: &crate::config::ActorSystemConfig,
-    ) -> bool {
-        let now = Instant::now();
-        let ttl = cfg.remote_spawn_tombstone_ttl;
-        let max_total = cfg.remote_spawn_max_tombstones;
-        let per_peer_cap = (max_total / 4).max(16).min(max_total);
-
-        // Opportunistically expire old tombstones first.
-        map.retain(|_, entry| {
-            entry
-                .state
-                .terminal_finished_at()
-                .is_none_or(|t| now.saturating_duration_since(t) < ttl)
-        });
-
-        // Enforce per-peer quota in O(n) (`GLM-PERF-13`): short-circuit when
-        // total live entries are already below `per_peer_cap` (`G17-PERF-08`).
-        if map.len() >= per_peer_cap {
-            let mut peer_count = 0usize;
-            for k in map.keys() {
-                if k.peer == peer {
-                    peer_count += 1;
-                }
-            }
-            if peer_count >= per_peer_cap {
-                let needed_evict = (peer_count - per_peer_cap) + 1;
-                let mut peer_terminals: Vec<(SpawnKey, Instant)> = map
-                    .iter()
-                    .filter(|(k, _)| k.peer == peer)
-                    .filter_map(|(k, entry)| entry.state.terminal_finished_at().map(|t| (*k, t)))
-                    .collect();
-                if peer_terminals.len() < needed_evict {
-                    return false;
-                }
-                if needed_evict == 1 {
-                    let (evict_key, _) = peer_terminals
-                        .into_iter()
-                        .min_by_key(|(_, t)| *t)
-                        .expect("non-empty peer_terminals");
-                    map.remove(&evict_key);
-                } else {
-                    peer_terminals.select_nth_unstable_by_key(needed_evict - 1, |(_, t)| *t);
-                    for (evict_key, _) in peer_terminals.into_iter().take(needed_evict) {
-                        map.remove(&evict_key);
-                    }
-                }
-            }
-        }
-
-        // Enforce global cap in O(n): evict oldest terminal tombstones ONLY
-        // (NEVER evict `Initializing` or `ResponsePending`!).
-        if map.len() >= max_total {
-            let needed_evict = (map.len() - max_total) + 1;
-            let mut all_terminals: Vec<(SpawnKey, Instant)> = map
-                .iter()
-                .filter_map(|(k, entry)| entry.state.terminal_finished_at().map(|t| (*k, t)))
-                .collect();
-            if all_terminals.len() < needed_evict {
-                return false;
-            }
-            if needed_evict == 1 {
-                let (evict_key, _) = all_terminals
-                    .into_iter()
-                    .min_by_key(|(_, t)| *t)
-                    .expect("non-empty all_terminals");
-                map.remove(&evict_key);
-            } else {
-                all_terminals.select_nth_unstable_by_key(needed_evict - 1, |(_, t)| *t);
-                for (evict_key, _) in all_terminals.into_iter().take(needed_evict) {
-                    map.remove(&evict_key);
-                }
-            }
-        }
-        true
-    }
-
     fn decode_spawn_request(
         sys: &ActorSystem,
-        bytes: &[u8],
+        payload: Bytes,
     ) -> Result<ParsedSpawnRequest, ActorError> {
-        let mut src = bytes;
-        let mut dec = DecodeCtx::new(sys);
-        let factory_name = String::wire_decode(&mut src, &mut dec)?;
+        let mut src: &[u8] = &payload;
+        // `REM-P5`: Attach `payload` as backing buffer so `args_bytes` slices
+        // zero-copy without allocating or memcpying large argument payloads!
+        let mut dec = DecodeCtx::new(sys).with_backing_bytes(payload.clone());
+        let factory_name = Arc::<str>::wire_decode(&mut src, &mut dec)?;
         let target_endpoint = Option::<AdvertisedEndpoint>::wire_decode(&mut src, &mut dec)?;
         let args_pid = ProtocolId::new(u64::wire_decode(&mut src, &mut dec)?);
         let args_ver = ProtocolVersion::new(u32::wire_decode(&mut src, &mut dec)?);
@@ -1249,7 +1473,7 @@ impl SpawnServ {
         priority: Priority,
         wire: WireActorRef,
     ) {
-        let mut payload = BytesMut::with_capacity(48);
+        let mut payload = BytesMut::with_capacity(wire.encoded_len());
         wire.encode_wire(&mut payload);
         let _ = sys.remote_manager().send_control_frame_for_spawn(
             sys,
@@ -1384,7 +1608,7 @@ impl SpawnServ {
                     P::PROTOCOL_VERSION,
                     P::CODEC_ID,
                 )?;
-            let inst = spawn_fn(sys, &args_bytes)?;
+            let inst = spawn_fn(sys, args_bytes)?;
             let mut kill_guard = Some(inst.kill_fn);
             struct SelfSpawnKillGuard(Option<Arc<dyn Fn() + Send + Sync>>);
             impl Drop for SelfSpawnKillGuard {
@@ -1403,6 +1627,18 @@ impl SpawnServ {
             };
             match tokio::time::timeout(init_limit, inst.ready_rx).await {
                 Ok(Ok(Ok(()))) => {
+                    // `REM-B20`: Validate concrete Rust protocol type BEFORE
+                    // exporting or disarming `SelfSpawnKillGuard` so a
+                    // version-compatible but distinct Rust marker type never
+                    // leaks a live exported orphan actor!
+                    let boxed = (inst.into_any_ref)();
+                    let typed = match boxed.downcast::<ActorRef<P>>() {
+                        Ok(t) => t,
+                        Err(_) => {
+                            drop(guard);
+                            return Err(ActorError::new(ErrorCode::ProtocolMismatch));
+                        }
+                    };
                     // When this node has an open listener, export the self-spawned
                     // actor symmetrically so it can be forwarded over the wire or
                     // unpublished just like a cross-node `remote_spawn` result.
@@ -1421,10 +1657,6 @@ impl SpawnServ {
                         return Err(err);
                     }
                     guard.0 = None;
-                    let boxed = (inst.into_any_ref)();
-                    let typed = boxed
-                        .downcast::<ActorRef<P>>()
-                        .map_err(|_| ActorError::new(ErrorCode::ProtocolMismatch))?;
                     return Ok(*typed);
                 }
                 Ok(Ok(Err(failed))) => {
@@ -1472,41 +1704,47 @@ impl SpawnServ {
             None => None,
         };
 
-        // Encode SpawnServ request payload
+        // Encode SpawnServ request payload with a fresh `EncodeCtx` so outer
+        // `args_bytes` framing does NOT double-deduct `remaining_elements`
+        // already consumed when encoding `args` (`REM-B20`), and encode
+        // `factory_name: &str` directly without allocating a temporary `String`.
+        let mut req_enc = EncodeCtx::new(sys);
         let mut req_payload = BytesMut::with_capacity(96 + factory_name.len() + args_bytes.len());
-        factory_name
-            .to_owned()
-            .wire_encode(&mut req_payload, &mut enc)?;
-        target_ep.wire_encode(&mut req_payload, &mut enc)?;
+        req_enc.consume_collection_elements(factory_name.len())?;
+        let fname_bytes = 4usize.saturating_add(factory_name.len());
+        req_enc.check_additional_budget(&req_payload, fname_bytes)?;
+        crate::codec::wire_buf::put_u32_le(&mut req_payload, factory_name.len() as u32);
+        crate::codec::wire_buf::put_bytes(&mut req_payload, factory_name.as_bytes());
+        target_ep.wire_encode(&mut req_payload, &mut req_enc)?;
         Args::ARGS_PROTOCOL_ID
             .as_u64()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
         Args::ARGS_PROTOCOL_VERSION
             .as_u32()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
         Args::ARGS_CODEC_ID
             .as_u16()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
         P::PROTOCOL_ID
             .as_u64()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
         P::PROTOCOL_VERSION
             .as_u32()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
         P::CODEC_ID
             .as_u16()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
         let remaining_ms = match remaining {
             Some(r) => r.as_millis().max(1).min(u128::from(u64::MAX)) as u64,
             None => u64::MAX,
         };
-        remaining_ms.wire_encode(&mut req_payload, &mut enc)?;
-        args_bytes.wire_encode(&mut req_payload, &mut enc)?;
+        remaining_ms.wire_encode(&mut req_payload, &mut req_enc)?;
+        args_bytes.wire_encode(&mut req_payload, &mut req_enc)?;
         // Embed requester incarnation nonce so routed spawns carry exact
         // transport-independent identity across path switches and restarts (`R08`).
         sys.instance_nonce()
             .as_u64()
-            .wire_encode(&mut req_payload, &mut enc)?;
+            .wire_encode(&mut req_payload, &mut req_enc)?;
 
         let (msg_id, rx) = mgr.system_service_client().register_waiter(
             sys,
@@ -1699,20 +1937,26 @@ impl SpawnServ {
 
     pub(crate) fn clear_all(&self) {
         self.factories.clear_all();
-        let mut state = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        state.closed = true;
-        state.map.clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_and_seal();
     }
 }
 
 /// RAII cleanup guard ensuring coordinator panic or task abort never leaks
-/// active `SpawnServ` table slots, `node_mon_id`, or an exported orphan actor (`V02-M26`).
+/// active `SpawnServ` table slots, `node_mon_id`, or an exported orphan actor,
+/// and ALWAYS notifies BOTH the primary requester AND any coalesced duplicate
+/// waiters (`V02-M26`, `REM-B20`, `W3-B3`).
 struct CoordinatorCleanupGuard {
     sys: ActorSystem,
     entries: Arc<Mutex<SpawnEntriesState>>,
     key: SpawnKey,
     ingress_session_id: Option<u64>,
     allow_routed_reply: bool,
+    source_actor: Option<ActorId>,
+    message_id: crate::request::MessageId,
+    priority: Priority,
     node_mon_id: crate::id::NodeMonitorId,
     spawned: Option<(ActorId, Arc<dyn Fn() + Send + Sync>)>,
     completed: bool,
@@ -1746,15 +1990,14 @@ impl Drop for CoordinatorCleanupGuard {
         }
         let extra_waiters = {
             let mut state = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-            let map = &mut state.map;
-            let should_remove = map.get(&self.key).is_some_and(|e| {
+            let should_remove = state.map.get(&self.key).is_some_and(|e| {
                 matches!(
                     e.state,
                     SpawnEntryState::Initializing { .. } | SpawnEntryState::ResponsePending { .. }
                 )
             });
             if should_remove {
-                match map.remove(&self.key).map(|e| e.state) {
+                match state.remove_entry(&self.key).map(|e| e.state) {
                     Some(
                         SpawnEntryState::Initializing { extra_waiters, .. }
                         | SpawnEntryState::ResponsePending { extra_waiters, .. },
@@ -1769,16 +2012,27 @@ impl Drop for CoordinatorCleanupGuard {
             ErrorCode::RequestReceiverDown,
             "remote_spawn coordinator aborted unexpectedly",
         );
-        for (extra_src, extra_mid, extra_prio) in extra_waiters {
+        SpawnServ::send_err_now(
+            &self.sys,
+            self.key.peer,
+            self.key.peer_nonce,
+            self.ingress_session_id,
+            self.allow_routed_reply,
+            self.source_actor,
+            self.message_id,
+            self.priority,
+            err.clone(),
+        );
+        for waiter in extra_waiters {
             SpawnServ::send_err_now(
                 &self.sys,
                 self.key.peer,
                 self.key.peer_nonce,
-                self.ingress_session_id,
-                self.allow_routed_reply,
-                extra_src,
-                extra_mid,
-                extra_prio,
+                waiter.ingress_session_id,
+                waiter.allow_routed_reply,
+                waiter.source_actor,
+                waiter.message_id,
+                waiter.priority,
                 err.clone(),
             );
         }
@@ -1846,7 +2100,7 @@ async fn run_spawn_coordinator(
     }
 
     // Step 1: Synchronously invoke factory & spawn actor (waiting on `on_start`).
-    let inst = match factory_fn(&sys, &args_bytes) {
+    let inst = match factory_fn(&sys, args_bytes) {
         Ok(i) => i,
         Err(err) => {
             cleanup_guard.defuse();
@@ -2007,27 +2261,24 @@ async fn run_spawn_coordinator(
             );
             return;
         }
-        let map = &mut state.map;
-        let extras = match map.get_mut(&key).map(|e| &mut e.state) {
+        let extras = match state.map.get_mut(&key).map(|e| &mut e.state) {
             Some(SpawnEntryState::Initializing { extra_waiters, .. }) => {
                 std::mem::take(extra_waiters)
             }
             _ => Vec::new(),
         };
-        map.insert(
+        state.insert_entry(
             key,
-            SpawnEntry {
-                signature: Some(signature.clone()),
-                state: SpawnEntryState::ResponsePending {
-                    wire: wire.clone(),
-                    cancel_tx: cancel_tx.clone(),
-                    extra_waiters: extras,
-                },
+            Some(signature.clone()),
+            SpawnEntryState::ResponsePending {
+                wire: wire.clone(),
+                cancel_tx: cancel_tx.clone(),
+                extra_waiters: extras,
             },
         );
     }
 
-    let mut payload = BytesMut::with_capacity(48);
+    let mut payload = BytesMut::with_capacity(wire.encoded_len());
     wire.encode_wire(&mut payload);
     let payload_bytes = payload.freeze();
     let resp_frame = WireFrame::ResponseOk(ResponseOkFrame {
@@ -2177,30 +2428,28 @@ async fn run_spawn_coordinator(
                     _ => Vec::new(),
                 };
                 if !state.closed {
-                    state.map.insert(
+                    state.insert_entry(
                         key,
-                        SpawnEntry {
-                            signature: Some(signature),
-                            state: SpawnEntryState::Completed {
-                                wire: wire.clone(),
-                                finished_at: Instant::now(),
-                            },
+                        Some(signature),
+                        SpawnEntryState::Completed {
+                            wire: wire.clone(),
+                            finished_at: Instant::now(),
                         },
                     );
                 }
                 extras
             };
-            // Reply to any duplicate SpawnId waiters using EACH waiter's own `MessageId`!
-            for (extra_src, extra_mid, extra_prio) in extra_waiters {
+            // Reply to any duplicate SpawnId waiters using EACH waiter's own `MessageId` & session!
+            for waiter in extra_waiters {
                 SpawnServ::send_ok_now(
                     &sys,
                     key.peer,
                     key.peer_nonce,
-                    ingress_session_id,
-                    allow_routed_reply,
-                    extra_src,
-                    extra_mid,
-                    extra_prio,
+                    waiter.ingress_session_id,
+                    waiter.allow_routed_reply,
+                    waiter.source_actor,
+                    waiter.message_id,
+                    waiter.priority,
                     wire.clone(),
                 );
             }
@@ -2222,14 +2471,12 @@ async fn run_spawn_coordinator(
                     _ => Vec::new(),
                 };
                 if !state.closed {
-                    state.map.insert(
+                    state.insert_entry(
                         key,
-                        SpawnEntry {
-                            signature: Some(signature),
-                            state: SpawnEntryState::Cancelled {
-                                error: err.clone(),
-                                finished_at: Instant::now(),
-                            },
+                        Some(signature),
+                        SpawnEntryState::Cancelled {
+                            error: err.clone(),
+                            finished_at: Instant::now(),
                         },
                     );
                 }
@@ -2246,16 +2493,16 @@ async fn run_spawn_coordinator(
                 priority,
                 err.clone(),
             );
-            for (extra_src, extra_mid, extra_prio) in extra_waiters {
+            for waiter in extra_waiters {
                 SpawnServ::send_err_now(
                     &sys,
                     key.peer,
                     key.peer_nonce,
-                    ingress_session_id,
-                    allow_routed_reply,
-                    extra_src,
-                    extra_mid,
-                    extra_prio,
+                    waiter.ingress_session_id,
+                    waiter.allow_routed_reply,
+                    waiter.source_actor,
+                    waiter.message_id,
+                    waiter.priority,
                     err.clone(),
                 );
             }
@@ -2316,13 +2563,7 @@ fn finalize_terminal_err(
                     finished_at,
                 }
             };
-            state.map.insert(
-                key,
-                SpawnEntry {
-                    signature: Some(signature),
-                    state: next_state,
-                },
-            );
+            state.insert_entry(key, Some(signature), next_state);
         }
         extras
     };
@@ -2338,16 +2579,16 @@ fn finalize_terminal_err(
         priority,
         error.clone(),
     );
-    for (extra_src, extra_mid, extra_prio) in extra_waiters {
+    for waiter in extra_waiters {
         SpawnServ::send_err_now(
             sys,
             key.peer,
             key.peer_nonce,
-            ingress_session_id,
-            allow_routed_reply,
-            extra_src,
-            extra_mid,
-            extra_prio,
+            waiter.ingress_session_id,
+            waiter.allow_routed_reply,
+            waiter.source_actor,
+            waiter.message_id,
+            waiter.priority,
             error.clone(),
         );
     }
@@ -2358,11 +2599,12 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use bytes::BytesMut;
     use serde::{Deserialize, Serialize};
     use tokio::sync::Notify;
+    use tokio::sync::watch;
 
     use crate::actor::{Actor, Context, HandlerDispatch};
     use crate::codec::{DecodeCtx, EncodeCtx, RemoteProtocol, WireDecode, WireEncode};
@@ -2468,16 +2710,24 @@ mod tests {
         }
     }
 
+    struct SpawnGate {
+        entered: Arc<AtomicUsize>,
+        entered_notify: Arc<Notify>,
+        release_rx: watch::Receiver<bool>,
+    }
+
     struct CounterActor {
         val: i64,
-        gate: Option<Arc<Notify>>,
+        gate: Option<SpawnGate>,
     }
 
     impl Actor for CounterActor {
         type Protocol = CounterProto;
         async fn on_start(&mut self, _ctx: &mut Context<Self>) -> Result<(), ActorError> {
-            if let Some(ref g) = self.gate {
-                g.notified().await;
+            if let Some(ref mut g) = self.gate {
+                g.entered.fetch_add(1, Ordering::AcqRel);
+                g.entered_notify.notify_one();
+                let _ = g.release_rx.wait_for(|&open| open).await;
             }
             Ok(())
         }
@@ -2662,9 +2912,22 @@ mod tests {
         });
         conn.send_control_frame(&dup_frame).unwrap();
         conn.send_control_frame(&dup_frame).unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Deterministic FIFO barrier guarantees server reader processed both frames (`W3-TEST`).
+        conn.measure_ping_rtt(Duration::from_secs(2))
+            .await
+            .expect("FIFO ping barrier after duplicate SpawnId");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::Acquire) - before < 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("initial SpawnId=777 factory invocation must run");
+        conn.measure_ping_rtt(Duration::from_secs(2))
+            .await
+            .expect("second FIFO ping barrier");
         assert_eq!(
-            calls.load(Ordering::Relaxed) - before,
+            calls.load(Ordering::Acquire) - before,
             1,
             "duplicate SpawnId MUST invoke factory at most once!"
         );
@@ -2672,14 +2935,21 @@ mod tests {
         // Capacity saturation test (`max_tombstones = 2`):
         // Register a gated slow factory, launch 2 active spawns filling both slots ->
         // 3rd spawn MUST fail immediately with `SpawnCapacityExceeded` (NEVER evicting active!)
-        let gate = Arc::new(Notify::new());
-        let gate_f = Arc::clone(&gate);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let entered_notify = Arc::new(Notify::new());
+        let (release_tx, release_rx) = watch::channel(false);
+        let entered_f = Arc::clone(&entered);
+        let entered_notify_f = Arc::clone(&entered_notify);
         srv.register_factory(
             "gated",
             move |args: CounterArgs| {
                 Ok(CounterActor {
                     val: args.base,
-                    gate: Some(Arc::clone(&gate_f)),
+                    gate: Some(SpawnGate {
+                        entered: Arc::clone(&entered_f),
+                        entered_notify: Arc::clone(&entered_notify_f),
+                        release_rx: release_rx.clone(),
+                    }),
                 })
             },
             FactoryOptions::default(),
@@ -2712,7 +2982,21 @@ mod tests {
                 .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Deterministic barrier: wait until BOTH spawns have entered `on_start`
+        // (eliminates 60ms sleep race and `notify_waiters()` lost-wakeup hazard!).
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while entered.load(Ordering::Acquire) < 2 {
+                let notified = entered_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if entered.load(Ordering::Acquire) >= 2 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("both gated spawns must enter on_start");
 
         let cap_err = cli
             .remote_spawn::<CounterArgs, CounterProto>(
@@ -2725,8 +3009,8 @@ mod tests {
             .expect_err("saturated active spawns must return SpawnCapacityExceeded");
         assert_eq!(cap_err.code, ErrorCode::SpawnCapacityExceeded);
 
-        // Release gate -> s1 and s2 succeed; then a 4th spawn evicts oldest Completed tombstone!
-        gate.notify_waiters();
+        // Level-triggered watch release -> s1 and s2 succeed; then a 4th spawn evicts oldest Completed tombstone!
+        release_tx.send(true).unwrap();
         let a1 = s1.await.unwrap().expect("s1 ok");
         let a2 = s2.await.unwrap().expect("s2 ok");
         let ac = cli.async_client();
@@ -2770,7 +3054,7 @@ mod tests {
     #[tokio::test]
     async fn r08_spawn_serv_identity_blocks_cross_incarnation_cancel_and_seeds_service_ids() {
         use super::{
-            SPAWN_SERV_CODEC_ID, SPAWN_SERV_PROTOCOL_ID, SPAWN_SERV_PROTOCOL_VERSION, SpawnEntry,
+            SPAWN_SERV_CODEC_ID, SPAWN_SERV_PROTOCOL_ID, SPAWN_SERV_PROTOCOL_VERSION,
             SpawnEntryState, SpawnKey, SpawnServ, VARIANT_REMOTE_SPAWN,
         };
         use crate::id::{ActorId, ExportGeneration, InstanceNonce, NodeId};
@@ -2825,32 +3109,28 @@ mod tests {
         let (tx_old, rx_old) = watch::channel(None);
         {
             let mut state = serv.entries.lock().unwrap();
-            state.map.insert(
+            state.insert_entry(
                 SpawnKey {
                     peer,
                     peer_nonce: None,
                     spawn_id: a,
                 },
-                SpawnEntry {
-                    signature: None,
-                    state: SpawnEntryState::Initializing {
-                        cancel_tx: tx_legacy,
-                        extra_waiters: vec![],
-                    },
+                None,
+                SpawnEntryState::Initializing {
+                    cancel_tx: tx_legacy,
+                    extra_waiters: vec![],
                 },
             );
-            state.map.insert(
+            state.insert_entry(
                 SpawnKey {
                     peer,
                     peer_nonce: Some(InstanceNonce::new(100)),
                     spawn_id: a,
                 },
-                SpawnEntry {
-                    signature: None,
-                    state: SpawnEntryState::Initializing {
-                        cancel_tx: tx_old,
-                        extra_waiters: vec![],
-                    },
+                None,
+                SpawnEntryState::Initializing {
+                    cancel_tx: tx_old,
+                    extra_waiters: vec![],
                 },
             );
         }
@@ -3572,6 +3852,474 @@ mod tests {
 
         cli.shutdown().await.unwrap();
         relay.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w3_rem_b20_rem_p5_w3_b3_encode_budget_downcast_guard_panic_and_fifo_eviction() {
+        use super::{
+            CoordinatorCleanupGuard, DuplicateSpawnWaiter, SpawnEntriesState, SpawnEntryState,
+            SpawnKey,
+        };
+        use crate::actor::lifecycle::allocate_node_monitor_id;
+        use crate::codec::{DecodeCtx, EncodeCtx, WireDecode, WireEncode};
+        use crate::config::{ActorSystemConfig, FactoryOptions, ListenConfig};
+        use crate::error::{ActorError, ErrorCode};
+        use crate::id::{ActorId, CodecId, NodeId, ProtocolId, ProtocolVersion, VariantId};
+        use crate::mailbox::Priority;
+        use crate::protocol::{Payload, Protocol, SpawnArgs, stable_protocol_id};
+        use crate::request::MessageId;
+        use crate::request::promise::RawReplyRoute;
+        use bytes::{Bytes, BytesMut};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::watch;
+
+        // ── 1. `REM-B20①` + `REM-P5`: 600 KiB `Bytes` SpawnArgs succeeds under default
+        //       `max_collection_elements = 1_000_000` (no double deduction) and slices zero-copy!
+        #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+        struct LargeBlobArgs {
+            #[serde(skip)]
+            blob: Bytes,
+        }
+        impl SpawnArgs for LargeBlobArgs {
+            const ARGS_PROTOCOL_ID: ProtocolId = stable_protocol_id("raf.test.w3.large_blob_args");
+            const ARGS_CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            fn encode_spawn_args(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                self.blob.wire_encode(dst, ctx)
+            }
+            fn decode_spawn_args(
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self {
+                    blob: Bytes::wire_decode(src, ctx)?,
+                })
+            }
+        }
+
+        let srv = sys_node(31, 3100, 16);
+        let cli = sys_node(32, 3200, 16);
+        let ep_srv = srv
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let observed_len = Arc::new(AtomicUsize::new(0));
+        let observed_len_f = Arc::clone(&observed_len);
+        srv.register_factory(
+            "large_blob",
+            move |args: LargeBlobArgs| {
+                observed_len_f.store(args.blob.len(), Ordering::Release);
+                Ok(CounterActor {
+                    val: args.blob.len() as i64,
+                    gate: None,
+                })
+            },
+            FactoryOptions::default(),
+        )
+        .unwrap();
+
+        let big_payload = Bytes::from(vec![0x5Au8; 600 * 1024]);
+        let spawned = cli
+            .remote_spawn::<LargeBlobArgs, CounterProto>(
+                ep_srv,
+                "large_blob",
+                LargeBlobArgs { blob: big_payload },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("REM-B20①: 600 KiB SpawnArgs must NOT double-deduct max_collection_elements");
+        assert_eq!(observed_len.load(Ordering::Acquire), 600 * 1024);
+        assert_eq!(
+            cli.async_client()
+                .mail(GetVal)
+                .request(&spawned, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            (600 * 1024) as i64
+        );
+        drop(spawned);
+
+        // ── 2. `REM-B20②`: Self-node `remote_spawn` with matching wire tuple but distinct
+        //       Rust protocol marker type fails `downcast` BEFORE exporting or disarming kill guard!
+        #[derive(Clone, Debug)]
+        enum ShadowCounterProto {
+            Get(GetVal),
+        }
+        impl Protocol for ShadowCounterProto {
+            const WIRE_NAME: &'static str = CounterProto::WIRE_NAME;
+            const PROTOCOL_ID: ProtocolId = CounterProto::PROTOCOL_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = CounterProto::PROTOCOL_VERSION;
+            const CODEC_ID: CodecId = CounterProto::CODEC_ID;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Get(GetVal),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as crate::codec::RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+        }
+        impl crate::codec::RemoteProtocol for ShadowCounterProto {
+            fn encode_variant(
+                _: &Self,
+                _: &mut BytesMut,
+                _: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                _: VariantId,
+                _: &mut &[u8],
+                _: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self::Get(GetVal))
+            }
+            fn encode_reply_for_variant(
+                _: VariantId,
+                reply: &dyn std::any::Any,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                let v = reply
+                    .downcast_ref::<i64>()
+                    .ok_or_else(|| ActorError::new(ErrorCode::ProtocolMismatch))?;
+                v.wire_encode(dst, ctx)
+            }
+        }
+
+        let self_sys = sys_node(33, 3300, 16);
+        let _ep_self = self_sys
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let orphan_killed = Arc::new(AtomicBool::new(false));
+        let orphan_killed_f = Arc::clone(&orphan_killed);
+        struct ExitTrackActor(Arc<AtomicBool>);
+        impl Actor for ExitTrackActor {
+            type Protocol = CounterProto;
+            fn on_exit(&mut self, _ctx: &mut Context<Self>, _reason: crate::error::ExitReason) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        impl HandlerDispatch for ExitTrackActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _: &mut Context<Self>,
+                _: Payload<CounterProto>,
+                _: Option<RawReplyRoute>,
+            ) {
+            }
+            async fn dispatch_async(
+                &mut self,
+                _: &mut Context<Self>,
+                _: Payload<CounterProto>,
+                _: Option<RawReplyRoute>,
+            ) {
+            }
+        }
+        self_sys
+            .register_factory(
+                "self_counter",
+                move |_: CounterArgs| Ok(ExitTrackActor(Arc::clone(&orphan_killed_f))),
+                FactoryOptions::default(),
+            )
+            .unwrap();
+
+        let mismatch_err = self_sys
+            .remote_spawn::<CounterArgs, ShadowCounterProto>(
+                self_sys.node_id(),
+                "self_counter",
+                CounterArgs { base: 7 },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("distinct Rust marker type must fail self-node downcast");
+        assert_eq!(mismatch_err.code, ErrorCode::ProtocolMismatch);
+        assert_eq!(
+            self_sys
+                .remote_manager()
+                .export_table()
+                .exported_actor_count(),
+            0,
+            "REM-B20②: failed self-node downcast must NEVER export the actor"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !orphan_killed.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect(
+            "REM-B20②: failed self-node downcast must kill spawned actor via SelfSpawnKillGuard",
+        );
+        self_sys.shutdown().await.unwrap();
+
+        // ── 3. `REM-B20③`: Panicking `Args::decode_spawn_args` returns clean InvalidArgument,
+        //       AND `CoordinatorCleanupGuard::drop` notifies BOTH primary AND extra waiters
+        //       (with each extra waiter routed on its own `session_id`, `W3-B3`)!
+        #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+        struct PanicDecodeArgs(u32);
+        impl SpawnArgs for PanicDecodeArgs {
+            const ARGS_PROTOCOL_ID: ProtocolId =
+                stable_protocol_id("raf.test.w3.panic_decode_args");
+            const ARGS_CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            fn encode_spawn_args(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<(), ActorError> {
+                self.0.wire_encode(dst, ctx)
+            }
+            fn decode_spawn_args(
+                _src: &mut &[u8],
+                _ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                panic!("injected decode_spawn_args panic for REM-B20③");
+            }
+        }
+        srv.register_factory(
+            "panic_decode",
+            |_: PanicDecodeArgs| Ok(CounterActor { val: 0, gate: None }),
+            FactoryOptions::default(),
+        )
+        .unwrap();
+        let panic_err = cli
+            .remote_spawn::<PanicDecodeArgs, CounterProto>(
+                srv.node_id(),
+                "panic_decode",
+                PanicDecodeArgs(1),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect_err("panicking decode_spawn_args must return InvalidArgument");
+        assert_eq!(panic_err.code, ErrorCode::InvalidArgument);
+
+        // Direct `CoordinatorCleanupGuard::drop` test proving BOTH primary waiter AND
+        // coalesced duplicate waiter (on a newer live session `S_live`) fail fast!
+        let srv_conn_to_cli = srv
+            .remote_manager()
+            .get_connection(cli.node_id())
+            .expect("live srv->cli conn");
+        let live_sid = srv_conn_to_cli.session_id();
+        let stale_sid = live_sid.map(|s| s.wrapping_add(999));
+        let (primary_mid, primary_rx) = cli
+            .remote_manager()
+            .system_service_client()
+            .register_waiter(
+                &cli,
+                srv.node_id(),
+                Some(srv.instance_nonce()),
+                ActorId::SPAWN_SERV,
+            )
+            .unwrap();
+        let (extra_mid, extra_rx) = cli
+            .remote_manager()
+            .system_service_client()
+            .register_waiter(
+                &cli,
+                srv.node_id(),
+                Some(srv.instance_nonce()),
+                ActorId::SPAWN_SERV,
+            )
+            .unwrap();
+        let guard_entries = Arc::new(std::sync::Mutex::new(SpawnEntriesState::new()));
+        let guard_key = SpawnKey {
+            peer: cli.node_id(),
+            peer_nonce: Some(cli.instance_nonce()),
+            spawn_id: primary_mid.as_raw(),
+        };
+        let (cancel_tx, _cancel_rx) = watch::channel(None);
+        {
+            let mut st = guard_entries.lock().unwrap();
+            st.insert_entry(
+                guard_key,
+                None,
+                SpawnEntryState::Initializing {
+                    cancel_tx,
+                    extra_waiters: vec![DuplicateSpawnWaiter {
+                        source_actor: Some(ActorId::SPAWN_SERV),
+                        message_id: extra_mid,
+                        priority: Priority::High,
+                        ingress_session_id: live_sid,
+                        allow_routed_reply: false,
+                    }],
+                },
+            );
+        }
+        // Drop guard where primary uses `live_sid`: BOTH primary and extra receive RequestReceiverDown!
+        drop(CoordinatorCleanupGuard {
+            sys: srv.internal_view(),
+            entries: Arc::clone(&guard_entries),
+            key: guard_key,
+            ingress_session_id: live_sid,
+            allow_routed_reply: false,
+            source_actor: Some(ActorId::SPAWN_SERV),
+            message_id: primary_mid,
+            priority: Priority::High,
+            node_mon_id: allocate_node_monitor_id(),
+            spawned: None,
+            completed: false,
+        });
+        let p_err = tokio::time::timeout(Duration::from_secs(2), primary_rx)
+            .await
+            .expect("REM-B20③: primary requester must be notified on CoordinatorCleanupGuard::drop")
+            .expect_err("expected RequestReceiverDown");
+        assert_eq!(p_err.code, ErrorCode::RequestReceiverDown);
+        let e_err = tokio::time::timeout(Duration::from_secs(2), extra_rx)
+            .await
+            .expect("W3-B3: extra waiter must be notified via its own live session_id")
+            .expect_err("expected RequestReceiverDown");
+        assert_eq!(e_err.code, ErrorCode::RequestReceiverDown);
+
+        // Verify `W3-B3` specifically: primary has `stale_sid`, extra waiter has `live_sid` ->
+        // extra waiter STILL receives the reply on `live_sid` even though primary's `stale_sid` is dead!
+        let (extra2_mid, extra2_rx) = cli
+            .remote_manager()
+            .system_service_client()
+            .register_waiter(
+                &cli,
+                srv.node_id(),
+                Some(srv.instance_nonce()),
+                ActorId::SPAWN_SERV,
+            )
+            .unwrap();
+        let guard_key2 = SpawnKey {
+            peer: cli.node_id(),
+            peer_nonce: Some(cli.instance_nonce()),
+            spawn_id: 888_002,
+        };
+        let (cancel_tx2, _cancel_rx2) = watch::channel(None);
+        {
+            let mut st = guard_entries.lock().unwrap();
+            st.insert_entry(
+                guard_key2,
+                None,
+                SpawnEntryState::Initializing {
+                    cancel_tx: cancel_tx2,
+                    extra_waiters: vec![DuplicateSpawnWaiter {
+                        source_actor: Some(ActorId::SPAWN_SERV),
+                        message_id: extra2_mid,
+                        priority: Priority::High,
+                        ingress_session_id: live_sid,
+                        allow_routed_reply: false,
+                    }],
+                },
+            );
+        }
+        drop(CoordinatorCleanupGuard {
+            sys: srv.internal_view(),
+            entries: Arc::clone(&guard_entries),
+            key: guard_key2,
+            ingress_session_id: stale_sid,
+            allow_routed_reply: false,
+            source_actor: Some(ActorId::SPAWN_SERV),
+            message_id: MessageId::from_raw(888_002),
+            priority: Priority::High,
+            node_mon_id: allocate_node_monitor_id(),
+            spawned: None,
+            completed: false,
+        });
+        let e2_err = tokio::time::timeout(Duration::from_secs(2), extra2_rx)
+            .await
+            .expect("W3-B3: extra waiter on S2 must not be dropped when primary S1 is stale")
+            .expect_err("expected RequestReceiverDown");
+        assert_eq!(e2_err.code, ErrorCode::RequestReceiverDown);
+
+        // ── 4. `REM-P5`: White-box verification of `SpawnEntriesState` O(1) FIFO eviction,
+        //       active-entry immunity, per-peer cap isolation, TTL expiry, and queue compaction!
+        let mut st = SpawnEntriesState::new();
+        let cfg = ActorSystemConfig {
+            remote_spawn_max_tombstones: 20, // per_peer_cap = (20/4).max(16).min(20) = 16
+            remote_spawn_tombstone_ttl: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let p1 = NodeId::new(101);
+        let p2 = NodeId::new(102);
+
+        // Insert 1 active entry for p1 (spawn_id = 0) + 15 terminal tombstones (1..=15) -> hits per_peer_cap=16.
+        let (active_tx, _active_rx) = watch::channel(None);
+        let active_key = SpawnKey {
+            peer: p1,
+            peer_nonce: None,
+            spawn_id: 0,
+        };
+        st.insert_entry(
+            active_key,
+            None,
+            SpawnEntryState::Initializing {
+                cancel_tx: active_tx,
+                extra_waiters: vec![],
+            },
+        );
+        for id in 1..=15u64 {
+            assert!(st.sweep_and_make_room(p1, &cfg));
+            st.insert_entry(
+                SpawnKey {
+                    peer: p1,
+                    peer_nonce: None,
+                    spawn_id: id,
+                },
+                None,
+                SpawnEntryState::Failed {
+                    error: ActorError::new(ErrorCode::UnknownActor),
+                    finished_at: Instant::now(),
+                },
+            );
+        }
+        assert_eq!(st.map.len(), 16);
+        // Next insert for p1 must evict oldest terminal (spawn_id=1), NEVER active (spawn_id=0)!
+        assert!(st.sweep_and_make_room(p1, &cfg));
+        assert!(st.map.contains_key(&active_key));
+        assert!(!st.map.contains_key(&SpawnKey {
+            peer: p1,
+            peer_nonce: None,
+            spawn_id: 1,
+        }));
+        // Churn 200 global entries across p1 & p2 and verify queues stay compacted & exact!
+        for i in 100..300u64 {
+            let peer = if i % 2 == 0 { p1 } else { p2 };
+            assert!(st.sweep_and_make_room(peer, &cfg));
+            st.insert_entry(
+                SpawnKey {
+                    peer,
+                    peer_nonce: None,
+                    spawn_id: i,
+                },
+                None,
+                SpawnEntryState::Failed {
+                    error: ActorError::new(ErrorCode::UnknownActor),
+                    finished_at: Instant::now(),
+                },
+            );
+            assert!(st.map.len() <= cfg.remote_spawn_max_tombstones);
+            assert!(st.map.contains_key(&active_key));
+        }
+        assert!(st.global_terminals.len() <= cfg.remote_spawn_max_tombstones * 2 + 32);
+        st.clear_and_seal();
+        assert!(st.closed);
+        assert!(st.map.is_empty());
+        assert!(st.peer_counts.is_empty());
+        assert!(st.global_terminals.is_empty());
+        assert!(st.peer_terminals.is_empty());
+
+        cli.shutdown().await.unwrap();
         srv.shutdown().await.unwrap();
     }
 }

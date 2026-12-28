@@ -5,6 +5,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -317,12 +318,101 @@ struct ExportRecord {
 
 const HOT_EXPORT_SHARDS: usize = 16;
 
+/// Fast SplitMix64 mixer for monotonic local `ActorId` keys inside
+/// `ExportTable::hot_targets`, eliminating SipHash overhead on every inbound
+/// remote dispatch and outbound `ActorRef` wire-encode (`REM-P6`).
+#[derive(Default)]
+struct LocalIdHasher(u64);
+
+impl Hasher for LocalIdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut x = i;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type LocalIdMap<V> = HashMap<ActorId, V, BuildHasherDefault<LocalIdHasher>>;
+
 struct HotExportEntry {
     export_gen: ExportGeneration,
     target: Arc<dyn ExportedTarget>,
+    /// Precomputed primary `WireActorRef` served directly from the 16-shard
+    /// cache-padded table in `resolve_for_encode` (`REM-P6`), kept in sync on
+    /// every binding mutation under `ExportTable::state.write()`.
+    wire_ref: WireActorRef,
 }
 
-type HotExportShard = CachePadded<RwLock<HashMap<ActorId, HotExportEntry>>>;
+#[derive(Default)]
+struct HotExportShardMap {
+    map: LocalIdMap<HotExportEntry>,
+    peak: usize,
+}
+
+impl HotExportShardMap {
+    #[inline]
+    fn note_len(&mut self) {
+        if self.map.len() > self.peak {
+            self.peak = self.map.len();
+        }
+    }
+
+    #[inline]
+    fn maybe_shrink(&mut self) {
+        let len = self.map.len();
+        if (len == 0 && self.peak >= 32) || (self.peak >= 128 && len * 4 <= self.peak) {
+            self.map.shrink_to_fit();
+            self.peak = len;
+        }
+    }
+}
+
+type HotExportShard = CachePadded<RwLock<HotExportShardMap>>;
+
+/// Matches a wildcard unspecified bound listener against a requested concrete
+/// endpoint with strict IP-family awareness (`W3-B2`):
+/// - `Some(0)`: exact IP-family wildcard match (`0.0.0.0` <-> IPv4 or `[::]` <-> IPv6).
+/// - `Some(1)`: dual-stack `[::]` fallback for an IPv4 request.
+/// - `None`: transport/port mismatch, non-wildcard listener, or IPv4 `0.0.0.0`
+///   against an IPv6 request.
+#[inline]
+pub(crate) fn wildcard_endpoint_matches(
+    bound: AdvertisedEndpoint,
+    req: AdvertisedEndpoint,
+) -> Option<u8> {
+    if bound.transport != req.transport
+        || bound.addr.port() != req.addr.port()
+        || !bound.addr.ip().is_unspecified()
+    {
+        return None;
+    }
+    if bound.addr.is_ipv4() == req.addr.is_ipv4() {
+        Some(0)
+    } else if bound.addr.is_ipv6() && req.addr.is_ipv4() {
+        Some(1)
+    } else {
+        None
+    }
+}
 
 /// Dedicated leaf-lock watcher index separating `ProxyWatch`/`ProxyUnwatch`
 /// and peer-disconnect cleanup (`O(K_peer)`) from `ExportTable::state` and hot
@@ -356,6 +446,8 @@ type PeerWatcherMap = HashMap<NodeId, WatcherEntry>;
 struct WatcherIndex {
     by_actor: HashMap<ActorId, (ExportGeneration, PeerWatcherMap)>,
     by_peer: HashMap<NodeId, HashSet<ActorId>>,
+    peak_by_actor: usize,
+    peak_by_peer: usize,
     /// Transient watermarks recorded on routed `ProxyUnwatch` (`Vacant` or during
     /// an active drain/handshake window) to drop delayed lower-`watch_seq` routed
     /// `ProxyWatch` frames across `R <-> B` or `A <-> R` dedup/TLS upgrades (`W2R9-B4`).
@@ -364,6 +456,23 @@ struct WatcherIndex {
 }
 
 impl WatcherIndex {
+    #[inline]
+    fn maybe_shrink(&mut self) {
+        let a_len = self.by_actor.len();
+        if (a_len == 0 && self.peak_by_actor >= 64)
+            || (self.peak_by_actor >= 128 && a_len * 4 <= self.peak_by_actor)
+        {
+            self.by_actor.shrink_to_fit();
+            self.peak_by_actor = a_len;
+        }
+        let p_len = self.by_peer.len();
+        if (p_len == 0 && self.peak_by_peer >= 64)
+            || (self.peak_by_peer >= 128 && p_len * 4 <= self.peak_by_peer)
+        {
+            self.by_peer.shrink_to_fit();
+            self.peak_by_peer = p_len;
+        }
+    }
     fn record_routed_unwatch_watermark(
         &mut self,
         peer: NodeId,
@@ -512,8 +621,14 @@ impl WatcherIndex {
             }
         };
         let inserted_new = entry.1.insert(peer, next_entry).is_none();
+        if self.by_actor.len() > self.peak_by_actor {
+            self.peak_by_actor = self.by_actor.len();
+        }
         if inserted_new {
             self.by_peer.entry(peer).or_default().insert(actor_id);
+            if self.by_peer.len() > self.peak_by_peer {
+                self.peak_by_peer = self.by_peer.len();
+            }
         }
         true
     }
@@ -598,6 +713,7 @@ impl WatcherIndex {
         };
         if remove_actor {
             self.by_actor.remove(&actor_id);
+            self.maybe_shrink();
         }
         // `W2R9-B4` & `W2R10-B3`: Always record a bounded 5s-TTL routed unwatch
         // watermark when a routed `ProxyUnwatch` with `watch_seq` either hit a
@@ -644,6 +760,7 @@ impl WatcherIndex {
         };
         if remove_actor {
             self.by_actor.remove(&actor_id);
+            self.maybe_shrink();
         }
     }
 
@@ -670,6 +787,7 @@ impl WatcherIndex {
             }
             out.push(peer);
         }
+        self.maybe_shrink();
         out
     }
 
@@ -697,6 +815,7 @@ impl WatcherIndex {
                 self.by_actor.remove(&actor_id);
             }
         }
+        self.maybe_shrink();
     }
 
     #[cfg(test)]
@@ -711,6 +830,7 @@ impl WatcherIndex {
     fn clear(&mut self) {
         self.by_actor.clear();
         self.by_peer.clear();
+        self.maybe_shrink();
         self.routed_unwatch_watermarks.clear();
         if self.routed_unwatch_watermarks.capacity() > 64 {
             self.routed_unwatch_watermarks.shrink_to_fit();
@@ -726,17 +846,20 @@ impl ExportRecord {
 
     fn metadata_wire_ref(
         &self,
-        override_ep: Option<AdvertisedEndpoint>,
+        wire_ep: Option<AdvertisedEndpoint>,
+        host_fallback_ep: Option<AdvertisedEndpoint>,
         endpoint_hosts: Option<&HashMap<AdvertisedEndpoint, (Arc<str>, u16)>>,
     ) -> Option<WireActorRef> {
-        let mut endpoint = override_ep.or_else(|| self.primary_endpoint())?;
+        let mut endpoint = wire_ep.or_else(|| self.primary_endpoint())?;
+        // Only consult `endpoint_hosts` for the resolved `endpoint` and its
+        // explicit matched listener key `host_fallback_ep` (e.g., wildcard
+        // `0.0.0.0:P`). NEVER fall back to an unrelated `primary_endpoint()`,
+        // which would leak another listener's DNS hostname onto a plain-IP
+        // endpoint or drop a secondary wildcard listener's hostname (`REM-B19`).
         let advertised_host = endpoint_hosts.and_then(|hosts| {
             hosts
                 .get(&endpoint)
-                .or_else(|| {
-                    self.primary_endpoint()
-                        .and_then(|primary| hosts.get(&primary))
-                })
+                .or_else(|| host_fallback_ep.and_then(|fb| hosts.get(&fb)))
                 .cloned()
         });
         // Never leak unroutable wildcard `0.0.0.0`/`[::]` without an advertised
@@ -787,9 +910,61 @@ struct ExportTableState {
     /// Secondary endpoint -> actor index keeping `on_endpoint_closed` `O(K_ep)`
     /// instead of scanning all exported actors (`P2`).
     actors_by_endpoint: HashMap<AdvertisedEndpoint, HashSet<ActorId>>,
+    peak_records: usize,
+    peak_generations: usize,
+    peak_terminate_hooked: usize,
+    peak_named_bindings: usize,
 }
 
 impl ExportTableState {
+    #[inline]
+    fn note_peaks(&mut self) {
+        if self.records.len() > self.peak_records {
+            self.peak_records = self.records.len();
+        }
+        if self.generations.len() > self.peak_generations {
+            self.peak_generations = self.generations.len();
+        }
+        if self.terminate_hooked.len() > self.peak_terminate_hooked {
+            self.peak_terminate_hooked = self.terminate_hooked.len();
+        }
+        if self.named_bindings.len() > self.peak_named_bindings {
+            self.peak_named_bindings = self.named_bindings.len();
+        }
+    }
+
+    #[inline]
+    fn maybe_shrink(&mut self) {
+        let r_len = self.records.len();
+        if (r_len == 0 && self.peak_records >= 64)
+            || (self.peak_records >= 128 && r_len * 4 <= self.peak_records)
+        {
+            self.records.shrink_to_fit();
+            self.peak_records = r_len;
+        }
+        let g_len = self.generations.len();
+        if (g_len == 0 && self.peak_generations >= 64)
+            || (self.peak_generations >= 128 && g_len * 4 <= self.peak_generations)
+        {
+            self.generations.shrink_to_fit();
+            self.peak_generations = g_len;
+        }
+        let t_len = self.terminate_hooked.len();
+        if (t_len == 0 && self.peak_terminate_hooked >= 64)
+            || (self.peak_terminate_hooked >= 128 && t_len * 4 <= self.peak_terminate_hooked)
+        {
+            self.terminate_hooked.shrink_to_fit();
+            self.peak_terminate_hooked = t_len;
+        }
+        let n_len = self.named_bindings.len();
+        if (n_len == 0 && self.peak_named_bindings >= 64)
+            || (self.peak_named_bindings >= 128 && n_len * 4 <= self.peak_named_bindings)
+        {
+            self.named_bindings.shrink_to_fit();
+            self.peak_named_bindings = n_len;
+        }
+    }
+
     fn index_actor_endpoint(&mut self, endpoint: AdvertisedEndpoint, actor_id: ActorId) {
         self.actors_by_endpoint
             .entry(endpoint)
@@ -856,7 +1031,7 @@ impl ExportTable {
     pub(crate) fn new(local_node: NodeId) -> Arc<Self> {
         let mut shards = Vec::with_capacity(HOT_EXPORT_SHARDS);
         for _ in 0..HOT_EXPORT_SHARDS {
-            shards.push(CachePadded::new(RwLock::new(HashMap::new())));
+            shards.push(CachePadded::new(RwLock::new(HotExportShardMap::default())));
         }
         let hot_targets = shards
             .into_boxed_slice()
@@ -872,6 +1047,10 @@ impl ExportTable {
                 default_slots: HashMap::new(),
                 named_bindings: HashMap::new(),
                 actors_by_endpoint: HashMap::new(),
+                peak_records: 0,
+                peak_generations: 0,
+                peak_terminate_hooked: 0,
+                peak_named_bindings: 0,
             })),
             hot_targets,
             watchers: Mutex::new(WatcherIndex::default()),
@@ -882,7 +1061,7 @@ impl ExportTable {
     }
 
     #[inline]
-    fn hot_shard(&self, actor_id: ActorId) -> &RwLock<HashMap<ActorId, HotExportEntry>> {
+    fn hot_shard(&self, actor_id: ActorId) -> &RwLock<HotExportShardMap> {
         let idx = (actor_id.as_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize;
         &self.hot_targets[idx]
     }
@@ -893,22 +1072,49 @@ impl ExportTable {
         actor_id: ActorId,
         export_gen: ExportGeneration,
         target: Arc<dyn ExportedTarget>,
+        wire_ref: WireActorRef,
     ) {
-        let old = self
-            .hot_shard(actor_id)
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(actor_id, HotExportEntry { export_gen, target });
+        let old = {
+            let mut shard = self
+                .hot_shard(actor_id)
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev = shard.map.insert(
+                actor_id,
+                HotExportEntry {
+                    export_gen,
+                    target,
+                    wire_ref,
+                },
+            );
+            shard.note_len();
+            prev
+        };
         drop(old);
     }
 
     #[inline]
-    fn remove_hot_target(&self, actor_id: ActorId) -> Option<Arc<dyn ExportedTarget>> {
-        self.hot_shard(actor_id)
+    fn refresh_hot_wire_ref(&self, actor_id: ActorId, wire_ref: WireActorRef) {
+        let mut shard = self
+            .hot_shard(actor_id)
             .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&actor_id)
-            .map(|e| e.target)
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = shard.map.get_mut(&actor_id) {
+            entry.wire_ref = wire_ref;
+        }
+    }
+
+    #[inline]
+    fn remove_hot_target(&self, actor_id: ActorId) -> Option<Arc<dyn ExportedTarget>> {
+        let mut shard = self
+            .hot_shard(actor_id)
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let removed = shard.map.remove(&actor_id).map(|e| e.target);
+        if removed.is_some() {
+            shard.maybe_shrink();
+        }
+        removed
     }
 
     #[inline]
@@ -954,16 +1160,17 @@ impl ExportTable {
     fn build_wire_ref(
         &self,
         rec: &ExportRecord,
-        override_ep: Option<AdvertisedEndpoint>,
+        wire_ep: Option<AdvertisedEndpoint>,
+        host_fallback_ep: Option<AdvertisedEndpoint>,
     ) -> Option<WireActorRef> {
         if !self.has_endpoint_hosts.load(Ordering::Acquire) {
-            rec.metadata_wire_ref(override_ep, None)
+            rec.metadata_wire_ref(wire_ep, host_fallback_ep, None)
         } else {
             let hosts = self
                 .endpoint_hosts
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            rec.metadata_wire_ref(override_ep, Some(&hosts))
+            rec.metadata_wire_ref(wire_ep, host_fallback_ep, Some(&hosts))
         }
     }
 
@@ -1083,9 +1290,13 @@ impl ExportTable {
             let mut dropped_hot = None;
             let mut rollback_event = None;
             let mut remove_record = false;
+            let mut updated_primary_wire = None;
             if let Some(rec) = st.records.get_mut(&actor_id) {
                 if let Some(pos) = rec.bindings.iter().rposition(|b| *b == binding) {
                     rec.bindings.remove(pos);
+                    if !rec.bindings.is_empty() && pos == 0 {
+                        updated_primary_wire = self.build_wire_ref(rec, None, None);
+                    }
                 }
                 remove_record = rec.bindings.is_empty();
             }
@@ -1099,8 +1310,11 @@ impl ExportTable {
                     invalidated_gen: rec.export_gen,
                     watchers,
                 });
+            } else if let Some(wire_ref) = updated_primary_wire {
+                self.refresh_hot_wire_ref(actor_id, wire_ref);
             }
             st.unindex_actor_endpoint_if_unused(ep, actor_id);
+            st.maybe_shrink();
             (dropped_target, dropped_hot, cleanup, rollback_event)
         };
         if let Some(c) = name_cleanup {
@@ -1176,11 +1390,16 @@ impl ExportTable {
             });
             rec.bindings.push(ExportBinding::DefaultSlot(endpoint));
             if inserted_new {
-                self.put_hot_target(actor_id, export_gen, Arc::clone(&rec.target));
+                let wire_ref = self
+                    .build_wire_ref(rec, None, None)
+                    .expect("binding just pushed");
+                self.put_hot_target(actor_id, export_gen, Arc::clone(&rec.target), wire_ref);
             }
             st.default_slots.insert(endpoint, actor_id);
             st.index_actor_endpoint(endpoint, actor_id);
-            st.terminate_hooked.insert(actor_id)
+            let hook = st.terminate_hooked.insert(actor_id);
+            st.note_peaks();
+            hook
         };
 
         if !self.install_terminate_hook_if_needed(sys, &actor, should_hook) {
@@ -1264,11 +1483,16 @@ impl ExportTable {
                 endpoint,
             });
             if inserted_new {
-                self.put_hot_target(actor_id, export_gen, Arc::clone(&rec.target));
+                let wire_ref = self
+                    .build_wire_ref(rec, None, None)
+                    .expect("binding just pushed");
+                self.put_hot_target(actor_id, export_gen, Arc::clone(&rec.target), wire_ref);
             }
             st.named_bindings.insert(name.clone(), (actor_id, endpoint));
             st.index_actor_endpoint(endpoint, actor_id);
-            (st.terminate_hooked.insert(actor_id), pending_hook)
+            let hook = st.terminate_hooked.insert(actor_id);
+            st.note_peaks();
+            (hook, pending_hook)
         };
 
         let name_ok = pending_name_hook
@@ -1341,7 +1565,10 @@ impl ExportTable {
             });
             rec.bindings.push(ExportBinding::RemoteSpawn(endpoint));
             if inserted_new {
-                self.put_hot_target(actor_id, export_gen, Arc::clone(&rec.target));
+                let primary_wire = self
+                    .build_wire_ref(rec, None, None)
+                    .expect("binding just pushed");
+                self.put_hot_target(actor_id, export_gen, Arc::clone(&rec.target), primary_wire);
             }
             let chosen_wire_ep = wire_ep_override
                 .filter(|ep| !ep.addr.ip().is_unspecified() && ep.addr.port() != 0)
@@ -1349,10 +1576,11 @@ impl ExportTable {
             let wire = st
                 .records
                 .get(&actor_id)
-                .and_then(|r| self.build_wire_ref(r, Some(chosen_wire_ep)))
+                .and_then(|r| self.build_wire_ref(r, Some(chosen_wire_ep), Some(endpoint)))
                 .expect("binding just pushed");
             st.index_actor_endpoint(endpoint, actor_id);
             let hook = st.terminate_hooked.insert(actor_id);
+            st.note_peaks();
             (wire, hook)
         };
 
@@ -1421,6 +1649,7 @@ impl ExportTable {
             let invalidated_gen = rec.export_gen;
             st.generations.insert(actor_id, invalidated_gen.next());
             let watchers = self.take_watchers_for_actor(actor_id);
+            st.maybe_shrink();
 
             (
                 rec.target,
@@ -1518,6 +1747,7 @@ impl ExportTable {
                 let invalidated_gen = rec.export_gen;
                 st.generations.insert(actor_id, invalidated_gen.next());
                 let watchers = self.take_watchers_for_actor(actor_id);
+                st.maybe_shrink();
                 (
                     Some(rec.target),
                     dropped_hot,
@@ -1529,6 +1759,12 @@ impl ExportTable {
                     }),
                 )
             } else {
+                if let Some(rec) = st.records.get(&actor_id)
+                    && let Some(wire_ref) = self.build_wire_ref(rec, None, None)
+                {
+                    self.refresh_hot_wire_ref(actor_id, wire_ref);
+                }
+                st.maybe_shrink();
                 (None, None, cleanups, None)
             }
         };
@@ -1572,6 +1808,7 @@ impl ExportTable {
                     let invalidated_gen = rec.export_gen;
                     st.generations.insert(actor_id, invalidated_gen.next());
                     let watchers = self.take_watchers_for_actor(actor_id);
+                    st.maybe_shrink();
                     (
                         Some(rec.target),
                         dropped_hot,
@@ -1583,6 +1820,12 @@ impl ExportTable {
                         }),
                     )
                 } else {
+                    if let Some(rec) = st.records.get(&actor_id)
+                        && let Some(wire_ref) = self.build_wire_ref(rec, None, None)
+                    {
+                        self.refresh_hot_wire_ref(actor_id, wire_ref);
+                    }
+                    st.maybe_shrink();
                     (None, None, cleanup, None)
                 }
             } else {
@@ -1616,6 +1859,7 @@ impl ExportTable {
             let candidate_actors = st.actors_by_endpoint.remove(&endpoint).unwrap_or_default();
             let mut names = Vec::new();
             let mut affected_actors = Vec::new();
+            let mut surviving_actors = Vec::new();
             for actor_id in candidate_actors {
                 if let Some(rec) = st.records.get_mut(&actor_id) {
                     let mut touched = false;
@@ -1630,8 +1874,12 @@ impl ExportTable {
                             true
                         }
                     });
-                    if touched && rec.bindings.is_empty() {
-                        affected_actors.push(actor_id);
+                    if touched {
+                        if rec.bindings.is_empty() {
+                            affected_actors.push(actor_id);
+                        } else {
+                            surviving_actors.push(actor_id);
+                        }
                     }
                 }
             }
@@ -1649,6 +1897,16 @@ impl ExportTable {
                 }
             }
             self.remove_endpoint_host(endpoint);
+
+            // Refresh cached `WireActorRef` in `hot_targets` for surviving actors
+            // whose primary endpoint failed over to another listener (`REM-P6`).
+            for actor_id in surviving_actors {
+                if let Some(rec) = st.records.get(&actor_id)
+                    && let Some(wire_ref) = self.build_wire_ref(rec, None, None)
+                {
+                    self.refresh_hot_wire_ref(actor_id, wire_ref);
+                }
+            }
 
             let mut targets = Vec::with_capacity(affected_actors.len());
             let mut hot_targets = Vec::with_capacity(affected_actors.len());
@@ -1669,6 +1927,7 @@ impl ExportTable {
                     });
                 }
             }
+            st.maybe_shrink();
             (targets, hot_targets, cleanups, evs)
         };
 
@@ -1688,7 +1947,7 @@ impl ExportTable {
         reason: ExitReason,
         sys: Option<&ActorSystem>,
     ) {
-        let (removed_names, dropped_target, dropped_hot, event) = {
+        let (name_cleanups, dropped_target, dropped_hot, event) = {
             let mut st = self.state.write().unwrap_or_else(|p| p.into_inner());
             st.generations.remove(&actor_id);
             st.terminate_hooked.remove(&actor_id);
@@ -1696,10 +1955,12 @@ impl ExportTable {
             let Some(rec) = st.records.remove(&actor_id) else {
                 let _ = self.remove_hot_target(actor_id);
                 let _ = self.take_watchers_for_actor(actor_id);
+                st.maybe_shrink();
                 return;
             };
             let dropped_hot = self.remove_hot_target(actor_id);
-            let mut names = Vec::new();
+            let expected_addr = ActorAddr::new(self.local_node, actor_id);
+            let mut cleanups = Vec::new();
             for b in &rec.bindings {
                 st.unindex_actor_endpoint_if_unused(b.endpoint(), actor_id);
                 match b {
@@ -1716,14 +1977,25 @@ impl ExportTable {
                         {
                             st.named_bindings.remove(name);
                         }
-                        names.push(name.clone());
+                        // Atomically remove `NameTable` alias inside `ExportTable::state`
+                        // (canonical lock order `ExportTable::state -> NameTable::state`)
+                        // while running hook detaches + strong-ref drops strictly outside
+                        // all locks (`W3-B1`).
+                        if let Some(s) = sys
+                            && let Some(c) = s
+                                .name_table()
+                                .remove_exported_if_addr_deferred(name, expected_addr)
+                        {
+                            cleanups.push(c);
+                        }
                     }
                     ExportBinding::RemoteSpawn(_) => {}
                 }
             }
             let watchers = self.take_watchers_for_actor(actor_id);
+            st.maybe_shrink();
             (
-                names,
+                cleanups,
                 rec.target,
                 dropped_hot,
                 ExportLifecycleEvent::Terminated {
@@ -1735,13 +2007,8 @@ impl ExportTable {
             )
         };
 
-        if let Some(s) = sys {
-            let expected_addr = ActorAddr::new(self.local_node, actor_id);
-            for name in removed_names {
-                // Only delete if still bound to this dying actor so a concurrently
-                // re-published replacement actor under the same name is NEVER wiped!
-                let _ = s.name_table().remove_exported_if_addr(&name, expected_addr);
-            }
+        for c in name_cleanups {
+            c.run();
         }
         drop(dropped_hot);
         drop(dropped_target);
@@ -1762,17 +2029,28 @@ impl ExportTable {
         let st = self.state.read().unwrap_or_else(|p| p.into_inner());
         let (matched_ep, actor_id) = if let Some(&aid) = st.default_slots.get(&endpoint) {
             (endpoint, aid)
-        } else if let Some((&bound_ep, &aid)) = st.default_slots.iter().find(|(ep, _)| {
-            ep.transport == endpoint.transport
-                && ep.addr.port() == endpoint.addr.port()
-                && ep.addr.ip().is_unspecified()
-        }) {
-            (bound_ep, aid)
         } else {
-            return Err(ActorError::with_message(
-                ErrorCode::NoActorPublishedAtEndpoint,
-                format!("no default actor published at {endpoint}"),
-            ));
+            let mut best: Option<(u8, AdvertisedEndpoint, ActorId)> = None;
+            for (&bound_ep, &aid) in &st.default_slots {
+                if let Some(prio) = wildcard_endpoint_matches(bound_ep, endpoint) {
+                    if prio == 0 {
+                        best = Some((0, bound_ep, aid));
+                        break;
+                    }
+                    if best.is_none() {
+                        best = Some((prio, bound_ep, aid));
+                    }
+                }
+            }
+            match best {
+                Some((_, bound_ep, aid)) => (bound_ep, aid),
+                None => {
+                    return Err(ActorError::with_message(
+                        ErrorCode::NoActorPublishedAtEndpoint,
+                        format!("no default actor published at {endpoint}"),
+                    ));
+                }
+            }
         };
         let Some(rec) = st.records.get(&actor_id) else {
             return Err(ActorError::with_message(
@@ -1787,8 +2065,8 @@ impl ExportTable {
             expected_codec,
         )?;
         // Prefer the concrete non-unspecified `endpoint` requested by the peer
-        // over a wildcard listener key (`0.0.0.0`/`[::]`) while still consulting
-        // `endpoint_hosts` under `bound_ep` (`V02-H10`).
+        // over a wildcard listener key (`0.0.0.0`/`[::]`) while consulting
+        // `endpoint_hosts` strictly for `(wire_ep, matched_ep)` (`V02-H10`, `REM-B19`).
         let wire_ep =
             if matched_ep.addr.ip().is_unspecified() && !endpoint.addr.ip().is_unspecified() {
                 endpoint
@@ -1796,7 +2074,7 @@ impl ExportTable {
                 matched_ep
             };
         let wire = self
-            .build_wire_ref(rec, Some(wire_ep))
+            .build_wire_ref(rec, Some(wire_ep), Some(matched_ep))
             .ok_or_else(|| ActorError::new(ErrorCode::NoActorPublishedAtEndpoint))?;
         Ok(ResolvedExport {
             wire,
@@ -1823,9 +2101,7 @@ impl ExportTable {
             ));
         };
         if let Some(req_ep) = endpoint {
-            let wildcard_match = bound_ep.transport == req_ep.transport
-                && bound_ep.addr.port() == req_ep.addr.port()
-                && bound_ep.addr.ip().is_unspecified();
+            let wildcard_match = wildcard_endpoint_matches(bound_ep, req_ep).is_some();
             if bound_ep != req_ep && !wildcard_match {
                 return Err(ActorError::with_message(
                     ErrorCode::ActorNotExported,
@@ -1847,31 +2123,12 @@ impl ExportTable {
         )?;
         // Prefer the concrete non-unspecified requested `endpoint` if provided;
         // otherwise return the exact `bound_ep` this named alias is bound to (`R1`).
-        let mut chosen_ep = endpoint
+        let chosen_ep = endpoint
             .filter(|ep| !ep.addr.ip().is_unspecified())
             .unwrap_or(bound_ep);
-        let advertised_host = if !self.has_endpoint_hosts.load(Ordering::Acquire) {
-            None
-        } else {
-            let hosts = self
-                .endpoint_hosts
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            hosts
-                .get(&chosen_ep)
-                .or_else(|| hosts.get(&bound_ep))
-                .cloned()
-        };
-        if advertised_host.is_none() && chosen_ep.addr.ip().is_unspecified() {
-            chosen_ep = normalize_unspecified_endpoint(chosen_ep);
-        }
-        let wire = WireActorRef {
-            addr: rec.target.addr(),
-            protocol_id: rec.target.protocol_id(),
-            export_gen: rec.export_gen,
-            endpoint: chosen_ep,
-            advertised_host,
-        };
+        let wire = self
+            .build_wire_ref(rec, Some(chosen_ep), Some(bound_ep))
+            .ok_or_else(|| ActorError::new(ErrorCode::ActorNotExported))?;
         Ok(ResolvedExport {
             wire,
             target: Arc::clone(&rec.target),
@@ -1921,7 +2178,7 @@ impl ExportTable {
                 .hot_shard(actor_id)
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = shard.get(&actor_id) {
+            if let Some(entry) = shard.map.get(&actor_id) {
                 if entry.export_gen == export_gen {
                     return Ok(Arc::clone(&entry.target));
                 }
@@ -2090,6 +2347,7 @@ impl ExportTable {
         self.hot_shard(wire.addr.actor_id)
             .read()
             .unwrap_or_else(|p| p.into_inner())
+            .map
             .get(&wire.addr.actor_id)
             .is_some_and(|entry| entry.export_gen == wire.export_gen)
     }
@@ -2137,13 +2395,9 @@ impl ExportTable {
             st.actors_by_endpoint.clear();
             let mut hot = Vec::new();
             for shard in self.hot_targets.iter() {
-                hot.extend(
-                    shard
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .drain()
-                        .map(|(_, e)| e.target),
-                );
+                let mut guard = shard.write().unwrap_or_else(|p| p.into_inner());
+                hot.extend(guard.map.drain().map(|(_, e)| e.target));
+                guard.maybe_shrink();
             }
             self.watchers
                 .lock()
@@ -2158,6 +2412,7 @@ impl ExportTable {
             st.terminate_hooked.clear();
             let records: Vec<Arc<dyn ExportedTarget>> =
                 st.records.drain().map(|(_, r)| r.target).collect();
+            st.maybe_shrink();
             (records, hot)
         };
         drop(dropped_hot);
@@ -2178,22 +2433,22 @@ impl ActorRefWireResolver for ExportTable {
                 format!("remote ActorRef {addr} serialization requires active ProxyRegistry"),
             ));
         }
-        let st = self.state.read().unwrap_or_else(|p| p.into_inner());
-        let Some(rec) = st.records.get(&addr.actor_id) else {
+        // `REM-P6`: 16-shard cache-padded lookup with precomputed `WireActorRef`
+        // (zero global `ExportTable::state` or `endpoint_hosts` read lock!).
+        let shard = self
+            .hot_shard(addr.actor_id)
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = shard.map.get(&addr.actor_id) else {
             return Err(ActorError::with_message(
                 ErrorCode::SerializationFailed,
                 format!("cannot serialize private unexported local ActorRef {addr}"),
             ));
         };
-        if rec.target.protocol_id() != protocol_id {
+        if entry.wire_ref.protocol_id != protocol_id {
             return Err(ActorError::new(ErrorCode::ProtocolMismatch));
         }
-        self.build_wire_ref(rec, None).ok_or_else(|| {
-            ActorError::with_message(
-                ErrorCode::SerializationFailed,
-                format!("exported actor {addr} has no active AdvertisedEndpoint"),
-            )
-        })
+        Ok(entry.wire_ref.clone())
     }
 
     fn verify_local_export(&self, wire: &WireActorRef) -> bool {
@@ -3676,6 +3931,222 @@ mod tests {
             Some((ExportGeneration::INITIAL, false)),
             "W2R10-B5: direct ProxyUnwatch with higher watch_seq on losing stream (install_seq=0) must remove watcher"
         );
+
+        srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn w3_b1_b2_rem_b19_rem_p6_host_isolation_wildcard_family_hot_cache_and_shrink() {
+        use crate::codec::ActorRefWireResolver;
+        use crate::remote::{AdvertisedEndpoint, TransportKind};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        // ── 1. `W3-B2`: IPv4/IPv6 wildcard matching matrix ───────────────────
+        let v4_wild =
+            AdvertisedEndpoint::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9000));
+        let v6_wild =
+            AdvertisedEndpoint::tcp(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 9000));
+        let v4_req =
+            AdvertisedEndpoint::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000));
+        let v6_req =
+            AdvertisedEndpoint::tcp(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9000));
+        let v4_tls =
+            AdvertisedEndpoint::tls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000));
+        assert_eq!(super::wildcard_endpoint_matches(v4_wild, v4_req), Some(0));
+        assert_eq!(super::wildcard_endpoint_matches(v6_wild, v6_req), Some(0));
+        assert_eq!(
+            super::wildcard_endpoint_matches(v6_wild, v4_req),
+            Some(1),
+            "dual-stack [::] may match IPv4 at lower priority than exact 0.0.0.0"
+        );
+        assert_eq!(
+            super::wildcard_endpoint_matches(v4_wild, v6_req),
+            None,
+            "W3-B2: IPv4-only 0.0.0.0 must NEVER match an IPv6 request"
+        );
+        assert_eq!(super::wildcard_endpoint_matches(v4_wild, v4_tls), None);
+        assert_eq!(super::wildcard_endpoint_matches(v4_req, v4_req), None);
+
+        // ── 2. `REM-B19②` & `REM-P6`: Multi-listener advertised_host isolation + hot cache failover
+        let srv = ActorSystem::new(ActorSystemConfig {
+            application_id: ApplicationId::new(309),
+            node_id_generator: Some(DeterministicIdentityGenerator::new(91, 9101).into_arc()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ep1_host = srv
+            .open(
+                ListenConfig::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .with_advertised_host("primary.example.test", 9101),
+            )
+            .await
+            .unwrap();
+        let ep2_plain = srv
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let ep3_wild_host = srv
+            .open(
+                ListenConfig::tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                    .with_advertised_host("wildcard.example.test", 9103),
+            )
+            .await
+            .unwrap();
+
+        let a = srv.spawn_ready(CalcActor).await.unwrap();
+        srv.publish(a.clone(), ep1_host).await.unwrap();
+        srv.publish(a.clone(), ep2_plain).await.unwrap();
+        srv.publish(a.clone(), ep3_wild_host).await.unwrap();
+
+        let table = srv.remote_manager().export_table();
+
+        // `REM-B19②(a)`: `lookup_default(ep2_plain)` MUST NOT inherit `ep1_host`'s advertised_host!
+        let r_plain = table
+            .lookup_default(
+                ep2_plain,
+                CalcV1::PROTOCOL_ID,
+                CalcV1::PROTOCOL_VERSION,
+                CalcV1::CODEC_ID,
+            )
+            .unwrap();
+        assert_eq!(r_plain.wire.endpoint, ep2_plain);
+        assert_eq!(
+            r_plain.wire.advertised_host, None,
+            "REM-B19: plain listener ep2 must never inherit primary ep1's advertised_host"
+        );
+
+        // `REM-B19②(b)`: `lookup_default(127.0.0.1:wild_port)` MUST resolve `ep3_wild_host`'s host
+        // rather than falling back to `ep1_host`!
+        let concrete_wild = AdvertisedEndpoint {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ep3_wild_host.addr.port()),
+            transport: TransportKind::Tcp,
+        };
+        let r_wild = table
+            .lookup_default(
+                concrete_wild,
+                CalcV1::PROTOCOL_ID,
+                CalcV1::PROTOCOL_VERSION,
+                CalcV1::CODEC_ID,
+            )
+            .unwrap();
+        assert_eq!(r_wild.wire.endpoint, concrete_wild);
+        assert_eq!(
+            r_wild
+                .wire
+                .advertised_host
+                .as_ref()
+                .map(|(h, p)| (h.as_ref(), *p)),
+            Some(("wildcard.example.test", 9103)),
+            "REM-B19: secondary wildcard listener must resolve its own advertised_host"
+        );
+
+        // `REM-P6`: `resolve_for_encode` serves cached `WireActorRef` from `hot_targets[16]`
+        // and updates cleanly on `unpublish_at(ep1_host)` -> failover to `ep2_plain`
+        // and `close(ep2_plain)` -> failover to `ep3_wild_host`!
+        let w_initial = table
+            .resolve_for_encode(a.addr(), CalcV1::PROTOCOL_ID)
+            .unwrap();
+        assert_eq!(w_initial.endpoint, ep1_host);
+        assert_eq!(
+            w_initial
+                .advertised_host
+                .as_ref()
+                .map(|(h, p)| (h.as_ref(), *p)),
+            Some(("primary.example.test", 9101))
+        );
+
+        srv.unpublish_at(&a, ep1_host).unwrap();
+        let w_after_unpub = table
+            .resolve_for_encode(a.addr(), CalcV1::PROTOCOL_ID)
+            .unwrap();
+        assert_eq!(w_after_unpub.endpoint, ep2_plain);
+        assert_eq!(
+            w_after_unpub.advertised_host, None,
+            "REM-P6: hot_targets wire_ref cache must refresh after unpublish_at failover"
+        );
+
+        srv.close(ep2_plain).await.unwrap();
+        let w_after_close = table
+            .resolve_for_encode(a.addr(), CalcV1::PROTOCOL_ID)
+            .unwrap();
+        assert_eq!(w_after_close.endpoint, ep3_wild_host);
+        assert_eq!(
+            w_after_close
+                .advertised_host
+                .as_ref()
+                .map(|(h, p)| (h.as_ref(), *p)),
+            Some(("wildcard.example.test", 9103)),
+            "REM-P6: hot_targets wire_ref cache must refresh after close(ep) failover"
+        );
+
+        // ── 3. `W3-B1` & `W3-B4`: Atomic NameTable cleanup on termination + table shrinking
+        let ep_churn = srv
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let doomed = srv.spawn_ready(CalcActor).await.unwrap();
+        srv.publish_named("w3_reusable_alias", doomed.clone(), ep_churn)
+            .await
+            .unwrap();
+        let doomed_id = doomed.addr().actor_id;
+        // Simulate direct termination callback and immediately re-publish under the exact same name!
+        table.on_actor_terminated(doomed_id, ExitReason::Normal, Some(&srv));
+        let replacement = srv.spawn_ready(CalcActor).await.unwrap();
+        srv.publish_named("w3_reusable_alias", replacement.clone(), ep_churn)
+            .await
+            .expect("W3-B1: on_actor_terminated must atomically clear NameTable alias under ExportTable::state");
+        srv.unpublish_named("w3_reusable_alias").unwrap();
+        drop(doomed);
+        drop(replacement);
+
+        // Churn 160 short-lived exports + watchers then remove all -> capacities shrink cleanly (`W3-B4`).
+        let mut temp_actors = Vec::with_capacity(160);
+        for i in 0..160usize {
+            let tmp = srv.spawn_ready(CalcActor).await.unwrap();
+            srv.publish_named(format!("w3_churn_{i}"), tmp.clone(), ep_churn)
+                .await
+                .unwrap();
+            let _ = table.add_proxy_watcher(
+                tmp.addr().actor_id,
+                ExportGeneration::INITIAL,
+                NodeId::new(10_000 + i as u64),
+                None,
+            );
+            temp_actors.push(tmp);
+        }
+        let peak_recs_cap = table.state.read().unwrap().records.capacity();
+        assert!(peak_recs_cap >= 160);
+        for i in 0..160usize {
+            table.remove_all_watchers_for_peer(NodeId::new(10_000 + i as u64));
+            srv.unpublish_named(&format!("w3_churn_{i}")).unwrap();
+        }
+        drop(temp_actors);
+        srv.unpublish(&a).unwrap();
+        drop(a);
+
+        {
+            let st = table.state.read().unwrap();
+            assert_eq!(st.records.len(), 0);
+            assert!(
+                st.records.capacity() < peak_recs_cap,
+                "W3-B4: ExportTableState::records must shrink after full churn (cap={} vs peak={peak_recs_cap})",
+                st.records.capacity()
+            );
+        }
+        {
+            let watchers = table.watchers.lock().unwrap();
+            assert_eq!(watchers.by_actor.len(), 0);
+            assert_eq!(watchers.by_peer.len(), 0);
+            assert!(watchers.by_actor.capacity() < 64);
+            assert!(watchers.by_peer.capacity() < 64);
+        }
 
         srv.shutdown().await.unwrap();
     }

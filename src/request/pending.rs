@@ -519,14 +519,39 @@ impl Drop for ReleasedResources {
                 }
             }
         }
+        // `timeout` cancels an internal `TimerSlot` holding only `MessageId` +
+        // weak requester handle (no user payloads), so keep it zero-overhead on
+        // every completed RPC hot path. Isolate cold `delivery_timer` (user req
+        // closure), `discarded_outcome` (user reply payload), and `waker` drops
+        // in `catch_unwind` so a panicking user `Drop` can never unwind out of
+        // `deliver_response` / `ActorTask` (`ACT3-B2`).
         if let Some(ref timer) = self.timeout {
             timer.cancel();
         }
-        if let Some(ref timer) = self.delivery_timer {
-            timer.cancel();
+        if let Some(timer) = self.delivery_timer.take()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                timer.cancel();
+            }))
+            .is_err()
+        {
+            log::error!("delayed request timer cancel panicked during ReleasedResources drop");
         }
-        let _ = self.discarded_outcome.take();
-        let _ = self.waker.take();
+        if let Some(discarded) = self.discarded_outcome.take()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                drop(discarded);
+            }))
+            .is_err()
+        {
+            log::error!("discarded request outcome panicked inside Drop");
+        }
+        if let Some(waker) = self.waker.take()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                drop(waker);
+            }))
+            .is_err()
+        {
+            log::error!("request waker panicked inside Drop");
+        }
         // Dropping `keepalive` last releases the strong keepalive ref cleanly.
         let _ = self.keepalive.take();
     }

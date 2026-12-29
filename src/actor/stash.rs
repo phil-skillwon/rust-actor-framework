@@ -151,7 +151,13 @@ impl<P: Protocol> Stash<P> {
 
     #[inline]
     fn bind_owner<A: Actor<Protocol = P>>(&mut self, ctx: &Context<A>) {
-        if self.owner.is_none() {
+        // Refresh `owner` when unbound OR when an emptied `Stash` is transferred
+        // to a different actor so `clear()`/`Drop` checks the new owner's state (`ACT3-B14`).
+        let needs_bind = match &self.owner {
+            None => true,
+            Some(owner) => self.queue.is_empty() && owner.addr() != ctx.self_addr(),
+        };
+        if needs_bind {
             self.owner = ctx.self_header_weak();
         }
     }
@@ -298,12 +304,27 @@ impl<P: Protocol> Stash<P> {
         {
             let addr = owner.addr();
             while let Some(env) = self.queue.pop_front() {
-                env.discard_on_close(addr);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    env.discard_on_close(addr);
+                }))
+                .is_err()
+                {
+                    log::error!(
+                        "actor {addr} stashed envelope panicked inside Drop during Stash::clear"
+                    );
+                }
             }
         } else {
             while let Some(mut env) = self.queue.pop_front() {
                 if let Some(route) = env.take_reply_route() {
                     route.fail_request(crate::error::RequestError::BrokenPromise);
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    drop(env);
+                }))
+                .is_err()
+                {
+                    log::error!("stashed envelope panicked inside Drop during Stash::clear");
                 }
             }
         }
@@ -500,6 +521,7 @@ mod tests {
         }
 
         fn handle_quit(&mut self, ctx: &mut Context<Self>, _msg: QuitNow) {
+            self.stash.unstash_all(ctx);
             ctx.quit(ExitReason::Normal);
         }
     }
@@ -529,13 +551,13 @@ mod tests {
                 .await
                 .unwrap();
             let client = sys.async_client();
+            // `BroadcastActor` is a `StrictFifo` actor: sending `Subscribe` before
+            // `Publish` from the same client guarantees subscription registration
+            // executes strictly before publication (no sleep needed).
             client
                 .mail(BroadcastMessage::Subscribe(fsm.clone()))
                 .send(&bc)
                 .unwrap();
-
-            // Wait for subscription to register before publishing.
-            tokio::time::sleep(Duration::from_millis(15)).await;
 
             // Enqueue: OneWay(1), DeferredQuery(2), BroadcastTick(3), OneWay(4, urgent), DeferredQuery(5)
             // -> 5 items fill Stash::new(5), 6th item triggers StashFullError!
@@ -563,8 +585,12 @@ mod tests {
                 .request(&fsm, Duration::from_secs(2));
 
             // 6th item overflows capacity=5 -> handler records "stash_full:6".
-            // Wait briefly for req5 to be stashed first.
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            // Sync via a non-stashed Query round-trip so req5 is guaranteed stashed first.
+            let _ = client
+                .mail(SyncQueryReq(0))
+                .request(&fsm, Duration::from_secs(2))
+                .await
+                .unwrap();
             client.mail(OneWayItem(6)).send(&fsm).unwrap();
             let req_overflow = client
                 .mail(DeferredQueryReq(7))
@@ -674,7 +700,12 @@ mod tests {
         let r2 = client
             .mail(DeferredQueryReq(12))
             .request(&crash_actor, Duration::from_secs(2));
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Deterministic barrier: SyncQueryReq executes strictly after r1 and r2 are stashed.
+        let _ = client
+            .mail(SyncQueryReq(0))
+            .request(&crash_actor, Duration::from_secs(2))
+            .await
+            .unwrap();
         anon_mail(CrashNow).send(&crash_actor).unwrap();
         assert_eq!(r1.await.unwrap_err(), RequestError::ReceiverDown);
         assert_eq!(r2.await.unwrap_err(), RequestError::ReceiverDown);
@@ -692,7 +723,11 @@ mod tests {
         let rq = client
             .mail(DeferredQueryReq(21))
             .request(&quit_actor, Duration::from_secs(2));
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = client
+            .mail(SyncQueryReq(0))
+            .request(&quit_actor, Duration::from_secs(2))
+            .await
+            .unwrap();
         anon_mail(QuitNow).send(&quit_actor).unwrap();
         assert_eq!(rq.await.unwrap_err(), RequestError::ReceiverDown);
 
@@ -716,16 +751,21 @@ mod tests {
             .unwrap();
         client.mail(OneWayItem(10)).send(&one_actor).unwrap();
         client.mail(OneWayItem(20)).send(&one_actor).unwrap();
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = client
+            .mail(SyncQueryReq(0))
+            .request(&one_actor, Duration::from_secs(2))
+            .await
+            .unwrap();
         client
             .mail(Authenticate { unstash_mode: 1 })
             .send(&one_actor)
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while one_events.lock().unwrap().is_empty() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        // SyncQueryReq runs strictly after Authenticate + the single unstashed item (10).
+        let _ = client
+            .mail(SyncQueryReq(0))
+            .request(&one_actor, Duration::from_secs(2))
+            .await
+            .unwrap();
         let got = one_events.lock().unwrap().clone();
         assert_eq!(got.len(), 1, "unstash_one must replay only the oldest item");
         assert!(got[0].starts_with("one_way:10:"));
@@ -736,12 +776,15 @@ mod tests {
         enum KillStashProto {
             #[request(reply = u32, deferred)]
             Hold(DeferredQueryReq),
+            #[request(reply = ())]
+            SyncBarrier(SyncQueryReq),
             UnstashAndBlock,
         }
 
         struct KillStashActor {
             stash: Stash<KillStashProto>,
             entered: Arc<AtomicBool>,
+            entered_notify: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
             replayed: Arc<AtomicUsize>,
         }
@@ -762,17 +805,22 @@ mod tests {
                     self.stash.push_request(ctx, msg, promise).unwrap();
                 }
             }
+            async fn handle_sync_barrier(&mut self, _ctx: &mut Context<Self>, _msg: SyncQueryReq) {}
             async fn handle_unstash_and_block(&mut self, ctx: &mut Context<Self>) {
                 self.entered.store(true, Ordering::Release);
                 self.stash.unstash_all(ctx);
+                self.entered_notify.notify_one();
                 self.release.notified().await;
             }
         }
 
+        let entered_notify = Arc::new(tokio::sync::Notify::new());
+        let wait_entered = entered_notify.notified();
         let kill_actor = sys
             .spawn_ready(KillStashActor {
                 stash: Stash::new(8),
                 entered: Arc::new(AtomicBool::new(false)),
+                entered_notify: Arc::clone(&entered_notify),
                 release: Arc::new(tokio::sync::Notify::new()),
                 replayed: Arc::new(AtomicUsize::new(0)),
             })
@@ -781,11 +829,17 @@ mod tests {
         let kr = client
             .mail(DeferredQueryReq(77))
             .request(&kill_actor, Duration::from_secs(2));
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        client
+            .mail(SyncQueryReq(0))
+            .request(&kill_actor, Duration::from_secs(2))
+            .await
+            .unwrap();
         anon_mail(KillStashProto::UnstashAndBlock)
             .send(&kill_actor)
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::timeout(Duration::from_secs(2), wait_entered)
+            .await
+            .expect("KillStashActor must enter handle_unstash_and_block");
         kill_actor.kill();
         assert_eq!(
             kr.await.unwrap_err(),

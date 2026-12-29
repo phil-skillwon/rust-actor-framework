@@ -1080,6 +1080,13 @@ impl ControlBlockHeader {
         self.hot.0.refcount.is_system_shutting_down() || self.is_system_shutting_down_via_weak()
     }
 
+    /// Fast single-load check for this specific actor's `SYSTEM_SHUTDOWN_BIT`
+    /// (stamped on user actors in Phase A and hidden actors in Phase B, `ACT3-B5`).
+    #[inline]
+    pub(crate) fn has_actor_shutdown_bit(&self) -> bool {
+        self.hot.0.refcount.is_system_shutting_down()
+    }
+
     /// Returns `true` only once the owning [`ActorSystem`] has reached
     /// `SYS_SHUTDOWN` (Phase B complete) or been dropped, allowing Phase A
     /// (`SYS_DRAINING`) in-flight request delegation/replies to finish (`R2-BUG-09`).
@@ -1642,6 +1649,13 @@ impl LocalWeakHeader {
         self.header().is_system_shutting_down()
     }
 
+    /// Returns `true` iff this actor's own `SYSTEM_SHUTDOWN_BIT` has been stamped
+    /// (Phase A for user actors, Phase B for hidden actors, `ACT3-B5`).
+    #[inline]
+    pub(crate) fn has_actor_shutdown_bit(&self) -> bool {
+        self.header().has_actor_shutdown_bit()
+    }
+
     /// Returns `true` only once the owning `ActorSystem` has reached `SYS_SHUTDOWN`.
     #[inline]
     pub(crate) fn is_system_fully_shutdown(&self) -> bool {
@@ -1774,6 +1788,12 @@ impl LocalWeakHeader {
     #[inline]
     pub(crate) fn detach_on_terminate(&self, id: AttachmentId) -> bool {
         self.header().detach_on_terminate(id)
+    }
+
+    /// Cancels all pending outbound requests registered on this actor (`ACT3-B2`).
+    #[inline]
+    pub(crate) fn cancel_all_pending(&self) {
+        self.header().cancel_all_pending();
     }
 
     /// Returns the number of live `on_terminate` callbacks currently attached.
@@ -2451,7 +2471,7 @@ impl<P: Protocol> LocalStrongRef<P> {
     pub(crate) fn downgrade(&self) -> LocalWeakRef<P> {
         self.header().hot.0.refcount.inc_weak();
         LocalWeakRef {
-            ptr: self.ptr,
+            header: LocalWeakHeader { ptr: self.ptr },
             _protocol: PhantomData,
         }
     }
@@ -2918,22 +2938,33 @@ impl Drop for LocalWeakErased {
 }
 
 /// Safe RAII weak handle to a local `ActorControlBlock<P, A>`.
+///
+/// Wraps [`LocalWeakHeader`] directly so [`crate::actor::Context`] can borrow
+/// `&LocalWeakHeader` without storing a duplicate weak reference (`ACT3-P4`).
 pub(crate) struct LocalWeakRef<P: Protocol> {
-    ptr: NonNull<ControlBlockHeader>,
+    header: LocalWeakHeader,
     _protocol: PhantomData<fn(P)>,
 }
-
-// SAFETY: `LocalWeakRef<P>` holds a weak count keeping the control block header
-// allocation live and only invokes thread-safe header operations.
-unsafe impl<P: Protocol> Send for LocalWeakRef<P> {}
-// SAFETY: `LocalWeakRef<P>` only invokes thread-safe atomic/mutex header operations.
-unsafe impl<P: Protocol> Sync for LocalWeakRef<P> {}
 
 impl<P: Protocol> LocalWeakRef<P> {
     #[inline]
     fn header(&self) -> &ControlBlockHeader {
-        // SAFETY: Holding a weak ref guarantees `weak_count >= 1`, keeping the allocation live.
-        unsafe { self.ptr.as_ref() }
+        self.header.header()
+    }
+
+    #[inline]
+    pub(crate) fn as_weak_header(&self) -> &LocalWeakHeader {
+        &self.header
+    }
+
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.header.is_closed()
+    }
+
+    #[inline]
+    pub(crate) fn has_actor_shutdown_bit(&self) -> bool {
+        self.header.has_actor_shutdown_bit()
     }
 
     #[inline]
@@ -2945,7 +2976,7 @@ impl<P: Protocol> LocalWeakRef<P> {
     pub(crate) fn upgrade(&self) -> Option<LocalStrongRef<P>> {
         if self.header().hot.0.refcount.try_upgrade_strong() {
             Some(LocalStrongRef {
-                ptr: self.ptr,
+                ptr: self.header.ptr,
                 _protocol: PhantomData,
             })
         } else {
@@ -2962,21 +2993,22 @@ impl<P: Protocol> LocalWeakRef<P> {
     pub(crate) fn self_ref_from_host(&self) -> LocalStrongRef<P> {
         self.header().hot.0.refcount.inc_strong_from_host();
         LocalStrongRef {
-            ptr: self.ptr,
+            ptr: self.header.ptr,
             _protocol: PhantomData,
         }
     }
 
     #[inline]
     pub(crate) fn weak_header(&self) -> LocalWeakHeader {
-        self.header().hot.0.refcount.inc_weak();
-        LocalWeakHeader { ptr: self.ptr }
+        self.header.clone()
     }
 
     #[inline]
     pub(crate) fn to_erased(&self) -> LocalWeakErased {
         self.header().hot.0.refcount.inc_weak();
-        LocalWeakErased { ptr: self.ptr }
+        LocalWeakErased {
+            ptr: self.header.ptr,
+        }
     }
 
     #[allow(dead_code)]
@@ -2997,27 +3029,18 @@ impl<P: Protocol> LocalWeakRef<P> {
     #[inline]
     pub(crate) fn push_response(&self, response: ResponseEnvelope) {
         let vtable = self.header().vtable;
-        // SAFETY: `self.ptr` is live while `self` holds `weak_count >= 1`.
-        unsafe { (vtable.push_response)(self.ptr, response) };
+        // SAFETY: `self.header.ptr` is live while `self` holds `weak_count >= 1`.
+        unsafe { (vtable.push_response)(self.header.ptr, response) };
     }
 }
 
 impl<P: Protocol> Clone for LocalWeakRef<P> {
     #[inline]
     fn clone(&self) -> Self {
-        self.header().hot.0.refcount.inc_weak();
         Self {
-            ptr: self.ptr,
+            header: self.header.clone(),
             _protocol: PhantomData,
         }
-    }
-}
-
-impl<P: Protocol> Drop for LocalWeakRef<P> {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `self` owns one weak reference to `self.ptr`.
-        unsafe { dec_weak_raw(self.ptr) };
     }
 }
 
@@ -3207,7 +3230,9 @@ impl<P: Protocol, A: Send + 'static> HostAnchor<P, A> {
     pub(crate) fn weak_ref(&self) -> LocalWeakRef<P> {
         self.header().hot.0.refcount.inc_weak();
         LocalWeakRef {
-            ptr: self.header_ptr(),
+            header: LocalWeakHeader {
+                ptr: self.header_ptr(),
+            },
             _protocol: PhantomData,
         }
     }
@@ -3387,7 +3412,7 @@ pub(crate) unsafe fn weak_ref_from_host_ptr<P: Protocol>(
     // SAFETY: Host anchor keeps the control block allocation live.
     unsafe { ptr.as_ref() }.hot.0.refcount.inc_weak();
     LocalWeakRef {
-        ptr,
+        header: LocalWeakHeader { ptr },
         _protocol: PhantomData,
     }
 }
@@ -3410,6 +3435,16 @@ impl<P: Protocol, A: Send + 'static> Drop for HostAnchor<P, A> {
         {
             log::error!(
                 "mailbox close_and_drain panicked during HostAnchor teardown for {}",
+                self.header().addr()
+            );
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.header().cancel_all_pending();
+        }))
+        .is_err()
+        {
+            log::error!(
+                "cancel_all_pending panicked during HostAnchor teardown for {}",
                 self.header().addr()
             );
         }

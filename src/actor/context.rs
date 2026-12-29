@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
@@ -88,10 +89,18 @@ impl LocalRequesterCell {
             .is_err()
         {
             // TTAS (test-and-test-and-set) avoids MESI Exclusive bounce storms
-            // while waiting on contention.
+            // while waiting on contention, falling back to `yield_now()` after
+            // 64 spins so O(N) scans never starve peer threads on small core
+            // counts (`ACT3-B15`).
+            let mut spins = 0u32;
             loop {
                 while self.locked.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
+                    if spins < 64 {
+                        std::hint::spin_loop();
+                        spins += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
                 if self
                     .locked
@@ -104,10 +113,11 @@ impl LocalRequesterCell {
         }
         let _guard = SpinUnlockGuard(&self.locked);
         // SAFETY: `self.locked` was acquired with `Acquire` ordering and is
-        // released by `_guard` on exit/unwind; no helper invokes user code,
+        // released by `_guard` on exit/unwind; no helper invokes user callbacks,
         // `Waker::wake`, user `R::drop`, `Waker::drop`, or keepalive drops
-        // while inside `f`, guaranteeing exclusive, non-reentrant mutable
-        // access to `PendingTable`.
+        // while inside `f` (only standard `Waker::clone` in `poll_slot` and
+        // optional `metrics` recorder increments execute inside `PendingTable`),
+        // guaranteeing exclusive, non-reentrant mutable access to `PendingTable`.
         let table = unsafe { &mut *self.inner.get() };
         f(table)
     }
@@ -204,10 +214,13 @@ impl LocalRequesterCell {
                 resp.outcome,
             )
         });
-        drop(outcome._released);
+        // Wake the waiter strictly BEFORE releasing detached resources so a
+        // panicking discarded payload or timer drop can never suppress wakeup
+        // and to minimize wake-to-run latency (`ACT3-B2`).
         if let Some(waker) = outcome.waker {
             waker.wake();
         }
+        drop(outcome._released);
     }
 
     /// Inline delivery called from `poll_with_3way_dispatch` immediately before
@@ -234,12 +247,12 @@ impl LocalRequesterCell {
                 resp.outcome,
             )
         });
-        drop(outcome._released);
         if let Some(waker) = outcome.waker
             && !waker.will_wake(current_waker)
         {
             waker.wake();
         }
+        drop(outcome._released);
     }
 
     /// Collects all uncompleted pending `MessageId`s awaiting a reply from `peer`
@@ -402,7 +415,6 @@ struct IdleState<A: Actor> {
 struct LiveBinding<P: Protocol> {
     addr: ActorAddr,
     self_weak: LocalWeakRef<P>,
-    self_header: crate::runtime::control_block::LocalWeakHeader,
     system: ActorSystem,
 }
 
@@ -412,16 +424,33 @@ impl<P: Protocol> Clone for LiveBinding<P> {
         Self {
             addr: self.addr,
             self_weak: self.self_weak.clone(),
-            self_header: self.self_header.clone(),
             system: self.system.internal_view(),
         }
     }
 }
 
+pub(crate) enum StreamBatchMode<P: Protocol> {
+    /// Active data batch from `StreamBridge<P>`: releases credits incrementally
+    /// (at half-batch boundaries and on batch completion), recycles the `Vec<P>`
+    /// buffer, and runs `finish_or_rearm` inline without extra `ActorAction`
+    /// heap allocations (`ACT3-P1`).
+    Active {
+        weak_actor: WeakActorRef<P>,
+        dispatched: usize,
+        released: usize,
+        half_batch: usize,
+        schedule_drain:
+            fn(&WeakActorRef<P>, &Arc<crate::actor::stream_consumer::StreamBridge<P>>) -> bool,
+    },
+    /// Final `on_done` keepalive holder: retains `ActorRef<P>` until the
+    /// `on_done` message handler finishes executing (or drops cleanly on close/cancel).
+    Keepalive(Option<ActorRef<P>>),
+}
+
 pub(crate) struct StreamBatch<P: Protocol> {
-    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) bridge: Arc<crate::actor::stream_consumer::StreamBridge<P>>,
     pub(crate) items: VecDeque<P>,
-    pub(crate) on_batch_done: Option<Envelope<P>>,
+    pub(crate) mode: StreamBatchMode<P>,
 }
 
 struct UnstashedFront<P: Protocol> {
@@ -490,43 +519,245 @@ impl<P: Protocol> UnstashedFront<P> {
 
     #[inline]
     fn push_stream_batch(&mut self, batch: StreamBatch<P>) {
-        if !batch.items.is_empty() || batch.on_batch_done.is_some() {
+        let has_work = !batch.items.is_empty()
+            || matches!(
+                batch.mode,
+                StreamBatchMode::Active { .. } | StreamBatchMode::Keepalive(Some(_))
+            );
+        if has_work {
             self.stream_batches.push_back(batch);
+        }
+    }
+
+    fn drop_stream_batch_isolated(mut batch: StreamBatch<P>, context_label: &str) {
+        while let Some(item) = batch.items.pop_front() {
+            if catch_unwind(AssertUnwindSafe(move || {
+                drop(item);
+            }))
+            .is_err()
+            {
+                log::error!(
+                    "stream item panicked inside Drop during {context_label} (protocol={})",
+                    P::WIRE_NAME
+                );
+            }
+        }
+        if catch_unwind(AssertUnwindSafe(move || {
+            drop(batch);
+        }))
+        .is_err()
+        {
+            log::error!(
+                "stream batch metadata panicked inside Drop during {context_label} (protocol={})",
+                P::WIRE_NAME
+            );
         }
     }
 
     fn pop_stream_next(&mut self) -> Option<Envelope<P>> {
         while let Some(batch) = self.stream_batches.front_mut() {
-            if batch.cancelled.load(Ordering::Acquire) {
-                self.stream_batches.pop_front();
+            if batch.bridge.is_cancelled() {
+                if let Some(dropped) = self.stream_batches.pop_front() {
+                    Self::drop_stream_batch_isolated(dropped, "stream cancel");
+                }
                 continue;
             }
-            if let Some(msg) = batch.items.pop_front() {
-                return Some(Envelope::one_way(
-                    None,
-                    Priority::Normal,
-                    MessageOrigin::Direct,
-                    Payload::Owned(msg),
-                ));
-            }
-            let done = batch.on_batch_done.take();
-            self.stream_batches.pop_front();
-            if done.is_some() {
-                return done;
+            match &mut batch.mode {
+                StreamBatchMode::Active {
+                    weak_actor,
+                    dispatched,
+                    released,
+                    half_batch,
+                    schedule_drain,
+                } => {
+                    // Any item returned by the PREVIOUS `pop_stream_next()` call
+                    // has now finished running its actor handler.
+                    let newly_completed = *dispatched - *released;
+                    if !batch.items.is_empty() {
+                        if newly_completed >= *half_batch {
+                            *released += newly_completed;
+                            batch.bridge.release_credits(newly_completed);
+                        }
+                        if let Some(msg) = batch.items.pop_front() {
+                            *dispatched += 1;
+                            return Some(Envelope::one_way(
+                                None,
+                                Priority::Normal,
+                                MessageOrigin::Direct,
+                                Payload::Owned(msg),
+                            ));
+                        }
+                    }
+                    // Batch exhausted: release remaining credits, recycle the
+                    // `Vec<P>` buffer back to `StreamBridge`, and rearm/finish.
+                    let remaining = *dispatched - *released;
+                    let schedule_fn = *schedule_drain;
+                    let weak_actor = weak_actor.clone();
+                    let mut finished = self
+                        .stream_batches
+                        .pop_front()
+                        .expect("stream_batches front matched");
+                    if remaining > 0 {
+                        finished.bridge.release_credits(remaining);
+                    }
+                    finished.items.clear();
+                    finished
+                        .bridge
+                        .return_recycled_buf(Vec::from(finished.items));
+                    if let Some((done_msg, keepalive)) =
+                        finished.bridge.finish_or_rearm(&weak_actor, schedule_fn)
+                    {
+                        if keepalive.is_some() {
+                            self.stream_batches.push_front(StreamBatch {
+                                bridge: finished.bridge,
+                                items: VecDeque::new(),
+                                mode: StreamBatchMode::Keepalive(keepalive),
+                            });
+                        }
+                        return Some(Envelope::one_way(
+                            None,
+                            Priority::Normal,
+                            MessageOrigin::Direct,
+                            Payload::Owned(done_msg),
+                        ));
+                    }
+                }
+                StreamBatchMode::Keepalive(_) => {
+                    if let Some(msg) = batch.items.pop_front() {
+                        return Some(Envelope::one_way(
+                            None,
+                            Priority::Normal,
+                            MessageOrigin::Direct,
+                            Payload::Owned(msg),
+                        ));
+                    }
+                    // The `on_done` handler has now finished executing -> drop keepalive.
+                    let finished = self.stream_batches.pop_front();
+                    drop(finished);
+                }
             }
         }
         None
+    }
+
+    fn drain_on_close(&mut self, self_addr: ActorAddr, wire_name: &'static str) -> usize {
+        self.flush_staging_high();
+        self.flush_staging_normal();
+        let mut released_slots = 0usize;
+        while let Some(env) = self.stashed_high.pop_front() {
+            if catch_unwind(AssertUnwindSafe(move || {
+                env.discard_on_close(self_addr);
+            }))
+            .is_err()
+            {
+                log::error!(
+                    "actor {self_addr} stashed high envelope panicked inside Drop on close (protocol={wire_name})"
+                );
+            }
+        }
+        while let Some(env) = self.stashed_normal.pop_front() {
+            if catch_unwind(AssertUnwindSafe(move || {
+                env.discard_on_close(self_addr);
+            }))
+            .is_err()
+            {
+                log::error!(
+                    "actor {self_addr} stashed normal envelope panicked inside Drop on close (protocol={wire_name})"
+                );
+            }
+        }
+        while let Some((env, holds_slot)) = self.prefetched_normal.pop_front() {
+            if holds_slot {
+                released_slots += 1;
+            }
+            if catch_unwind(AssertUnwindSafe(move || {
+                env.discard_on_close(self_addr);
+            }))
+            .is_err()
+            {
+                log::error!(
+                    "actor {self_addr} prefetched normal envelope panicked inside Drop on close (protocol={wire_name})"
+                );
+            }
+        }
+        if !self.stream_batches.is_empty() {
+            if log::log_enabled!(log::Level::Trace) {
+                let dropped_items: usize = self.stream_batches.iter().map(|b| b.items.len()).sum();
+                if dropped_items > 0 {
+                    log::trace!(
+                        "actor {self_addr} dropped {dropped_items} unconsumed stream item(s) on close (protocol={wire_name})",
+                    );
+                }
+            }
+            while let Some(batch) = self.stream_batches.pop_front() {
+                Self::drop_stream_batch_isolated(batch, "close");
+            }
+        }
+        released_slots
+    }
+}
+
+/// Cold optional actor-context state boxed lazily on first use so the common
+/// actor hot frame pays only a single pointer (`ACT3-P4`).
+struct ColdContextAux<A: Actor> {
+    idle_state: Option<IdleState<A>>,
+    node_monitors: Option<HashSet<NodeMonitorId>>,
+    intervals: Option<Vec<Weak<RepeatingCancelState>>>,
+}
+
+impl<A: Actor> ColdContextAux<A> {
+    fn new() -> Self {
+        Self {
+            idle_state: None,
+            node_monitors: None,
+            intervals: None,
+        }
     }
 }
 
 pub(crate) struct InitTransfer<A: Actor> {
     adopted: bool,
+    addr: ActorAddr,
+    system: Option<ActorSystem>,
     quit: Option<ExitReason>,
     idle_generation: u64,
-    idle_state: Option<Box<IdleState<A>>>,
+    idle_state: Option<IdleState<A>>,
     unstashed_front: Option<Box<UnstashedFront<A::Protocol>>>,
     node_monitors: Option<HashSet<NodeMonitorId>>,
     intervals: Option<Vec<Weak<RepeatingCancelState>>>,
+}
+
+impl<A: Actor> Drop for InitTransfer<A> {
+    fn drop(&mut self) {
+        // If `InitTransfer` is dropped before `adopt_init_transfer` ran (e.g.
+        // abnormal unwind or pre-adoption cancellation), clean up every
+        // transferred timer, node monitor, and unstashed envelope (`ACT3-B2`).
+        if self.adopted {
+            return;
+        }
+        if let Some(mut idle) = self.idle_state.take()
+            && let Some(t) = idle.timer.take()
+        {
+            let _ = catch_unwind(AssertUnwindSafe(move || t.cancel()));
+        }
+        if let Some(states) = self.intervals.take() {
+            for weak in states {
+                if let Some(state) = weak.upgrade() {
+                    let _ = catch_unwind(AssertUnwindSafe(move || state.cancel()));
+                }
+            }
+        }
+        if let Some(system) = self.system.take()
+            && let Some(nm) = self.node_monitors.take()
+        {
+            for id in nm {
+                let _ = catch_unwind(AssertUnwindSafe(|| system.demonitor_node(id)));
+            }
+        }
+        if let Some(mut front) = self.unstashed_front.take() {
+            let _ = front.drain_on_close(self.addr, A::Protocol::WIRE_NAME);
+        }
+    }
 }
 
 /// Execution context passed to event-based [`Actor`] lifecycle hooks and
@@ -591,10 +822,9 @@ pub struct Context<A: Actor> {
     unstashed_front: RefCell<Option<Box<UnstashedFront<A::Protocol>>>>,
     idle_active: Cell<bool>,
     idle_generation: Cell<u64>,
-    idle_state: RefCell<Option<Box<IdleState<A>>>>,
-    node_monitors: RefCell<Option<HashSet<NodeMonitorId>>>,
-    intervals: RefCell<Option<Vec<Weak<RepeatingCancelState>>>>,
-    pending_quit: Cell<Option<ExitReason>>,
+    cold: RefCell<Option<Box<ColdContextAux<A>>>>,
+    has_pending_quit: Cell<bool>,
+    pending_quit: RefCell<Option<ExitReason>>,
     /// Present only on the temporary `Context<A>` view passed into `spawn_with` /
     /// `spawn_ready_with` async initialization closures. Shares `LiveBinding`
     /// with the main actor context while relaying `quit()`, `idle_state`,
@@ -604,13 +834,6 @@ pub struct Context<A: Actor> {
     _actor: PhantomData<fn() -> A>,
 }
 
-// SAFETY: `Context<A>` is exclusively owned by a single Tokio actor task
-// alongside its `HostAnchor<A::Protocol, A>`, and never shared concurrently
-// across threads. Implementing `Send` (while remaining `!Sync` due to `Cell`)
-// lets native AFIT async handler futures holding `&mut Context<A>` migrate
-// cleanly across Tokio worker threads.
-unsafe impl<A: Actor> Send for Context<A> {}
-
 impl<A: Actor> Context<A> {
     /// Creates a live `Context<A>` bound to an active `ActorTask` with zero
     /// upfront heap allocations (requesters, node monitors, intervals, idle
@@ -618,12 +841,10 @@ impl<A: Actor> Context<A> {
     #[inline]
     pub(crate) fn new_live(self_weak: LocalWeakRef<A::Protocol>, system: ActorSystem) -> Self {
         let addr = self_weak.addr();
-        let self_header = self_weak.weak_header();
         Self {
             binding: Some(LiveBinding {
                 addr,
                 self_weak,
-                self_header,
                 system,
             }),
             current_sender: Cell::new(None),
@@ -635,10 +856,9 @@ impl<A: Actor> Context<A> {
             unstashed_front: RefCell::new(None),
             idle_active: Cell::new(false),
             idle_generation: Cell::new(0),
-            idle_state: RefCell::new(None),
-            node_monitors: RefCell::new(None),
-            intervals: RefCell::new(None),
-            pending_quit: Cell::new(None),
+            cold: RefCell::new(None),
+            has_pending_quit: Cell::new(false),
+            pending_quit: RefCell::new(None),
             init_transfer: None,
             _actor: PhantomData,
         }
@@ -647,13 +867,19 @@ impl<A: Actor> Context<A> {
     /// Creates an owned initialization-phase view of this `Context<A>` for
     /// `spawn_with` / `spawn_ready_with` async construction closures.
     ///
-    /// Shares the exact same `LiveBinding` (`addr`, `self_weak`, `self_header`,
-    /// `system`) and transfers any configured `set_idle_timeout`,
-    /// `unstashed_front`, `node_monitors`, `intervals`, or `quit()` state back
-    /// into the main `Context<A>` upon completion, failure, or panic.
+    /// Shares the exact same `LiveBinding` (`addr`, `self_weak`, `system`) and
+    /// transfers any configured `set_idle_timeout`, `unstashed_front`,
+    /// `node_monitors`, `intervals`, or `quit()` state back into the main
+    /// `Context<A>` upon completion, failure, or panic.
     pub(crate) fn spawn_init_view(&self) -> (Self, Arc<Mutex<InitTransfer<A>>>) {
+        let (addr, system) = match &self.binding {
+            Some(b) => (b.addr, Some(b.system.internal_view())),
+            None => (ActorAddr::INVALID, None),
+        };
         let transfer = Arc::new(Mutex::new(InitTransfer {
             adopted: false,
+            addr,
+            system,
             quit: None,
             idle_generation: self.idle_generation.get(),
             idle_state: None,
@@ -672,10 +898,9 @@ impl<A: Actor> Context<A> {
             unstashed_front: RefCell::new(None),
             idle_active: Cell::new(false),
             idle_generation: Cell::new(self.idle_generation.get()),
-            idle_state: RefCell::new(None),
-            node_monitors: RefCell::new(None),
-            intervals: RefCell::new(None),
-            pending_quit: Cell::new(None),
+            cold: RefCell::new(None),
+            has_pending_quit: Cell::new(false),
+            pending_quit: RefCell::new(None),
             init_transfer: Some(Arc::clone(&transfer)),
             _actor: PhantomData,
         };
@@ -690,12 +915,27 @@ impl<A: Actor> Context<A> {
         &self,
         transfer: &Mutex<InitTransfer<A>>,
     ) -> Option<ExitReason> {
-        let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
-        guard.adopted = true;
+        let (idle_gen, idle_state, unstashed_front, node_monitors, intervals, quit) = {
+            let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
+            guard.adopted = true;
+            guard.system = None;
+            (
+                guard.idle_generation,
+                guard.idle_state.take(),
+                guard.unstashed_front.take(),
+                guard.node_monitors.take(),
+                guard.intervals.take(),
+                guard.quit.take(),
+            )
+        };
         self.idle_generation
-            .set(self.idle_generation.get().max(guard.idle_generation));
-        if let Some(idle) = guard.idle_state.take() {
-            let old = self.idle_state.borrow_mut().replace(idle);
+            .set(self.idle_generation.get().max(idle_gen));
+        if let Some(idle) = idle_state {
+            let old = {
+                let mut cold_slot = self.cold.borrow_mut();
+                let cold = cold_slot.get_or_insert_with(|| Box::new(ColdContextAux::new()));
+                cold.idle_state.replace(idle)
+            };
             if let Some(mut prev) = old
                 && let Some(t) = prev.timer.take()
             {
@@ -703,23 +943,31 @@ impl<A: Actor> Context<A> {
             }
             self.idle_active.set(true);
         }
-        if let Some(front) = guard.unstashed_front.take()
+        if let Some(mut front) = unstashed_front
             && !front.is_empty()
         {
+            // Flush same-turn init staging so cross-turn High/control
+            // preemption in Phase 2 cannot invert Normal unstashed order (`ACT3-B9`).
+            front.flush_staging_high();
+            front.flush_staging_normal();
             *self.unstashed_front.borrow_mut() = Some(front);
             self.has_unstashed.set(true);
         }
-        if let Some(nm) = guard.node_monitors.take()
+        if let Some(nm) = node_monitors
             && !nm.is_empty()
         {
-            *self.node_monitors.borrow_mut() = Some(nm);
+            let mut cold_slot = self.cold.borrow_mut();
+            let cold = cold_slot.get_or_insert_with(|| Box::new(ColdContextAux::new()));
+            cold.node_monitors = Some(nm);
         }
-        if let Some(iv) = guard.intervals.take()
+        if let Some(iv) = intervals
             && !iv.is_empty()
         {
-            *self.intervals.borrow_mut() = Some(iv);
+            let mut cold_slot = self.cold.borrow_mut();
+            let cold = cold_slot.get_or_insert_with(|| Box::new(ColdContextAux::new()));
+            cold.intervals = Some(iv);
         }
-        guard.quit.take()
+        quit
     }
 
     /// Creates a minimal standalone context for macro/unit tests without an `ActorSystem`.
@@ -736,10 +984,9 @@ impl<A: Actor> Context<A> {
             unstashed_front: RefCell::new(None),
             idle_active: Cell::new(false),
             idle_generation: Cell::new(0),
-            idle_state: RefCell::new(None),
-            node_monitors: RefCell::new(None),
-            intervals: RefCell::new(None),
-            pending_quit: Cell::new(None),
+            cold: RefCell::new(None),
+            has_pending_quit: Cell::new(false),
+            pending_quit: RefCell::new(None),
             init_transfer: None,
             _actor: PhantomData,
         }
@@ -765,7 +1012,20 @@ impl<A: Actor> Context<A> {
     /// `WeakActorRef::upgrade()`.
     #[inline]
     pub fn self_ref(&self) -> ActorRef<A::Protocol> {
-        ActorRef::from_local(self.live().self_weak.self_ref_from_host())
+        let b = self.live();
+        if let Some(transfer) = &self.init_transfer {
+            // Serialize `spawn_with` init-view `self_ref()` against
+            // `adopt_init_transfer()` so an escaped `init_ctx` moved to another
+            // thread can never invoke host-only `inc_strong_from_host()` once
+            // Phase 2 starts (preventing Case-1 `0 -> 1` ABA lost messages, `ACT3-B6`).
+            let guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                !guard.adopted,
+                "Context<A> from spawn_with init closure cannot mint self_ref() after initialization completes"
+            );
+            return ActorRef::from_local(b.self_weak.self_ref_from_host());
+        }
+        ActorRef::from_local(b.self_weak.self_ref_from_host())
     }
 
     /// Returns a non-owning [`WeakActorRef`] pointing to this actor.
@@ -800,7 +1060,7 @@ impl<A: Actor> Context<A> {
     pub fn active_pending_requests(&self) -> usize {
         self.binding
             .as_ref()
-            .and_then(|b| b.self_header.requester())
+            .and_then(|b| b.self_weak.as_weak_header().requester())
             .map_or(0, LocalRequesterCell::active_user_requests)
     }
 
@@ -808,7 +1068,7 @@ impl<A: Actor> Context<A> {
     #[inline]
     pub fn mail<'c, M>(&'c self, msg: M) -> MailBuilder<'c, M> {
         match &self.binding {
-            Some(b) => MailBuilder::new_actor(b.addr, &b.system, &b.self_header, msg),
+            Some(b) => MailBuilder::new_actor(b.addr, &b.system, b.self_weak.as_weak_header(), msg),
             None => MailBuilder::new(None, None, msg),
         }
     }
@@ -820,7 +1080,11 @@ impl<A: Actor> Context<A> {
     /// `Down` is delivered immediately.
     #[inline]
     pub fn monitor<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
-        monitor_local_actor(&self.live().self_header, who, Priority::Normal)
+        monitor_local_actor(
+            self.live().self_weak.as_weak_header(),
+            who,
+            Priority::Normal,
+        )
     }
 
     /// Synonym for [`Self::monitor`].
@@ -833,7 +1097,7 @@ impl<A: Actor> Context<A> {
     /// preempts queued `Normal` messages in this actor's mailbox.
     #[inline]
     pub fn monitor_urgent<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
-        monitor_local_actor(&self.live().self_header, who, Priority::High)
+        monitor_local_actor(self.live().self_weak.as_weak_header(), who, Priority::High)
     }
 
     /// Synonym for [`Self::monitor_urgent`].
@@ -845,7 +1109,7 @@ impl<A: Actor> Context<A> {
     /// Cancels a single `monitor` subscription identified by `id`.
     #[inline]
     pub fn demonitor(&self, id: MonitorId) {
-        demonitor_local_actor(&self.live().self_header, id);
+        demonitor_local_actor(self.live().self_weak.as_weak_header(), id);
     }
 
     /// Synonym for [`Self::demonitor`].
@@ -861,14 +1125,14 @@ impl<A: Actor> Context<A> {
     /// `who` has already terminated, immediately delivers `Exit` to this actor.
     #[inline]
     pub fn link<P: Protocol>(&self, who: &ActorRef<P>) {
-        link_local_actors(&self.live().self_header, who);
+        link_local_actors(self.live().self_weak.as_weak_header(), who);
     }
 
     /// Symmetrically removes any active `link` with `who`. Does not affect
     /// existing `monitor` subscriptions.
     #[inline]
     pub fn unlink<P: Protocol>(&self, who: &ActorRef<P>) {
-        unlink_local_actors(&self.live().self_header, who);
+        unlink_local_actors(self.live().self_weak.as_weak_header(), who);
     }
 
     /// Registers a node disconnect monitor on `node_id`.
@@ -879,13 +1143,16 @@ impl<A: Actor> Context<A> {
     pub fn monitor_node(&self, node_id: NodeId) -> NodeMonitorId {
         let id = allocate_node_monitor_id();
         let b = self.live();
-        if node_id == b.system.node_id() || b.self_header.is_closed() {
+        if node_id == b.system.node_id() || self.is_closed_or_adopted() {
             return id;
         }
-        self.node_monitors
-            .borrow_mut()
-            .get_or_insert_with(HashSet::new)
-            .insert(id);
+        {
+            let mut cold_slot = self.cold.borrow_mut();
+            let cold = cold_slot.get_or_insert_with(|| Box::new(ColdContextAux::new()));
+            cold.node_monitors
+                .get_or_insert_with(HashSet::new)
+                .insert(id);
+        }
         let weak_hdr = b.self_weak.weak_header();
         b.system.register_node_monitor(
             id,
@@ -907,8 +1174,13 @@ impl<A: Actor> Context<A> {
     /// any already-queued [`NodeDown`](crate::actor::NodeDown) for `id` (`WL-B5`).
     pub fn demonitor_node(&self, id: NodeMonitorId) {
         let b = self.live();
-        if let Some(ref mut nm) = *self.node_monitors.borrow_mut() {
+        if let Some(cold) = self.cold.borrow_mut().as_mut()
+            && let Some(ref mut nm) = cold.node_monitors
+        {
             nm.remove(&id);
+            if nm.is_empty() {
+                cold.node_monitors = None;
+            }
         }
         b.system.demonitor_node(id);
     }
@@ -924,18 +1196,33 @@ impl<A: Actor> Context<A> {
     /// `unwatch_node` already cancelled `id` (`WL-B5`).
     #[inline]
     pub(crate) fn accept_node_down(&self, id: NodeMonitorId) -> bool {
-        self.node_monitors
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|nm| nm.remove(&id))
+        let mut cold_slot = self.cold.borrow_mut();
+        let Some(cold) = cold_slot.as_mut() else {
+            return false;
+        };
+        let Some(ref mut nm) = cold.node_monitors else {
+            return false;
+        };
+        let removed = nm.remove(&id);
+        if removed && nm.is_empty() {
+            cold.node_monitors = None;
+        }
+        removed
     }
 
     pub(crate) fn cleanup_node_monitors(&self) {
+        let taken = self
+            .cold
+            .borrow_mut()
+            .as_mut()
+            .and_then(|cold| cold.node_monitors.take());
         if let Some(b) = &self.binding
-            && let Some(nm) = self.node_monitors.borrow_mut().take()
+            && let Some(nm) = taken
         {
             for id in nm {
-                b.system.demonitor_node(id);
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    b.system.demonitor_node(id);
+                }));
             }
         }
     }
@@ -946,16 +1233,18 @@ impl<A: Actor> Context<A> {
     /// First `quit` reason wins until exit executes.
     #[inline]
     pub fn quit(&self, reason: ExitReason) {
-        if let Some(prev) = self.pending_quit.take() {
-            self.pending_quit.set(Some(prev));
-        } else {
+        if !self.has_pending_quit.get() {
             if let Some(slot) = &self.init_transfer {
                 let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.adopted {
+                    return;
+                }
                 if guard.quit.is_none() {
                     guard.quit = Some(reason.clone());
                 }
             }
-            self.pending_quit.set(Some(reason));
+            *self.pending_quit.borrow_mut() = Some(reason);
+            self.has_pending_quit.set(true);
         }
     }
 
@@ -1230,7 +1519,18 @@ impl<A: Actor> Context<A> {
     fn is_closed(&self) -> bool {
         self.binding
             .as_ref()
-            .is_some_and(|b| b.self_header.is_closed())
+            .is_some_and(|b| b.self_weak.is_closed())
+    }
+
+    #[inline]
+    pub(crate) fn is_closed_or_adopted(&self) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        if let Some(transfer) = &self.init_transfer {
+            return transfer.lock().unwrap_or_else(|p| p.into_inner()).adopted;
+        }
+        false
     }
 
     fn pipe_to_self_with_priority<Fut, T, Map>(
@@ -1244,12 +1544,22 @@ impl<A: Actor> Context<A> {
         T: Send + 'static,
         Map: FnOnce(Result<T, TaskFailed>) -> A::Protocol + Send + 'static,
     {
+        // Reject scheduling inside `on_exit` or on an already-adopted `spawn_with`
+        // init view so no doomed background task is spawned (`ACT3-B10`, `ACT3-B6`).
+        if self.is_closed_or_adopted() {
+            drop(fut);
+            drop(map);
+            return DetachedHandle::already_finished();
+        }
         let weak_deliver = self.live().self_weak.clone();
         let weak_cancel = weak_deliver.clone();
         let target_addr = self.self_addr();
         let sys = self.system();
-        let sys_deliver = sys.clone();
-        let sys_cancel = sys.clone();
+        // Always capture internal views (NEVER `.clone()`), so pending
+        // `pipe_to_self` tasks never hold `external_owners` and never block
+        // drop-triggered `ActorSystem` shutdown (`ACT3-B1`).
+        let sys_deliver = sys.internal_view();
+        let sys_cancel = sys.internal_view();
         sys.detached_registry().spawn_piped_async(
             &sys.handle(),
             fut,
@@ -1290,7 +1600,7 @@ impl<A: Actor> Context<A> {
                     match strong.push_envelope_no_metric(env) {
                         Ok(_) => {}
                         Err((SendError::MailboxFull, undelivered)) => {
-                            let sys_fallback = sys_cancel.clone();
+                            let sys_fallback = sys_cancel.internal_view();
                             // If `abort()` raced with a full bounded mailbox while the
                             // system is still live, offload async backpressure wait to a
                             // tracked detached task; during `ActorSystem::shutdown()` the
@@ -1332,7 +1642,7 @@ impl<A: Actor> Context<A> {
     where
         F: FnOnce(&mut A, &mut Context<A>) + Send + 'static,
     {
-        if self.is_closed() {
+        if self.is_closed_or_adopted() {
             return Scheduled::cancelled();
         }
         let self_ref = self.self_ref();
@@ -1355,7 +1665,7 @@ impl<A: Actor> Context<A> {
     where
         F: FnOnce(&mut A, &mut Context<A>) + Send + 'static,
     {
-        if self.is_closed() {
+        if self.is_closed_or_adopted() {
             return Scheduled::cancelled();
         }
         let weak = self.self_weak();
@@ -1394,7 +1704,7 @@ impl<A: Actor> Context<A> {
     ) where
         F: FnMut(&mut A, &mut Context<A>) + Send + 'static,
     {
-        if self.is_closed() {
+        if self.is_closed_or_adopted() {
             return;
         }
         let effective_timeout = if matches!(repeat, IdleRepeat::Repeat) && timeout.is_zero() {
@@ -1405,11 +1715,22 @@ impl<A: Actor> Context<A> {
         let now = self.system().clock().now();
         let next_gen = self.idle_generation.get().wrapping_add(1).max(1);
         self.idle_generation.set(next_gen);
+        // Eagerly synchronize `idle_generation` into `InitTransfer` so even if a
+        // `spawn_with` init context is retained past `adopt_init_transfer`, the
+        // main `Context` never reuses an already-scheduled probe generation (`ACT3-B6`).
+        if let Some(transfer) = &self.init_transfer {
+            let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.adopted {
+                return;
+            }
+            guard.idle_generation = guard.idle_generation.max(next_gen);
+        }
 
         let old_timer = {
-            let mut slot = self.idle_state.borrow_mut();
-            let old = slot.as_mut().and_then(|s| s.timer.take());
-            *slot = Some(Box::new(IdleState {
+            let mut cold_slot = self.cold.borrow_mut();
+            let cold = cold_slot.get_or_insert_with(|| Box::new(ColdContextAux::new()));
+            let old = cold.idle_state.as_mut().and_then(|s| s.timer.take());
+            cold.idle_state = Some(IdleState {
                 generation: next_gen,
                 timeout: effective_timeout,
                 ref_mode,
@@ -1417,7 +1738,7 @@ impl<A: Actor> Context<A> {
                 last_activity: now,
                 timer: None,
                 callback: Some(Box::new(f)),
-            }));
+            });
             old
         };
         if let Some(t) = old_timer {
@@ -1429,7 +1750,8 @@ impl<A: Actor> Context<A> {
             return;
         };
         let sched = self.schedule_idle_probe(deadline, next_gen, ref_mode);
-        if let Some(state) = self.idle_state.borrow_mut().as_mut()
+        if let Some(cold) = self.cold.borrow_mut().as_mut()
+            && let Some(state) = cold.idle_state.as_mut()
             && state.generation == next_gen
         {
             state.timer = Some(sched);
@@ -1447,12 +1769,21 @@ impl<A: Actor> Context<A> {
         // can never collide with an older generation (eliminating ABA).
         let next_gen = self.idle_generation.get().wrapping_add(1).max(1);
         self.idle_generation.set(next_gen);
+        if let Some(transfer) = &self.init_transfer {
+            let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
+            guard.idle_generation = guard.idle_generation.max(next_gen);
+        }
         self.idle_active.set(false);
-        let old = self.idle_state.borrow_mut().take();
-        if let Some(mut state) = old
-            && let Some(t) = state.timer.take()
-        {
-            t.cancel();
+        let old = self
+            .cold
+            .borrow_mut()
+            .as_mut()
+            .and_then(|cold| cold.idle_state.take());
+        if let Some(mut state) = old {
+            if let Some(t) = state.timer.take() {
+                let _ = catch_unwind(AssertUnwindSafe(move || t.cancel()));
+            }
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(state)));
         }
     }
 
@@ -1519,8 +1850,8 @@ impl<A: Actor> Context<A> {
 
         let now = self.system().clock().now();
         let action = {
-            let mut slot = self.idle_state.borrow_mut();
-            let Some(state) = slot.as_mut() else {
+            let mut cold_slot = self.cold.borrow_mut();
+            let Some(state) = cold_slot.as_mut().and_then(|c| c.idle_state.as_mut()) else {
                 return;
             };
             if state.generation != generation {
@@ -1551,7 +1882,8 @@ impl<A: Actor> Context<A> {
             IdleAction::Ignore => {}
             IdleAction::Reschedule { deadline, ref_mode } => {
                 let sched = self.schedule_idle_probe(deadline, generation, ref_mode);
-                if let Some(state) = self.idle_state.borrow_mut().as_mut()
+                if let Some(cold) = self.cold.borrow_mut().as_mut()
+                    && let Some(state) = cold.idle_state.as_mut()
                     && state.generation == generation
                 {
                     state.timer = Some(sched);
@@ -1568,29 +1900,30 @@ impl<A: Actor> Context<A> {
                 callback(actor, self);
 
                 // Re-check whether the callback cleared/replaced the idle timeout or requested quit.
-                if self.has_pending_quit()
-                    || self
-                        .binding
-                        .as_ref()
-                        .is_some_and(|b| b.self_header.is_closed())
-                {
+                if self.has_pending_quit() || self.is_closed() {
                     self.clear_idle_timeout();
                     return;
                 }
 
                 match repeat {
                     IdleRepeat::Once => {
-                        let mut slot = self.idle_state.borrow_mut();
-                        if slot.as_ref().is_some_and(|s| s.generation == generation) {
-                            *slot = None;
+                        let mut cold_slot = self.cold.borrow_mut();
+                        if let Some(cold) = cold_slot.as_mut()
+                            && cold
+                                .idle_state
+                                .as_ref()
+                                .is_some_and(|s| s.generation == generation)
+                        {
+                            cold.idle_state = None;
                             self.idle_active.set(false);
                         }
                     }
                     IdleRepeat::Repeat => {
                         let next_base = self.system().clock().now();
                         let still_same = {
-                            let mut slot = self.idle_state.borrow_mut();
-                            if let Some(state) = slot.as_mut()
+                            let mut cold_slot = self.cold.borrow_mut();
+                            if let Some(state) =
+                                cold_slot.as_mut().and_then(|c| c.idle_state.as_mut())
                                 && state.generation == generation
                             {
                                 state.last_activity = next_base;
@@ -1603,7 +1936,8 @@ impl<A: Actor> Context<A> {
                         if still_same && let Some(next_deadline) = next_base.checked_add(timeout) {
                             let sched =
                                 self.schedule_idle_probe(next_deadline, generation, ref_mode);
-                            if let Some(state) = self.idle_state.borrow_mut().as_mut()
+                            if let Some(cold) = self.cold.borrow_mut().as_mut()
+                                && let Some(state) = cold.idle_state.as_mut()
                                 && state.generation == generation
                             {
                                 state.timer = Some(sched);
@@ -1646,7 +1980,7 @@ impl<A: Actor> Context<A> {
         strong_self: bool,
         callback: IdleCallbackFn<A>,
     ) -> Scheduled {
-        if self.is_closed() {
+        if self.is_closed_or_adopted() {
             return Scheduled::cancelled();
         }
         let effective_period = if period.is_zero() {
@@ -1659,9 +1993,16 @@ impl<A: Actor> Context<A> {
         };
         let cancel_state = RepeatingCancelState::new();
         {
-            let mut slot = self.intervals.borrow_mut();
-            let list = slot.get_or_insert_with(Vec::new);
-            list.retain(|w| w.strong_count() > 0);
+            let mut cold_slot = self.cold.borrow_mut();
+            let cold = cold_slot.get_or_insert_with(|| Box::new(ColdContextAux::new()));
+            let list = cold.intervals.get_or_insert_with(Vec::new);
+            // Prune both dropped AND already-cancelled intervals so retaining
+            // cancelled `Scheduled` handles on long-lived actors cannot grow
+            // this table without bound (`ACT3-B14`).
+            list.retain(|w| w.upgrade().is_some_and(|s| !s.is_cancelled()));
+            if list.capacity() > 32 && list.len().saturating_mul(4) <= list.capacity() {
+                list.shrink_to(list.len().saturating_mul(2).max(16));
+            }
             list.push(Arc::downgrade(&cancel_state));
         }
         Self::arm_next_interval_tick(
@@ -1706,10 +2047,7 @@ impl<A: Actor> Context<A> {
                             callback(actor, ctx);
                             if !state_for_fire.is_cancelled()
                                 && !ctx.has_pending_quit()
-                                && ctx
-                                    .binding
-                                    .as_ref()
-                                    .is_none_or(|b| !b.self_header.is_closed())
+                                && !ctx.is_closed()
                             {
                                 let now = ctx.system().clock().now();
                                 let next_opt = match deadline.checked_add(period) {
@@ -1752,10 +2090,7 @@ impl<A: Actor> Context<A> {
                                 callback(actor, ctx);
                                 if !state_for_fire.is_cancelled()
                                     && !ctx.has_pending_quit()
-                                    && ctx
-                                        .binding
-                                        .as_ref()
-                                        .is_none_or(|b| !b.self_header.is_closed())
+                                    && !ctx.is_closed()
                                 {
                                     let now = ctx.system().clock().now();
                                     let next_opt = match deadline.checked_add(period) {
@@ -1780,15 +2115,17 @@ impl<A: Actor> Context<A> {
                 }),
             )
         };
+        if tick.is_cancelled() {
+            // Stopped clock rejected the tick: mark repeating handle cancelled
+            // so `Scheduled::is_cancelled()` accurately reports `true` (`ACT3-B14`).
+            cancel_state.cancel();
+        }
         cancel_state.set_current_tick(tick);
     }
 
     #[inline]
     fn has_pending_quit(&self) -> bool {
-        let q = self.pending_quit.take();
-        let is_some = q.is_some();
-        self.pending_quit.set(q);
-        is_some
+        self.has_pending_quit.get()
     }
 
     #[inline(always)]
@@ -1801,7 +2138,9 @@ impl<A: Actor> Context<A> {
     #[cold]
     fn touch_activity_slow(&self) {
         let now = self.system().clock().now();
-        if let Some(state) = self.idle_state.borrow_mut().as_mut() {
+        if let Some(cold) = self.cold.borrow_mut().as_mut()
+            && let Some(state) = cold.idle_state.as_mut()
+        {
             state.last_activity = now;
         }
     }
@@ -1810,10 +2149,15 @@ impl<A: Actor> Context<A> {
     /// actor (invoked during exit step 2).
     pub(crate) fn cleanup_timers(&self) {
         self.clear_idle_timeout();
-        if let Some(states) = self.intervals.borrow_mut().take() {
+        let states = self
+            .cold
+            .borrow_mut()
+            .as_mut()
+            .and_then(|cold| cold.intervals.take());
+        if let Some(states) = states {
             for weak in states {
                 if let Some(state) = weak.upgrade() {
-                    state.cancel();
+                    let _ = catch_unwind(AssertUnwindSafe(move || state.cancel()));
                 }
             }
         }
@@ -1847,7 +2191,16 @@ impl<A: Actor> Context<A> {
         self.current_priority.set(Priority::Normal);
         if self.has_current_broadcast.get() {
             self.has_current_broadcast.set(false);
-            *self.current_broadcast.borrow_mut() = None;
+            let dropped = self.current_broadcast.borrow_mut().take();
+            if let Some(arc) = dropped
+                && catch_unwind(AssertUnwindSafe(move || drop(arc))).is_err()
+            {
+                log::error!(
+                    "actor {} broadcast payload panicked inside Drop (protocol={})",
+                    self.self_addr(),
+                    A::Protocol::WIRE_NAME,
+                );
+            }
         }
     }
 
@@ -1884,7 +2237,7 @@ impl<A: Actor> Context<A> {
     pub(crate) fn self_header_weak(
         &self,
     ) -> Option<crate::runtime::control_block::LocalWeakHeader> {
-        self.binding.as_ref().map(|b| b.self_header.clone())
+        self.binding.as_ref().map(|b| b.self_weak.weak_header())
     }
 
     #[inline]
@@ -1963,13 +2316,12 @@ impl<A: Actor> Context<A> {
 
     /// Enqueues a cancellable `consume_stream` batch isolated from `Stash<P>`.
     pub(crate) fn push_stream_batch(&self, batch: StreamBatch<A::Protocol>) {
-        if batch.items.is_empty() && batch.on_batch_done.is_none() {
-            return;
-        }
         let mut slot = self.unstashed_front.borrow_mut();
         let front = slot.get_or_insert_with(|| Box::new(UnstashedFront::new()));
         front.push_stream_batch(batch);
-        self.has_unstashed.set(true);
+        if !front.is_empty() {
+            self.has_unstashed.set(true);
+        }
     }
 
     #[inline]
@@ -2012,48 +2364,23 @@ impl<A: Actor> Context<A> {
             return 0;
         }
         self.has_unstashed.set(false);
-        let mut released_slots = 0usize;
         let front = self.unstashed_front.borrow_mut().take();
         if let Some(mut front) = front {
-            front.flush_staging_high();
-            front.flush_staging_normal();
-            while let Some(env) = front.stashed_high.pop_front() {
-                env.discard_on_close(self_addr);
-            }
-            while let Some(env) = front.stashed_normal.pop_front() {
-                env.discard_on_close(self_addr);
-            }
-            while let Some((env, holds_slot)) = front.prefetched_normal.pop_front() {
-                if holds_slot {
-                    released_slots += 1;
-                }
-                env.discard_on_close(self_addr);
-            }
-            if !front.stream_batches.is_empty() {
-                if log::log_enabled!(log::Level::Trace) {
-                    let dropped_items: usize = front
-                        .stream_batches
-                        .iter()
-                        .map(|b| b.items.len() + usize::from(b.on_batch_done.is_some()))
-                        .sum();
-                    if dropped_items > 0 {
-                        log::trace!(
-                            "actor {self_addr} dropped {dropped_items} unconsumed stream item(s) on close (protocol={})",
-                            A::Protocol::WIRE_NAME,
-                        );
-                    }
-                }
-                front.stream_batches.clear();
-            }
+            front.drain_on_close(self_addr, A::Protocol::WIRE_NAME)
+        } else {
+            0
         }
-        released_slots
     }
 
     /// Takes the pending quit reason if `quit()` was called.
     #[doc(hidden)]
     #[inline]
     pub fn __take_quit_reason(&self) -> Option<ExitReason> {
-        self.pending_quit.take()
+        if !self.has_pending_quit.get() {
+            return None;
+        }
+        self.has_pending_quit.set(false);
+        self.pending_quit.borrow_mut().take()
     }
 }
 
@@ -2068,10 +2395,12 @@ impl<A: Actor> Drop for Context<A> {
             let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.adopted {
                 guard.idle_generation = guard.idle_generation.max(self.idle_generation.get());
-                guard.idle_state = self.idle_state.borrow_mut().take();
+                if let Some(mut cold) = self.cold.borrow_mut().take() {
+                    guard.idle_state = cold.idle_state.take();
+                    guard.node_monitors = cold.node_monitors.take();
+                    guard.intervals = cold.intervals.take();
+                }
                 guard.unstashed_front = self.unstashed_front.borrow_mut().take();
-                guard.node_monitors = self.node_monitors.borrow_mut().take();
-                guard.intervals = self.intervals.borrow_mut().take();
                 return;
             }
             drop(guard);
@@ -2178,14 +2507,14 @@ mod tests {
 
     #[test]
     fn act_b6_pop_unstashed_normal_prefers_prefetched_over_stream_batches() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        use super::{Context, StreamBatch};
+        use super::{Context, StreamBatch, StreamBatchMode};
         use crate::actor::Actor;
+        use crate::actor::stream_consumer::StreamBridge;
         use crate::id::{CodecId, ProtocolId, ProtocolVersion};
         use crate::mailbox::{Envelope, EnvelopeBody, MessageOrigin, Priority};
         use crate::protocol::{Payload, Protocol};
+
+        fn assert_send<T: Send>() {}
 
         #[derive(Clone, Debug, PartialEq, Eq)]
         enum TestProto {
@@ -2212,15 +2541,18 @@ mod tests {
             type Protocol = TestProto;
         }
 
+        // Verify `Context<A>` stays auto-`Send` without manual `unsafe impl Send` (`ACT3-B15`).
+        assert_send::<Context<DummyActor>>();
+
         let ctx = Context::<DummyActor>::__new_test_context();
 
         // 1. Push a stream batch (lowest priority within normal unstashed front).
         let mut stream_items = std::collections::VecDeque::new();
         stream_items.push_back(TestProto::Val(300));
         ctx.push_stream_batch(StreamBatch {
-            cancelled: Arc::new(AtomicBool::new(false)),
+            bridge: StreamBridge::dummy_for_test(),
             items: stream_items,
-            on_batch_done: None,
+            mode: StreamBatchMode::Keepalive(None),
         });
 
         // 2. Push a prefetched normal envelope (must rank strictly ahead of stream_batches).

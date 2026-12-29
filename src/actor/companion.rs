@@ -250,48 +250,50 @@ impl<P: Protocol> ActorCompanion<P> {
             return None;
         }
 
-        // 1. Drain live Control signals (highest priority).
-        while let Some(sig) = self.anchor.mailbox().pop_control() {
-            match sig {
-                ControlSignal::Kill => {
-                    self.finalize_exit(ExitReason::Kill);
-                    return Some(CompanionEvent::Stop(ExitReason::Kill));
-                }
-                ControlSignal::Quit(reason) => {
-                    self.finalize_exit(reason.clone());
-                    return Some(CompanionEvent::Stop(reason));
-                }
-                ControlSignal::UserShutdown => {
-                    self.draining_shutdown = true;
-                }
-                ControlSignal::Unreachable => {
-                    // Companion holds `self.actor_ref`, so Unreachable only fires if
-                    // forced internally; treat as graceful drain.
-                    self.draining_shutdown = true;
-                }
-                ControlSignal::LinkedExit(seq, exit) => {
-                    if !self.anchor.header().accept_linked_exit(exit.source, seq) {
-                        continue;
-                    }
-                    if exit.reason == ExitReason::Kill {
+        // 1. Drain live Control & defensive Response lanes only when aux work is queued (`ACT3-P5`).
+        if self.anchor.mailbox().has_aux_pending() {
+            while let Some(sig) = self.anchor.mailbox().pop_control() {
+                match sig {
+                    ControlSignal::Kill => {
                         self.finalize_exit(ExitReason::Kill);
                         return Some(CompanionEvent::Stop(ExitReason::Kill));
                     }
-                    if !exit.reason.is_normal() {
-                        let reason = exit.reason;
+                    ControlSignal::Quit(reason) => {
                         self.finalize_exit(reason.clone());
                         return Some(CompanionEvent::Stop(reason));
                     }
+                    ControlSignal::UserShutdown => {
+                        self.draining_shutdown = true;
+                    }
+                    ControlSignal::Unreachable => {
+                        // Companion holds `self.actor_ref`, so Unreachable only fires if
+                        // forced internally; treat as graceful drain.
+                        self.draining_shutdown = true;
+                    }
+                    ControlSignal::LinkedExit(seq, exit) => {
+                        if !self.anchor.header().accept_linked_exit(exit.source, seq) {
+                            continue;
+                        }
+                        if exit.reason == ExitReason::Kill {
+                            self.finalize_exit(ExitReason::Kill);
+                            return Some(CompanionEvent::Stop(ExitReason::Kill));
+                        }
+                        if !exit.reason.is_normal() {
+                            let reason = exit.reason;
+                            self.finalize_exit(reason.clone());
+                            return Some(CompanionEvent::Stop(reason));
+                        }
+                    }
+                    ControlSignal::NodeDown(_, _) => {}
                 }
-                ControlSignal::NodeDown(_, _) => {}
             }
-        }
 
-        // Defensively drain any unexpected responses (bounded to 64 per call;
-        // `disable_responses()` already blocks new response enqueues, `G17-BUG-03`).
-        for _ in 0..64 {
-            if self.anchor.mailbox().pop_response().is_none() {
-                break;
+            // Defensively drain any unexpected responses (bounded to 64 per call;
+            // `disable_responses()` already blocks new response enqueues, `G17-BUG-03`).
+            for _ in 0..64 {
+                if self.anchor.mailbox().pop_response().is_none() {
+                    break;
+                }
             }
         }
 
@@ -557,11 +559,12 @@ mod tests {
             .spawn_ready(BroadcastActor::<CompProto>::new())
             .await
             .unwrap();
+        // `BroadcastActor` is `StrictFifo`: `Subscribe` sent before `Publish`
+        // from the same client executes strictly before publication.
         client
             .mail(BroadcastMessage::Subscribe(comp_ref.clone()))
             .send(&bc)
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(15)).await;
 
         client.mail(Note(7)).send(&comp_ref).unwrap();
         let req_fut = client

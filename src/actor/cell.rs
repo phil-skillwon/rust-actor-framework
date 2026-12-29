@@ -143,6 +143,52 @@ where
     spawn_event_actor_hooked(system, actor, opts, ready_tx, |_| {})
 }
 
+/// Zero-`unsafe` RAII guard constructed strictly BEFORE `handle.spawn(...)`
+/// so that even if a spawned `ActorTask` is dropped before its first poll (e.g.
+/// shutting-down attached runtime) or unwinds unexpectedly, pending requests
+/// are cancelled and `addr` is unregistered from `active_actors` (`ACT3-B2`).
+struct ActiveActorDropGuard {
+    system: ActorSystem,
+    addr: ActorAddr,
+    header: crate::runtime::control_block::LocalWeakHeader,
+    armed: bool,
+}
+
+impl ActiveActorDropGuard {
+    #[inline]
+    fn new(
+        system: ActorSystem,
+        addr: ActorAddr,
+        header: crate::runtime::control_block::LocalWeakHeader,
+    ) -> Self {
+        Self {
+            system,
+            addr,
+            header,
+            armed: true,
+        }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveActorDropGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.header.cancel_all_pending();
+            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.system.unregister_active_actor(self.addr);
+            }));
+        }
+    }
+}
+
 /// Spawns an event-based actor onto `system.handle()`, executing `before_schedule`
 /// strictly AFTER active registration and strictly BEFORE submitting `ActorTask`
 /// to the Tokio scheduler (used by atomic `spawn_linked` / `spawn_monitored`).
@@ -175,12 +221,18 @@ where
         anchor,
     )?;
 
+    let drop_guard = ActiveActorDropGuard::new(
+        system.internal_view(),
+        addr,
+        anchor.weak_ref().weak_header(),
+    );
+
     before_schedule(&actor_ref);
 
     let sys_view = system.internal_view();
     system
         .handle()
-        .spawn(run_actor_task(addr, sys_view, anchor, ready_tx));
+        .spawn(run_actor_task(drop_guard, addr, sys_view, anchor, ready_tx));
 
     Ok(actor_ref)
 }
@@ -220,10 +272,16 @@ where
         anchor,
     )?;
 
+    let drop_guard = ActiveActorDropGuard::new(
+        system.internal_view(),
+        addr,
+        anchor.weak_ref().weak_header(),
+    );
+
     let sys_view = system.internal_view();
-    system
-        .handle()
-        .spawn(run_actor_task_with(addr, sys_view, anchor, init, ready_tx));
+    system.handle().spawn(run_actor_task_with(
+        drop_guard, addr, sys_view, anchor, init, ready_tx,
+    ));
 
     Ok(actor_ref)
 }
@@ -237,7 +295,7 @@ enum AsyncPollOutcome<T> {
 /// Polls an async future (`on_start` or `dispatch_async`) under SPEC §2.2's
 /// 3-way `.await` multiplexing discipline:
 /// 1. `ControlSignal::Kill` immediately returns `AsyncPollOutcome::Killed`,
-///    dropping `fut` at the `.await` suspension point.
+///    dropping `fut` inside `catch_unwind` at the `.await` suspension point.
 /// 2. `Response` envelopes drain in real time BEFORE polling `fut` (never
 ///    touching `&mut A`).
 /// 3. Non-Kill control signals (`NodeDown`, `LinkedExit`, `UserShutdown`,
@@ -254,87 +312,191 @@ where
     P: Protocol,
     F: Future<Output = T>,
 {
-    let mut fut = pin!(fut);
-    let mut wake_fut = pin!(mailbox.wake_slot().notified());
-    let mut wake_armed = false;
+    let saw_kill = std::sync::atomic::AtomicBool::new(false);
+    let saw_kill_ref = &saw_kill;
 
-    poll_fn(|cx| {
-        // Every external executor wakeup must poll `fut` at least once unless
-        // preempted by `Kill`, because an external future inside `fut` (sleep,
-        // Notify, IO) may have coalesced its wakeup onto the same task `Waker`.
-        let mut should_poll_fut = true;
-        loop {
-            // 1. Once `fut` has suspended at least once (`wake_armed == true`),
-            //    consume any pending WakeSlot permit and re-arm `WAKE_PARKED`
-            //    BEFORE draining Control/Response (`ACT-B2` / `ACT-P2`). This
-            //    eliminates the spurious double-poll after every RPC reply
-            //    while keeping zero atomic overhead for zero-suspend handlers.
-            if wake_armed {
-                while wake_fut.as_mut().poll(cx).is_ready() {
-                    wake_fut.set(mailbox.wake_slot().notified());
+    // Nested stack-pinned `async move` ensures `fut` drops INSIDE the single
+    // outer `catch_unwind` on ALL exit paths (`Completed`, `Killed`, `Panicked`),
+    // eliminating uncaught `Future::drop` unwinds with zero `unsafe`, zero heap
+    // allocation, and only ONE `catch_unwind` per poll (`ACT3-B2`).
+    let mut inner = pin!(async move {
+        let mut fut = pin!(fut);
+        let mut wake_fut = pin!(mailbox.wake_slot().notified());
+        let mut wake_armed = false;
+
+        poll_fn(|cx| {
+            // Every external executor wakeup must poll `fut` at least once unless
+            // preempted by `Kill`, because an external future inside `fut` (sleep,
+            // Notify, IO) may have coalesced its wakeup onto the same task `Waker`.
+            let mut should_poll_fut = true;
+            loop {
+                // 1. Once `fut` has suspended at least once (`wake_armed == true`),
+                //    consume any pending WakeSlot permit and re-arm `WAKE_PARKED`
+                //    BEFORE draining Control/Response (`ACT-B2` / `ACT-P2`).
+                //    Pre-arming strictly before Step 4 sends the next RPC avoids
+                //    cross-core `WakeSlot` CAS collisions with fast responders!
+                if wake_armed {
+                    while wake_fut.as_mut().poll(cx).is_ready() {
+                        wake_fut.set(mailbox.wake_slot().notified());
+                    }
                 }
-            }
 
-            // 2. Check Control channel: preempt immediately on Kill or active
-            //    linked Kill; defer all other signals.
-            while let Some(sig) = mailbox.pop_control() {
-                match sig {
-                    ControlSignal::Kill => return Poll::Ready(AsyncPollOutcome::Killed),
-                    ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
-                        if header.accept_linked_exit(exit.source, seq) {
+                // 2. Check Control channel: preempt immediately on Kill or active
+                //    linked Kill; defer all other signals.
+                while let Some(sig) = mailbox.pop_control() {
+                    match sig {
+                        ControlSignal::Kill => {
+                            saw_kill_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                             return Poll::Ready(AsyncPollOutcome::Killed);
                         }
+                        ControlSignal::LinkedExit(seq, ref exit)
+                            if exit.reason == ExitReason::Kill =>
+                        {
+                            if header.accept_linked_exit(exit.source, seq) {
+                                saw_kill_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Poll::Ready(AsyncPollOutcome::Killed);
+                            }
+                        }
+                        other => deferred_controls.push_back(other),
                     }
-                    other => deferred_controls.push_back(other),
+                }
+
+                // 3. Drain Response channel in real time before polling the suspended
+                //    handler future.
+                while let Some(resp) = mailbox.pop_response() {
+                    on_response(resp, cx.waker());
+                    should_poll_fut = true;
+                }
+
+                if !should_poll_fut {
+                    return Poll::Pending;
+                }
+                should_poll_fut = false;
+
+                // 4. Poll the handler / on_start future with event-actor guard
+                //    (covered by the single outer `catch_unwind`).
+                let poll_res = {
+                    let _guard = EventActorContextGuard::enter();
+                    fut.as_mut().poll(cx)
+                };
+                if let Poll::Ready(val) = poll_res {
+                    return Poll::Ready(AsyncPollOutcome::Completed(val));
+                }
+
+                // 5. On the first suspension, arm `wake_fut` (`SeqCst` `WAKE_PARKED`)
+                //    before re-checking `has_aux_pending_seqcst()` (Dekker pair).
+                //    On subsequent suspensions, `wake_fut` is already armed from
+                //    Step 1; re-loop only if a Control or Response arrived during Step 4.
+                if !wake_armed {
+                    while wake_fut.as_mut().poll(cx).is_ready() {
+                        wake_fut.set(mailbox.wake_slot().notified());
+                    }
+                    wake_armed = true;
+                }
+                if !mailbox.has_aux_pending_seqcst() {
+                    return Poll::Pending;
                 }
             }
+        })
+        .await
+    });
 
-            // 3. Drain Response channel in real time before polling the suspended
-            //    handler future.
-            while let Some(resp) = mailbox.pop_response() {
-                on_response(resp, cx.waker());
-                should_poll_fut = true;
-            }
-
-            if !should_poll_fut {
-                return Poll::Pending;
-            }
-            should_poll_fut = false;
-
-            // 4. Poll the handler / on_start future inside `catch_unwind` with
-            //    event-actor guard.
-            match catch_unwind(AssertUnwindSafe(|| {
-                let _guard = EventActorContextGuard::enter();
-                fut.as_mut().poll(cx)
-            })) {
-                Ok(Poll::Ready(val)) => return Poll::Ready(AsyncPollOutcome::Completed(val)),
-                Err(payload) => {
-                    return Poll::Ready(AsyncPollOutcome::Panicked(
-                        PanicError::from_panic_payload(&*payload),
-                    ));
+    poll_fn(|cx| {
+        match catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll(cx))) {
+            Ok(poll) => poll,
+            Err(payload) => {
+                let err = PanicError::from_panic_payload(&*payload);
+                if saw_kill.load(std::sync::atomic::Ordering::Relaxed) {
+                    log::error!(
+                        "actor {} async future panicked inside Drop during Kill cancellation: {err}",
+                        header.addr()
+                    );
+                    Poll::Ready(AsyncPollOutcome::Killed)
+                } else {
+                    Poll::Ready(AsyncPollOutcome::Panicked(err))
                 }
-                Ok(Poll::Pending) => {}
-            }
-
-            // 5. On the first suspension, arm `wake_fut` (`SeqCst` `WAKE_PARKED`)
-            //    before re-checking `has_aux_pending_seqcst()` (Dekker pair).
-            //    On subsequent suspensions, `wake_fut` is already armed from
-            //    Step 1; re-loop only if a Control or Response arrived during Step 4.
-            if !wake_armed {
-                while wake_fut.as_mut().poll(cx).is_ready() {
-                    wake_fut.set(mailbox.wake_slot().notified());
-                }
-                wake_armed = true;
-            }
-            if !mailbox.has_aux_pending_seqcst() {
-                return Poll::Pending;
             }
         }
     })
     .await
 }
 
+/// Scans early Phase-1 control signals before `on_start` / `init` begins,
+/// aligning with `BLK-B1`: never breaks prematurely on `Unreachable` (so
+/// trailing `Kill` / `LinkedExit(Kill)` always win and queued send-then-drop
+/// envelopes are preserved for Phase-2 draining, `ACT3-B12`).
+fn scan_phase1_early_controls<P: Protocol>(
+    header: &crate::runtime::control_block::ControlBlockHeader,
+    mailbox: &ActorMailbox<P>,
+    deferred_controls: &mut VecDeque<ControlSignal>,
+) -> Option<ExitReason> {
+    let mut first_quit: Option<ExitReason> = None;
+    let mut saw_unreachable = false;
+    while let Some(sig) = mailbox.pop_control() {
+        match sig {
+            ControlSignal::Kill => return Some(ExitReason::Kill),
+            ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                if header.accept_linked_exit(exit.source, seq) {
+                    return Some(ExitReason::Kill);
+                }
+            }
+            ControlSignal::Quit(r) => {
+                if first_quit.is_none() {
+                    first_quit = Some(r);
+                }
+            }
+            ControlSignal::Unreachable => {
+                saw_unreachable = true;
+            }
+            other => deferred_controls.push_back(other),
+        }
+    }
+    if let Some(q) = first_quit {
+        return Some(q);
+    }
+    if saw_unreachable {
+        if mailbox.has_envelopes() || !deferred_controls.is_empty() {
+            // Preserve send-then-drop delivery guarantee: run init and drain
+            // queued envelopes in Phase 2 before exiting `Unreachable`.
+            deferred_controls.push_back(ControlSignal::Unreachable);
+            return None;
+        }
+        return Some(ExitReason::Unreachable);
+    }
+    None
+}
+
+/// Re-checks the control lane immediately after `on_start` / `init` returns
+/// `Ok(...)` so a synchronous `Kill` / `LinkedExit(Kill)` always preempts both
+/// `spawn_ready*` success and voluntary `ctx.quit(...)` (`ACT3-B8`).
+fn check_post_init_kill<P: Protocol>(
+    header: &crate::runtime::control_block::ControlBlockHeader,
+    mailbox: &ActorMailbox<P>,
+    deferred_controls: &mut VecDeque<ControlSignal>,
+) -> bool {
+    while let Some(sig) = mailbox.pop_control() {
+        match sig {
+            ControlSignal::Kill => return true,
+            ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
+                if header.accept_linked_exit(exit.source, seq) {
+                    return true;
+                }
+            }
+            other => deferred_controls.push_back(other),
+        }
+    }
+    false
+}
+
+/// Forces `FnOnce` closure inference for `catch_unwind` when returning a
+/// `Future` that borrows `&mut A` and `&mut Context<A>` (`ACT3-B2`).
+#[inline]
+fn catch_unwind_once<F: FnOnce() -> R, R>(f: F) -> std::thread::Result<R> {
+    catch_unwind(AssertUnwindSafe(f))
+}
+
 async fn run_actor_task<A>(
+    mut drop_guard: ActiveActorDropGuard,
     addr: ActorAddr,
     system: ActorSystem,
     mut anchor: HostAnchor<A::Protocol, A>,
@@ -348,46 +510,36 @@ async fn run_actor_task<A>(
 
     // ── Phase 1: Initializing (`on_start`) ───────────────────────────────────
     let init_exit_reason: Option<ExitReason> = {
-        // Check if Kill or Unreachable already arrived before `on_start` even started.
-        let mut early_reason = None;
-        while let Some(sig) = anchor.mailbox().pop_control() {
-            match sig {
-                ControlSignal::Kill => {
-                    early_reason = Some(ExitReason::Kill);
-                    break;
-                }
-                ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
-                    if anchor.header().accept_linked_exit(exit.source, seq) {
-                        early_reason = Some(ExitReason::Kill);
-                        break;
-                    }
-                }
-                ControlSignal::Unreachable => {
-                    early_reason = Some(ExitReason::Unreachable);
-                    break;
-                }
-                other => deferred_controls.push_back(other),
-            }
-        }
+        let early_reason =
+            scan_phase1_early_controls(anchor.header(), anchor.mailbox(), &mut deferred_controls);
 
         if let Some(reason) = early_reason {
             Some(reason)
         } else {
             let start_outcome = {
                 let (actor, header, mailbox) = anchor.split_actor_header_and_mailbox_mut();
-                let start_fut = actor.on_start(&mut ctx);
-                poll_with_3way_dispatch(
-                    start_fut,
-                    header,
-                    mailbox,
-                    &mut deferred_controls,
-                    |resp, current_waker| {
-                        if let Some(requester) = header.requester() {
-                            requester.deliver_response_inline(resp, current_waker);
-                        }
-                    },
-                )
-                .await
+                match catch_unwind_once(|| {
+                    let _guard = EventActorContextGuard::enter();
+                    actor.on_start(&mut ctx)
+                }) {
+                    Ok(start_fut) => {
+                        poll_with_3way_dispatch(
+                            start_fut,
+                            header,
+                            mailbox,
+                            &mut deferred_controls,
+                            |resp, current_waker| {
+                                if let Some(requester) = header.requester() {
+                                    requester.deliver_response_inline(resp, current_waker);
+                                }
+                            },
+                        )
+                        .await
+                    }
+                    Err(payload) => {
+                        AsyncPollOutcome::Panicked(PanicError::from_panic_payload(&*payload))
+                    }
+                }
             };
 
             match start_outcome {
@@ -399,7 +551,15 @@ async fn run_actor_task<A>(
                 AsyncPollOutcome::Completed(Err(err)) => Some(ExitReason::Failed(err)),
                 AsyncPollOutcome::Completed(Ok(())) => {
                     ctx.flush_unstashed_staging();
-                    ctx.__take_quit_reason()
+                    if check_post_init_kill(
+                        anchor.header(),
+                        anchor.mailbox(),
+                        &mut deferred_controls,
+                    ) {
+                        Some(ExitReason::Kill)
+                    } else {
+                        ctx.__take_quit_reason()
+                    }
                 }
             }
         }
@@ -408,6 +568,7 @@ async fn run_actor_task<A>(
     if let Some(reason) = init_exit_reason {
         // Unified 6-step exit STILL executes `on_exit(reason)` once on `on_start` failure!
         run_unified_exit(&mut anchor, &mut ctx, &system, addr, reason.clone());
+        drop_guard.disarm();
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(Err(SpawnFailed::new(reason)));
         }
@@ -422,10 +583,20 @@ async fn run_actor_task<A>(
         let _ = tx.send(Ok(()));
     }
 
-    run_actor_running_and_exit(addr, system, anchor, ctx, deferred_controls, batch_limit).await;
+    run_actor_running_and_exit(
+        drop_guard,
+        addr,
+        system,
+        anchor,
+        ctx,
+        deferred_controls,
+        batch_limit,
+    )
+    .await;
 }
 
 async fn run_actor_task_with<A, F, Fut>(
+    mut drop_guard: ActiveActorDropGuard,
     addr: ActorAddr,
     system: ActorSystem,
     mut anchor: HostAnchor<A::Protocol, A>,
@@ -442,26 +613,8 @@ async fn run_actor_task_with<A, F, Fut>(
 
     // ── Phase 1: Two-Phase Async Construction (`spawn_with` / `spawn_ready_with`) ──
     let init_exit_reason: Option<ExitReason> = {
-        let mut early_reason = None;
-        while let Some(sig) = anchor.mailbox().pop_control() {
-            match sig {
-                ControlSignal::Kill => {
-                    early_reason = Some(ExitReason::Kill);
-                    break;
-                }
-                ControlSignal::LinkedExit(seq, ref exit) if exit.reason == ExitReason::Kill => {
-                    if anchor.header().accept_linked_exit(exit.source, seq) {
-                        early_reason = Some(ExitReason::Kill);
-                        break;
-                    }
-                }
-                ControlSignal::Unreachable => {
-                    early_reason = Some(ExitReason::Unreachable);
-                    break;
-                }
-                other => deferred_controls.push_back(other),
-            }
-        }
+        let early_reason =
+            scan_phase1_early_controls(anchor.header(), anchor.mailbox(), &mut deferred_controls);
 
         if let Some(reason) = early_reason {
             // Drop the uninvoked closure safely; `anchor.is_actor_live()` remains `false`.
@@ -515,7 +668,14 @@ async fn run_actor_task_with<A, F, Fut>(
             // any `quit()` reason from `init_ctx` so timers are preserved on success
             // and cleaned up cleanly by `run_unified_exit` on failure/panic/kill!
             let init_quit_reason = ctx.adopt_init_transfer(&init_transfer);
-            res.or(init_quit_reason)
+            ctx.flush_unstashed_staging();
+            if res.is_none()
+                && check_post_init_kill(anchor.header(), anchor.mailbox(), &mut deferred_controls)
+            {
+                Some(ExitReason::Kill)
+            } else {
+                res.or(init_quit_reason)
+            }
         }
     };
 
@@ -526,6 +686,7 @@ async fn run_actor_task_with<A, F, Fut>(
         // while all remaining cleanup (close/drain, pending cancel, monitors, active
         // registry teardown) executes identically.
         run_unified_exit(&mut anchor, &mut ctx, &system, addr, reason.clone());
+        drop_guard.disarm();
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(Err(SpawnFailed::new(reason)));
         }
@@ -540,12 +701,22 @@ async fn run_actor_task_with<A, F, Fut>(
         let _ = tx.send(Ok(()));
     }
 
-    run_actor_running_and_exit(addr, system, anchor, ctx, deferred_controls, batch_limit).await;
+    run_actor_running_and_exit(
+        drop_guard,
+        addr,
+        system,
+        anchor,
+        ctx,
+        deferred_controls,
+        batch_limit,
+    )
+    .await;
 }
 
 /// Shared Phase 2 (Running) + Phase 3 (Unified 6-Step Exit) loop monomorphized
 /// strictly over `A` (never over `spawn_with`'s closure/future types `F`, `Fut`).
 async fn run_actor_running_and_exit<A>(
+    mut drop_guard: ActiveActorDropGuard,
     addr: ActorAddr,
     system: ActorSystem,
     mut anchor: HostAnchor<A::Protocol, A>,
@@ -749,7 +920,9 @@ async fn run_actor_running_and_exit<A>(
                         // 2. Drain any ready Response envelopes into the actor's PendingTable.
                         while let Some(resp) = anchor.mailbox().pop_response() {
                             if let Some(requester) = anchor.header().requester() {
-                                requester.deliver_response(resp);
+                                let _ = catch_unwind(AssertUnwindSafe(|| {
+                                    requester.deliver_response(resp);
+                                }));
                             }
                         }
                     }
@@ -782,7 +955,9 @@ async fn run_actor_running_and_exit<A>(
                         break;
                     };
 
-                    ctx.set_current_meta(env.sender(), env.broadcaster(), env.priority);
+                    let env_sender = env.sender();
+                    let env_broadcaster = env.broadcaster();
+                    let env_priority = env.priority;
                     let is_business_msg = matches!(
                         env.body,
                         EnvelopeBody::Message(_)
@@ -797,6 +972,8 @@ async fn run_actor_running_and_exit<A>(
                             if !anchor.header().clear_fired_monitor(down.monitor_id) {
                                 None
                             } else {
+                                // Lifecycle hook `on_watched_down` must see `ctx.sender() == None` (`ACT3-B13`).
+                                ctx.clear_current_meta();
                                 let res = catch_unwind(AssertUnwindSafe(|| {
                                     let _guard = EventActorContextGuard::enter();
                                     anchor.actor_mut().on_watched_down(&mut ctx, down);
@@ -820,6 +997,7 @@ async fn run_actor_running_and_exit<A>(
                                 ctx.touch_activity();
                                 dirty_activity = false;
                             }
+                            ctx.clear_current_meta();
                             if let Ok(action) = boxed_any.downcast::<ActorAction<A>>() {
                                 let res = catch_unwind(AssertUnwindSafe(|| {
                                     let _guard = EventActorContextGuard::enter();
@@ -846,6 +1024,7 @@ async fn run_actor_running_and_exit<A>(
                         }
                         EnvelopeBody::Message(payload)
                         | EnvelopeBody::Multicast { payload, .. } => {
+                            ctx.set_current_meta(env_sender, env_broadcaster, env_priority);
                             if let crate::protocol::Payload::Shared(ref arc) = payload {
                                 ctx.set_current_broadcast(std::sync::Arc::clone(arc));
                             }
@@ -881,20 +1060,31 @@ async fn run_actor_running_and_exit<A>(
                                 let outcome = {
                                     let (actor, header, mailbox) =
                                         anchor.split_actor_header_and_mailbox_mut();
-                                    let fut = actor.dispatch_async(&mut ctx, payload, None);
-                                    poll_with_3way_dispatch(
-                                        fut,
-                                        header,
-                                        mailbox,
-                                        &mut deferred_controls,
-                                        |resp, current_waker| {
-                                            if let Some(requester) = header.requester() {
-                                                requester
-                                                    .deliver_response_inline(resp, current_waker);
-                                            }
-                                        },
-                                    )
-                                    .await
+                                    match catch_unwind(AssertUnwindSafe(|| {
+                                        let _guard = EventActorContextGuard::enter();
+                                        actor.dispatch_async(&mut ctx, payload, None)
+                                    })) {
+                                        Ok(fut) => {
+                                            poll_with_3way_dispatch(
+                                                fut,
+                                                header,
+                                                mailbox,
+                                                &mut deferred_controls,
+                                                |resp, current_waker| {
+                                                    if let Some(requester) = header.requester() {
+                                                        requester.deliver_response_inline(
+                                                            resp,
+                                                            current_waker,
+                                                        );
+                                                    }
+                                                },
+                                            )
+                                            .await
+                                        }
+                                        Err(payload) => AsyncPollOutcome::Panicked(
+                                            PanicError::from_panic_payload(&*payload),
+                                        ),
+                                    }
                                 };
                                 match outcome {
                                     AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
@@ -912,6 +1102,7 @@ async fn run_actor_running_and_exit<A>(
                         EnvelopeBody::Request {
                             payload, reply_to, ..
                         } => {
+                            ctx.set_current_meta(env_sender, env_broadcaster, env_priority);
                             let payload = crate::protocol::Payload::Owned(payload);
                             let run_sync = match A::MODE {
                                 DispatchMode::AllSync => true,
@@ -947,21 +1138,31 @@ async fn run_actor_running_and_exit<A>(
                                 let outcome = {
                                     let (actor, header, mailbox) =
                                         anchor.split_actor_header_and_mailbox_mut();
-                                    let fut =
-                                        actor.dispatch_async(&mut ctx, payload, Some(reply_to));
-                                    poll_with_3way_dispatch(
-                                        fut,
-                                        header,
-                                        mailbox,
-                                        &mut deferred_controls,
-                                        |resp, current_waker| {
-                                            if let Some(requester) = header.requester() {
-                                                requester
-                                                    .deliver_response_inline(resp, current_waker);
-                                            }
-                                        },
-                                    )
-                                    .await
+                                    match catch_unwind(AssertUnwindSafe(|| {
+                                        let _guard = EventActorContextGuard::enter();
+                                        actor.dispatch_async(&mut ctx, payload, Some(reply_to))
+                                    })) {
+                                        Ok(fut) => {
+                                            poll_with_3way_dispatch(
+                                                fut,
+                                                header,
+                                                mailbox,
+                                                &mut deferred_controls,
+                                                |resp, current_waker| {
+                                                    if let Some(requester) = header.requester() {
+                                                        requester.deliver_response_inline(
+                                                            resp,
+                                                            current_waker,
+                                                        );
+                                                    }
+                                                },
+                                            )
+                                            .await
+                                        }
+                                        Err(payload) => AsyncPollOutcome::Panicked(
+                                            PanicError::from_panic_payload(&*payload),
+                                        ),
+                                    }
                                 };
                                 match outcome {
                                     AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
@@ -1021,15 +1222,32 @@ async fn run_actor_running_and_exit<A>(
             ParkDecision::Continue => continue,
             ParkDecision::Unreachable => break 'run ExitReason::Unreachable,
             ParkDecision::AlreadyClosed => {
-                // Inspect control queue to preserve exact Kill / Quit reason.
+                // Inspect control queue to preserve exact Kill / LinkedExit(Kill) /
+                // Quit / UserShutdown / Unreachable precedence (`ACT3-B12`).
+                let mut saw_unreachable = false;
+                let mut pending_quit: Option<ExitReason> = None;
                 while let Some(sig) = anchor.mailbox().pop_control() {
                     match sig {
                         ControlSignal::Kill => break 'run ExitReason::Kill,
-                        ControlSignal::Unreachable => {}
-                        ControlSignal::Quit(r) => break 'run r,
+                        ControlSignal::LinkedExit(seq, ref exit)
+                            if exit.reason == ExitReason::Kill =>
+                        {
+                            if anchor.header().accept_linked_exit(exit.source, seq) {
+                                break 'run ExitReason::Kill;
+                            }
+                        }
+                        ControlSignal::Unreachable => saw_unreachable = true,
+                        ControlSignal::Quit(r) => {
+                            if pending_quit.is_none() {
+                                pending_quit = Some(r);
+                            }
+                        }
                         ControlSignal::UserShutdown => draining_shutdown = true,
                         other => deferred_controls.push_back(other),
                     }
+                }
+                if let Some(r) = pending_quit {
+                    break 'run r;
                 }
                 // Drain any business envelopes enqueued strictly before the
                 // last ActorRef dropped (Dekker window in `try_park_inner`).
@@ -1037,8 +1255,13 @@ async fn run_actor_running_and_exit<A>(
                     || !deferred_controls.is_empty()
                     || ctx.has_unstashed()
                 {
-                    unreachable_shutdown = true;
+                    if saw_unreachable || !draining_shutdown {
+                        unreachable_shutdown = true;
+                    }
                     continue;
+                }
+                if !saw_unreachable && draining_shutdown {
+                    break 'run ExitReason::UserShutdown;
                 }
                 break 'run ExitReason::Unreachable;
             }
@@ -1053,6 +1276,7 @@ async fn run_actor_running_and_exit<A>(
 
     // ── Phase 3: Unified 6-Step Exit Sequence ────────────────────────────────
     run_unified_exit(&mut anchor, &mut ctx, &system, addr, exit_reason);
+    drop_guard.disarm();
     drop(ctx);
     drop(anchor);
 }
@@ -1091,19 +1315,28 @@ where
             }
             let outcome = {
                 let (actor, header, mailbox) = anchor.split_actor_header_and_mailbox_mut();
-                let fut = actor.dispatch_async(ctx, payload, None);
-                poll_with_3way_dispatch(
-                    fut,
-                    header,
-                    mailbox,
-                    deferred_controls,
-                    |resp, current_waker| {
-                        if let Some(requester) = header.requester() {
-                            requester.deliver_response_inline(resp, current_waker);
-                        }
-                    },
-                )
-                .await
+                match catch_unwind(AssertUnwindSafe(|| {
+                    let _guard = EventActorContextGuard::enter();
+                    actor.dispatch_async(ctx, payload, None)
+                })) {
+                    Ok(fut) => {
+                        poll_with_3way_dispatch(
+                            fut,
+                            header,
+                            mailbox,
+                            deferred_controls,
+                            |resp, current_waker| {
+                                if let Some(requester) = header.requester() {
+                                    requester.deliver_response_inline(resp, current_waker);
+                                }
+                            },
+                        )
+                        .await
+                    }
+                    Err(payload) => {
+                        AsyncPollOutcome::Panicked(PanicError::from_panic_payload(&*payload))
+                    }
+                }
             };
             match outcome {
                 AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
@@ -1120,19 +1353,28 @@ where
             let payload = crate::protocol::Payload::Owned(payload);
             let outcome = {
                 let (actor, header, mailbox) = anchor.split_actor_header_and_mailbox_mut();
-                let fut = actor.dispatch_async(ctx, payload, Some(reply_to));
-                poll_with_3way_dispatch(
-                    fut,
-                    header,
-                    mailbox,
-                    deferred_controls,
-                    |resp, current_waker| {
-                        if let Some(requester) = header.requester() {
-                            requester.deliver_response_inline(resp, current_waker);
-                        }
-                    },
-                )
-                .await
+                match catch_unwind(AssertUnwindSafe(|| {
+                    let _guard = EventActorContextGuard::enter();
+                    actor.dispatch_async(ctx, payload, Some(reply_to))
+                })) {
+                    Ok(fut) => {
+                        poll_with_3way_dispatch(
+                            fut,
+                            header,
+                            mailbox,
+                            deferred_controls,
+                            |resp, current_waker| {
+                                if let Some(requester) = header.requester() {
+                                    requester.deliver_response_inline(resp, current_waker);
+                                }
+                            },
+                        )
+                        .await
+                    }
+                    Err(payload) => {
+                        AsyncPollOutcome::Panicked(PanicError::from_panic_payload(&*payload))
+                    }
+                }
             };
             match outcome {
                 AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
@@ -1220,6 +1462,7 @@ where
                 // `R4-BUG-06`: Bounded `AllSync` actors amortize consumer queue-head
                 // updates across 32 messages while releasing each bounded slot only
                 // as its handler starts (preventing `capacity + 31` over-admission).
+                // On empty return, skip redundant `pop_envelope()` re-scan (`ACT3-P2`).
                 if mailbox.fill_normal_batch_deferred(batch, max_fill) > 0 {
                     let env = batch.pop_front().expect("batch just refilled");
                     let item_slot = env.counts_toward_capacity();
@@ -1227,14 +1470,14 @@ where
                     Some((env, item_slot))
                 } else {
                     *holds_slots = false;
-                    mailbox.pop_envelope().map(|e| (e, false))
+                    None
                 }
             } else if mailbox.fill_normal_batch(batch, max_fill) > 0 {
                 *holds_slots = false;
                 Some((batch.pop_front().expect("batch just refilled"), false))
             } else {
                 *holds_slots = false;
-                mailbox.pop_envelope().map(|e| (e, false))
+                None
             }
         };
 
@@ -1328,7 +1571,9 @@ where
             // 2. Drain any ready Response envelopes into the actor's PendingTable.
             while let Some(resp) = anchor.mailbox().pop_response() {
                 if let Some(requester) = anchor.header().requester() {
-                    requester.deliver_response(resp);
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        requester.deliver_response(resp);
+                    }));
                 }
             }
             if processed >= batch_limit {
@@ -1414,13 +1659,7 @@ where
             anchor.mailbox().release_bounded_slots(1);
         }
 
-        if matches!(A::MODE, DispatchMode::Mixed)
-            && matches!(
-                &env.body,
-                EnvelopeBody::Message(p) | EnvelopeBody::Multicast { payload: p, .. }
-                    if A::is_async_payload(p)
-            )
-        {
+        if matches!(A::MODE, DispatchMode::Mixed) && !is_sync_envelope::<A>(&env) {
             if dirty_activity {
                 ctx.touch_activity();
             }
@@ -1432,8 +1671,8 @@ where
         }
 
         let env_sender = env.sender();
+        let env_broadcaster = env.broadcaster();
         let env_priority = env.priority;
-        ctx.set_current_meta(env_sender, env.broadcaster(), env_priority);
         let is_business_msg = matches!(
             env.body,
             EnvelopeBody::Message(_)
@@ -1446,6 +1685,7 @@ where
                 if !anchor.header().clear_fired_monitor(down.monitor_id) {
                     None
                 } else {
+                    ctx.clear_current_meta();
                     let res = catch_unwind(AssertUnwindSafe(|| {
                         let _guard = EventActorContextGuard::enter();
                         anchor.actor_mut().on_watched_down(ctx, down);
@@ -1464,6 +1704,7 @@ where
                     ctx.touch_activity();
                     dirty_activity = false;
                 }
+                ctx.clear_current_meta();
                 if let Ok(action) = boxed_any.downcast::<ActorAction<A>>() {
                     let res = catch_unwind(AssertUnwindSafe(|| {
                         let _guard = EventActorContextGuard::enter();
@@ -1484,6 +1725,7 @@ where
                 }
             }
             EnvelopeBody::Message(payload) | EnvelopeBody::Multicast { payload, .. } => {
+                ctx.set_current_meta(env_sender, env_broadcaster, env_priority);
                 if let crate::protocol::Payload::Shared(ref arc) = payload {
                     ctx.set_current_broadcast(std::sync::Arc::clone(arc));
                 }
@@ -1500,36 +1742,10 @@ where
                 }
             }
             EnvelopeBody::Request {
-                message_id,
-                payload,
-                reply_to,
+                payload, reply_to, ..
             } => {
+                ctx.set_current_meta(env_sender, env_broadcaster, env_priority);
                 let wrapped = crate::protocol::Payload::Owned(payload);
-                if matches!(A::MODE, DispatchMode::Mixed) && A::is_async_payload(&wrapped) {
-                    let raw_payload = match wrapped {
-                        crate::protocol::Payload::Owned(p) => p,
-                        crate::protocol::Payload::Shared(_) => unreachable!(),
-                    };
-                    ctx.clear_current_meta();
-                    if dirty_activity {
-                        ctx.touch_activity();
-                    }
-                    spill_batch(&mut batch, batch_holds_slots, ctx);
-                    let rebuilt = Envelope::request(
-                        env_sender,
-                        reply_to,
-                        message_id,
-                        env_priority,
-                        raw_payload,
-                    );
-                    return (
-                        SyncBatchOutcome::AsyncStep {
-                            env: rebuilt,
-                            processed,
-                        },
-                        biz_processed,
-                    );
-                }
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     let _guard = EventActorContextGuard::enter();
                     anchor
@@ -1596,10 +1812,17 @@ fn run_unified_exit<A>(
     let _drained = anchor.mailbox().close_and_drain();
 
     // Step 2: Cancel waiting-side pending request timers, idle/interval timers,
-    // and node monitors, releasing quotas/keepalives immediately.
-    anchor.header().cancel_all_pending();
-    ctx.cleanup_timers();
-    ctx.cleanup_node_monitors();
+    // and node monitors, releasing quotas/keepalives immediately (isolated in
+    // `catch_unwind` so Steps 3-6 always complete, `ACT3-B2`).
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        anchor.header().cancel_all_pending();
+    }));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        ctx.cleanup_timers();
+    }));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        ctx.cleanup_node_monitors();
+    }));
 
     // Step 3: Invoke synchronous `on_exit(reason)` exactly once inside `catch_unwind`
     // (only when the actor instance `A` is live — skipped if `spawn_with` failed,
@@ -1616,6 +1839,9 @@ fn run_unified_exit<A>(
             let panic_err = PanicError::from_panic_payload(&*payload);
             log::error!("actor {addr} panicked inside on_exit({reason}): {panic_err}");
         }
+        // Bounce any requests unstashed during `on_exit` strictly BEFORE
+        // Step 4 `notify_terminated` and Step 6 `unregister_active_actor` (`ACT3-B11`).
+        let _ = ctx.drain_unstashed_on_close(addr);
     }
 
     // Step 4 & 5: Clean up attachments & fan out termination notifications
@@ -1679,24 +1905,31 @@ where
     )?;
 
     let sys_view = system.internal_view();
-    let mut ctx = Context::<A>::new_live(anchor.weak_ref(), sys_view.clone());
+    let mut ctx = Context::<A>::new_live(anchor.weak_ref(), sys_view.internal_view());
     let mut deferred_controls: VecDeque<ControlSignal> = VecDeque::new();
 
     let start_outcome = {
         let (actor_mut, header, mailbox) = anchor.split_actor_header_and_mailbox_mut();
-        let start_fut = actor_mut.on_start(&mut ctx);
-        poll_with_3way_dispatch(
-            start_fut,
-            header,
-            mailbox,
-            &mut deferred_controls,
-            |resp, current_waker| {
-                if let Some(requester) = header.requester() {
-                    requester.deliver_response_inline(resp, current_waker);
-                }
-            },
-        )
-        .await
+        match catch_unwind_once(|| {
+            let _guard = EventActorContextGuard::enter();
+            actor_mut.on_start(&mut ctx)
+        }) {
+            Ok(start_fut) => {
+                poll_with_3way_dispatch(
+                    start_fut,
+                    header,
+                    mailbox,
+                    &mut deferred_controls,
+                    |resp, current_waker| {
+                        if let Some(requester) = header.requester() {
+                            requester.deliver_response_inline(resp, current_waker);
+                        }
+                    },
+                )
+                .await
+            }
+            Err(payload) => AsyncPollOutcome::Panicked(PanicError::from_panic_payload(&*payload)),
+        }
     };
 
     let init_err = match start_outcome {
@@ -1708,7 +1941,11 @@ where
         AsyncPollOutcome::Completed(Err(err)) => Some(ExitReason::Failed(err)),
         AsyncPollOutcome::Completed(Ok(())) => {
             ctx.flush_unstashed_staging();
-            ctx.__take_quit_reason()
+            if check_post_init_kill(anchor.header(), anchor.mailbox(), &mut deferred_controls) {
+                Some(ExitReason::Kill)
+            } else {
+                ctx.__take_quit_reason()
+            }
         }
     };
 
@@ -1764,7 +2001,14 @@ where
                     && !anchor.mailbox().has_aux_pending()
                     && deferred_controls.is_empty()
                     && !ctx.has_unstashed();
-                return (true, idle.then_some(ExitReason::UserShutdown));
+                return (
+                    true,
+                    idle.then_some(if *unreachable_shutdown {
+                        ExitReason::Unreachable
+                    } else {
+                        ExitReason::UserShutdown
+                    }),
+                );
             }
             ControlSignal::NodeDown(id, nd) => {
                 if !ctx.accept_node_down(id) {
@@ -1815,7 +2059,9 @@ where
     while let Some(resp) = anchor.mailbox().pop_response() {
         delivered_resp = true;
         if let Some(requester) = anchor.header().requester() {
-            requester.deliver_response(resp);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                requester.deliver_response(resp);
+            }));
         }
     }
 
@@ -1846,7 +2092,9 @@ where
         return (delivered_resp, None);
     };
 
-    ctx.set_current_meta(env.sender(), env.broadcaster(), env.priority);
+    let env_sender = env.sender();
+    let env_broadcaster = env.broadcaster();
+    let env_priority = env.priority;
     let is_business_msg = matches!(
         env.body,
         EnvelopeBody::Message(_) | EnvelopeBody::Multicast { .. } | EnvelopeBody::Request { .. }
@@ -1858,6 +2106,7 @@ where
             if !anchor.header().clear_fired_monitor(down.monitor_id) {
                 None
             } else {
+                ctx.clear_current_meta();
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     let _guard = EventActorContextGuard::enter();
                     anchor.actor_mut().on_watched_down(ctx, down);
@@ -1872,6 +2121,7 @@ where
             }
         }
         EnvelopeBody::Action(boxed_any) => {
+            ctx.clear_current_meta();
             if let Ok(action) = boxed_any.downcast::<ActorAction<A>>() {
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     let _guard = EventActorContextGuard::enter();
@@ -1890,6 +2140,7 @@ where
             }
         }
         EnvelopeBody::Message(payload) | EnvelopeBody::Multicast { payload, .. } => {
+            ctx.set_current_meta(env_sender, env_broadcaster, env_priority);
             if let crate::protocol::Payload::Shared(ref arc) = payload {
                 ctx.set_current_broadcast(std::sync::Arc::clone(arc));
             }
@@ -1913,19 +2164,28 @@ where
             } else {
                 let outcome = {
                     let (actor_mut, header, mailbox) = anchor.split_actor_header_and_mailbox_mut();
-                    let fut = actor_mut.dispatch_async(ctx, payload, None);
-                    poll_with_3way_dispatch(
-                        fut,
-                        header,
-                        mailbox,
-                        deferred_controls,
-                        |resp, current_waker| {
-                            if let Some(requester) = header.requester() {
-                                requester.deliver_response_inline(resp, current_waker);
-                            }
-                        },
-                    )
-                    .await
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = EventActorContextGuard::enter();
+                        actor_mut.dispatch_async(ctx, payload, None)
+                    })) {
+                        Ok(fut) => {
+                            poll_with_3way_dispatch(
+                                fut,
+                                header,
+                                mailbox,
+                                deferred_controls,
+                                |resp, current_waker| {
+                                    if let Some(requester) = header.requester() {
+                                        requester.deliver_response_inline(resp, current_waker);
+                                    }
+                                },
+                            )
+                            .await
+                        }
+                        Err(payload) => {
+                            AsyncPollOutcome::Panicked(PanicError::from_panic_payload(&*payload))
+                        }
+                    }
                 };
                 match outcome {
                     AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),
@@ -1940,6 +2200,7 @@ where
         EnvelopeBody::Request {
             payload, reply_to, ..
         } => {
+            ctx.set_current_meta(env_sender, env_broadcaster, env_priority);
             let payload = crate::protocol::Payload::Owned(payload);
             let run_sync = match A::MODE {
                 DispatchMode::AllSync => true,
@@ -1963,19 +2224,28 @@ where
             } else {
                 let outcome = {
                     let (actor_mut, header, mailbox) = anchor.split_actor_header_and_mailbox_mut();
-                    let fut = actor_mut.dispatch_async(ctx, payload, Some(reply_to));
-                    poll_with_3way_dispatch(
-                        fut,
-                        header,
-                        mailbox,
-                        deferred_controls,
-                        |resp, current_waker| {
-                            if let Some(requester) = header.requester() {
-                                requester.deliver_response_inline(resp, current_waker);
-                            }
-                        },
-                    )
-                    .await
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = EventActorContextGuard::enter();
+                        actor_mut.dispatch_async(ctx, payload, Some(reply_to))
+                    })) {
+                        Ok(fut) => {
+                            poll_with_3way_dispatch(
+                                fut,
+                                header,
+                                mailbox,
+                                deferred_controls,
+                                |resp, current_waker| {
+                                    if let Some(requester) = header.requester() {
+                                        requester.deliver_response_inline(resp, current_waker);
+                                    }
+                                },
+                            )
+                            .await
+                        }
+                        Err(payload) => {
+                            AsyncPollOutcome::Panicked(PanicError::from_panic_payload(&*payload))
+                        }
+                    }
                 };
                 match outcome {
                     AsyncPollOutcome::Completed(()) => ctx.__take_quit_reason(),

@@ -193,10 +193,14 @@ impl<P: Protocol> ActorRef<P> {
         reason: ExitReason,
         system: &crate::runtime::ActorSystem,
     ) -> Self {
+        // Always use `StrictFifo` for dead wire handles so remote peers cannot
+        // amplify memory by forcing `BoundedRing(cap)` or `UnorderedSharded`
+        // allocations for nonexistent/stopped local actor IDs (`ACT3-B7`).
         let (local_strong, anchor) =
-            crate::runtime::control_block::HostAnchor::<P, ()>::allocate_for_system(
+            crate::runtime::control_block::HostAnchor::<P, ()>::allocate_for_system_with_policy(
                 addr,
                 None,
+                crate::config::MailboxPolicy::StrictFifo,
                 crate::mailbox::WakeSlot::new_async(),
                 (),
                 system,
@@ -697,6 +701,26 @@ impl<P: Protocol> WeakActorRef<P> {
         }
     }
 
+    /// Returns `true` iff this handle targets a local actor whose per-actor
+    /// `SYSTEM_SHUTDOWN_BIT` has been stamped (`ACT3-B5`).
+    #[inline]
+    pub(crate) fn has_actor_shutdown_bit(&self) -> bool {
+        match &self.repr {
+            WeakActorRefRepr::Local(local) => local.has_actor_shutdown_bit(),
+            #[cfg(feature = "remote")]
+            WeakActorRefRepr::Remote(_) => false,
+        }
+    }
+
+    #[cfg(all(test, feature = "macros"))]
+    pub(crate) fn local_weak_ref_for_test(&self) -> LocalWeakRef<P> {
+        match &self.repr {
+            WeakActorRefRepr::Local(local) => local.clone(),
+            #[cfg(feature = "remote")]
+            WeakActorRefRepr::Remote(_) => panic!("expected local WeakActorRef in test"),
+        }
+    }
+
     /// Attaches a one-shot termination callback (fires immediately and returns
     /// [`AttachmentId::NONE`] if already dead).
     #[allow(dead_code)]
@@ -842,5 +866,68 @@ mod r07_monitor_cleanup_tests {
 
         drop(companion);
         b.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn act3_b7_stopped_local_uses_strict_fifo_for_bounded_ring_protocol() {
+        use crate::config::MailboxPolicy;
+        use crate::error::{ExitReason, SendError};
+        use crate::id::{ActorAddr, ActorId, CodecId, NodeId, ProtocolId, ProtocolVersion};
+        use crate::protocol::{Payload, Protocol, stable_protocol_id};
+        use crate::request::anon_mail;
+        use crate::request::promise::RawReplyRoute;
+
+        #[derive(Clone, Debug)]
+        struct HugeRingPing;
+
+        #[derive(Clone, Debug)]
+        enum HugeRingProto {
+            Ping(HugeRingPing),
+        }
+
+        impl Protocol for HugeRingProto {
+            const WIRE_NAME: &'static str = "raf.test.act3_b7.huge_ring";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
+            // Would panic or allocate gigabytes if `stopped_local` inherited `MAILBOX_POLICY`!
+            const MAILBOX_POLICY: MailboxPolicy = MailboxPolicy::BoundedRing(usize::MAX);
+            type BlockingMessage = Self;
+            fn into_blocking_message(
+                payload: Payload<Self>,
+                _reply: Option<RawReplyRoute>,
+            ) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(a) => (*a).clone(),
+                }
+            }
+        }
+
+        impl crate::protocol::OneWayMessage<HugeRingProto> for HugeRingPing {
+            fn into_protocol(self) -> HugeRingProto {
+                HugeRingProto::Ping(self)
+            }
+        }
+
+        let sys = crate::ActorSystem::new(Default::default()).unwrap();
+        let dead_addr = ActorAddr::new(NodeId::new(1), ActorId::new(999_999));
+        let stopped =
+            super::ActorRef::<HugeRingProto>::stopped_local(dead_addr, ExitReason::Normal, &sys);
+        assert_eq!(stopped.addr(), dead_addr);
+        assert!(stopped.downgrade().upgrade().is_none());
+        assert_eq!(
+            anon_mail(HugeRingPing).send(&stopped),
+            Err(SendError::ActorStopped)
+        );
+        let client = sys.async_client();
+        let mid = client.monitor(&stopped);
+        let down = client.wait_down(mid).await.unwrap();
+        assert_eq!(down.source, dead_addr);
+        assert_eq!(down.reason, ExitReason::Normal);
+        drop(client);
+        drop(stopped);
+        sys.shutdown().await.unwrap();
     }
 }
